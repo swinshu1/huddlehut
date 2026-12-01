@@ -77,10 +77,13 @@ def needs(store, board_id: str, me: str, msgs) -> list:
     if nick:
         names.add(nick)
     others = agent_names(store, board_id) - {n.lower() for n in names}
+    approver = me in store.approvers(board_id)
 
     def for_me(m) -> bool:
         if m.reply_to in mine or mentions(m.content, names):
             return True
+        if m.kind == "approval":  # for the user and the approvers they named
+            return approver and m.author != me
         return m.kind in ("question", "blocker") and not names_in(m.content, others)
 
     return [m for m in msgs if for_me(m)]
