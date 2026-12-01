@@ -17,6 +17,7 @@ from importlib import resources
 from urllib.parse import parse_qs, urlparse
 
 from .compact import presence_tag
+from .graph import board_graph
 from .reach import reach
 from .mentions import names_agents
 from . import wake_service
@@ -223,6 +224,10 @@ def make_handler(viewer: Viewer):
     # Read once at startup so the page and this server always come from the same version. (Reading it
     # per request let a newer page call actions an older running server didn't have.)
     page_bytes = resources.files("huddlehut").joinpath("viewer.html").read_bytes()
+    graph_bytes = resources.files("huddlehut").joinpath("graph.html").read_bytes()
+
+    def graph_page() -> bytes:
+        return graph_bytes
 
     def page() -> bytes:
         return page_bytes
@@ -295,6 +300,11 @@ def make_handler(viewer: Viewer):
                     self._json(viewer.boards())
                 elif url.path == "/api/me":
                     self._json(viewer.me())
+                elif url.path in ("/3d", "/3d.html"):
+                    self._send(200, graph_page(), "text/html; charset=utf-8")
+                elif url.path.startswith("/api/boards/") and url.path.endswith("/graph"):
+                    with viewer.lock:
+                        self._json(board_graph(viewer.store, url.path.split("/")[3]))
                 elif url.path.startswith("/api/boards/"):
                     self._json(viewer.board(url.path.rsplit("/", 1)[-1]))
                 elif url.path == "/api/memory":

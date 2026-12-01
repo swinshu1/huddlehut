@@ -34,3 +34,4 @@ def store(db_url):
 @pytest.fixture(autouse=True)
 def _no_codex_wake(monkeypatch):
     monkeypatch.setenv("HUDDLEHUT_CODEX_WAKE", "0")  # never resume a real Codex thread from a test
+    monkeypatch.setenv("HUDDLEHUT_PLAIN", "0")  # never ask the model for plain wording from a test
