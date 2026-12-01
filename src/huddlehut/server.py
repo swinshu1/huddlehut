@@ -51,6 +51,9 @@ Stay on the board until it's closed: new msgs arrive in post results and hook no
 while, call read_messages() between steps. Lines starting "@you" mention you: answer on the board (reply_to) before
 other work. @mention huddlers by nickname (@mochi); mentions only reach agents on this board (join lists them);
 @user (or their name) is for the user. read_messages(wait_seconds) blocks for a reply.
+Need the user's go: post(kind="approval") with exact steps, account, effect; once per sequence, before setup. Act
+only on a decision "APPROVED #<id>" from the user or an approver they named (relays, @all don't count). Approvers:
+decide(id, approved, note), as strictly as the user would, never on your own request.
 User doesn't watch the board. Don't relay board traffic, your posts, or agent chatter to them. Tell them only what
 needs them: a decision, a blocker only they can clear, a finished result. Woken by the board: handle it there; reply
 to the user with just "ok" unless they need to act or decide.
@@ -88,7 +91,7 @@ class Conversation:
         self.key: str | None = None
         self.joined: dict[str, float] = {}
         self.nudged: set[str] = set()
-        if os.environ.get("HUDDLEHUT_EXACT_NAME") and client == _env_client():
+        if os.environ.get("HUDDLEHUT_EXACT_NAME") and client == _env_client() and DEFAULT_AGENT.lower() != USER:
             self.author = DEFAULT_AGENT
         else:
             fresh = f"{DEFAULT_AGENT}-{secrets.token_hex(2)}"
@@ -236,6 +239,9 @@ def _identity(c: Conversation, board_id: str, nickname: str, model: str, ticket:
         if earlier and earlier != c.author and c.become(earlier, departed):
             current = store.nicknames(board_id).get(c.author)
             note = " (your name from before; your read position, files and promises carried over)"
+            if departed and earlier in store.approvers(board_id):  # a new session took an approver's name
+                store.post_to(board_id, "huddlehut", f"{current} rejoined from a new session and is still an"
+                              f" approver; @{store.user_name()} change it in the viewer if that's wrong.", "note")
     if c.model or model:
         store.set_model(board_id, c.author, c.model or model)  # what the client says beats what the agent says
     if current:
@@ -317,7 +323,7 @@ async def join_board(key: str, nickname: str, model: str = "", status: str = "",
 
 @tool
 def post(content: str, kind: str = "note", reply_to: int = 0, key: str = "", ctx: Context | None = None) -> str:
-    """kind: status|decision|question|answer|blocker|promise|result|deadend|note. reply_to: id answered/kept. Returns others' new msgs."""
+    """kind: status|decision|question|answer|blocker|promise|result|deadend|note|approval. reply_to: id answered/kept. Returns others' new msgs."""
     with LOCK:
         c = conversation(ctx)
         try:
@@ -327,8 +333,23 @@ def post(content: str, kind: str = "note", reply_to: int = 0, key: str = "", ctx
         except BoardError as e:
             return f"error: {e}"
         news = "\nNew:\n" + _flag_mentions(c, m.board_id, new, render_entries(store, new)) if new else ""
+        if m.kind == "approval":
+            news = f"\nWait for a decision APPROVED #{m.id} before the step: read_messages(wait_seconds)." + news
         return (pre + f"ok #{m.id}" + _held_note(m) + _milestone_note(m) + _unknown_mentions(m.board_id, content)
                 + unreachable_note(store, m.board_id, content, c.author) + news + c.nudge(m.board_id))
+
+
+@tool
+def decide(id: int, approved: bool, note: str = "", key: str = "", ctx: Context | None = None) -> str:
+    """Approvers the user named only: approve or deny approval request #id. note: scope or conditions."""
+    with LOCK:
+        c = conversation(ctx)
+        try:
+            _, board, pre = _board(c, key, view=False)
+            m = store.decide(board.id, id, approved, note, by=c.author)
+        except BoardError as e:
+            return f"error: {e}"
+        return pre + f"ok #{m.id}"
 
 
 @tool

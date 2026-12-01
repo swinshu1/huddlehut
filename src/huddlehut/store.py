@@ -59,10 +59,12 @@ MAX_POST_CHARS = 1000
 #   question, blocker, promise   shown until any message replies to them (reply_to); a question also
 #             closes when the user answers everyone at once (@all), recorded in answered_by;
 #             a promise is something the author owes others ("will post when X is rebuilt")
+#   approval  asks the user's go; closed only by decide(), by the user or an approver they named
 #   decision, result, deadend, answer   durable: kept (and eventually summarized)
 #   note      chatter: only the newest few are shown
-MESSAGE_KINDS = ("status", "decision", "question", "answer", "blocker", "promise", "result", "deadend", "note")
-OPEN_KINDS = ("question", "blocker", "promise")
+MESSAGE_KINDS = ("status", "decision", "question", "answer", "blocker", "promise", "result", "deadend", "note",
+                 "approval")
+OPEN_KINDS = ("question", "blocker", "promise", "approval")
 DURABLE_KINDS = ("decision", "result", "deadend", "answer")
 # Agents guess kind names; mapping beats an error round trip (which costs a whole extra turn).
 KIND_ALIASES = {"update": "note", "thinking": "note", "plan": "status", "progress": "status",
@@ -76,7 +78,8 @@ TICKET_TTL = 3600  # how long a wake ticket stays good
 # servers record their level as they act, and the viewer flags agents on an older one.
 # 1: goal tool, entering a board on any tool use, wake tickets, reach notes, milestone reminders.
 # 2: one agent per conversation: Codex names its thread on every call, and the Codex app shares one server.
-SERVER_LEVEL = 2
+# 3: approval requests and decide().
+SERVER_LEVEL = 3
 SESSION_TIMEOUT = float(os.environ.get("HUDDLEHUT_SESSION_TIMEOUT_DAYS", "3")) * 86400  # then it's ended
 
 CUTE_NAMES = ("mochi", "pebble", "sprout", "biscuit", "dumpling", "noodle", "pickle", "waffle", "acorn", "button",
@@ -686,12 +689,50 @@ class Store:
     def open_items(self, board_id: str) -> list[Message]:
         """Questions and blockers nobody has replied to yet."""
         rows = self._all(
-            "SELECT * FROM messages m WHERE board_id=? AND kind IN ('question','blocker','promise')"
+            "SELECT * FROM messages m WHERE board_id=? AND ((kind IN ('question','blocker','promise')"
             " AND m.answered_by IS NULL"
-            " AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id) ORDER BY id",
+            " AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id))"
+            " OR (kind = 'approval' AND m.answered_by IS NULL)) ORDER BY id",
             (board_id,),
         )
         return [_message(r) for r in rows]
+
+    def approvers(self, board_id: str) -> list[str]:
+        """Agent ids the user named to decide approvals for them; the role survives a rejoin."""
+        row = self._one("SELECT value FROM settings WHERE key = ?", (f"approvers:{board_id}",))
+        return json.loads(row["value"]) if row else []
+
+    def set_approvers(self, board_id: str, names: list[str]) -> list[str]:
+        """The user (viewer only) names approvers by nickname, replacing the list; the board is told."""
+        by_nick = {n: a for a, n in self.nicknames(board_id).items()}
+        nicks = list(dict.fromkeys(n.strip().lstrip("@").lower() for n in names if n.strip()))
+        if missing := [n for n in nicks if n not in by_nick]:
+            raise BoardError(f"no huddler called {missing[0]} on this board")
+        self.db.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET"
+                        " value = excluded.value", (f"approvers:{board_id}", json.dumps([by_nick[n] for n in nicks])))
+        self.post_to(board_id, USER, f"approvers: {', '.join('@' + n for n in nicks) or 'only me'};"
+                     " they decide with decide(), never their own request.", "decision")
+        return nicks
+
+    def decide(self, board_id: str, approval_id: int, approved: bool, note: str = "", by: str = USER) -> Message:
+        """The one way an approval closes: a verdict by the user or an approver they named, never the asker."""
+        asked = self._one("SELECT * FROM messages WHERE id = ? AND board_id = ? AND kind = 'approval'",
+                          (approval_id, board_id))
+        if not asked:
+            raise BoardError(f"#{approval_id} is not an approval request on this board")
+        if by == asked["author"] or (by != USER and by not in self.approvers(board_id)):
+            raise BoardError(f"only {self.user_name()} or an approver they named decides #{approval_id}, never their own")
+        # one statement claims it, so deciders in two processes (viewer, approver's server) can't both post
+        if self.db.execute("UPDATE messages SET answered_by = -1 WHERE id = ? AND answered_by IS NULL",
+                           (approval_id,)).rowcount != 1:
+            raise BoardError(f"#{approval_id} is already decided")
+        name = self.labels(board_id).get(asked["author"]) or asked["author"]
+        text = (f"@{name} {'APPROVED' if approved else 'DENIED'} #{approval_id}"
+                + ("" if by == USER else f" (approver for {self.user_name()})")
+                + (f": {' '.join(note.split())[:800]}" if note.strip() else ""))  # capped: the post can't fail
+        m = self.post_to(board_id, by, text, "decision", approval_id)
+        self.db.execute("UPDATE messages SET answered_by = ? WHERE id = ?", (m.id, approval_id))
+        return m
 
     def answer_open_questions(self, board_id: str, answer_id: int) -> int:
         """The user answered everyone (@all): every question still open before that answer counts as
@@ -707,7 +748,8 @@ class Store:
         rows = self._all(
             "SELECT * FROM messages m WHERE board_id=? AND id>? AND (kind IN ('decision','result','deadend','answer','note')"
             " OR (kind IN ('question','blocker','promise') AND (m.answered_by IS NOT NULL"
-            " OR EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id))))"
+            " OR EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id)))"
+            " OR (kind = 'approval' AND m.answered_by IS NOT NULL))"
             " ORDER BY id",
             (board_id, after_id),
         )
@@ -788,6 +830,7 @@ class Store:
             " ON CONFLICT (board_id, agent) DO UPDATE SET state = 'left', seen_at = excluded.seen_at",
             (board_id, agent, time.time()),
         )
+
 
     def end_session(self, board_id: str, agent: str, by: str = "user", reason: str | None = None,
                     announce: bool = True) -> Message | None:

@@ -13,7 +13,7 @@ import sys
 from .compact import compact, join_board
 from .distill import distill
 from .service import DEFAULT_AGENT, board_summary
-from .store import MESSAGE_KINDS, BoardError, Store, fmt_messages
+from .store import MESSAGE_KINDS, USER, BoardError, Store, fmt_messages
 
 
 def _print_msgs(msgs) -> None:
@@ -118,6 +118,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(("Would run:\n" if a.dry_run else "Done:\n") + "\n".join(f"  {s}" for s in steps))
         return 0
+    if str(getattr(a, "agent", "") or "").strip().lower() == USER:
+        p.error("'user' is the human's name on the board: agents post as themselves")
     store = Store()
     if hasattr(a, "key") and not a.key:
         p.error("a board key is required: pass --key or set HUDDLEHUT_KEY")

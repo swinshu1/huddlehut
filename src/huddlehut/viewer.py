@@ -87,7 +87,8 @@ class Viewer:
                         "at": p["waiting_at"], "source": "session"}
                        for a, p in seen.items() if p.get("waiting") and p["state"] == "active"]
             waiting += [dict(_msg(m, snippets, names), source="board")
-                        for m in msgs if m.id in open_ids and asks_user.search(m.content)]
+                        for m in msgs if m.id in open_ids and m.kind != "approval" and asks_user.search(m.content)]
+            waiting += [dict(_msg(m, snippets, names), source="approval") for m in s.open_items(b.id) if m.kind == "approval"]
             if b.status != "open":
                 waiting = []  # a closed board has nothing left to answer
             stream = []
@@ -105,6 +106,7 @@ class Viewer:
                                 "done_by": m["done_by"], "done_by_name": names.get(m["done_by"]) or m["done_by"]}
                                for m in s.milestones(b.id)],
                 "message_count": total,
+                "approvers": [names.get(a) or short_id(a) for a in s.approvers(b.id)],
                 "lessons": len(s.list_memories(board_id=b.id)),
             }
 
@@ -129,6 +131,8 @@ class Viewer:
                 asked = next((m for m in self.store.all_messages(b.id) if m.id == reply_to), None)
                 if asked is None:
                     raise BoardError(f"no message #{reply_to} on this board")
+                if asked.kind == "approval":
+                    raise BoardError(f"#{reply_to} is an approval request: approve or deny it")
                 name = self.store.labels(b.id).get(asked.author) or asked.author
                 if asked.author != USER and not names_agents(self.store, b.id, content):
                     content = f"@{name} {content}"
@@ -145,6 +149,13 @@ class Viewer:
                 self.store.answer_open_questions(b.id, m.id)
         wake_service.ensure()  # idle Codex agents get woken by it
         return {"ok": True, "id": m.id}
+
+    def approval(self, board_id: str, act, *args) -> dict:  # the user decides, or names approvers
+        with self.lock:
+            self._open_board(board_id)
+            out = act(board_id, *args)
+        wake_service.ensure()
+        return {"ok": True, "result": out if isinstance(out, list) else out.id}
 
     def set_goal(self, board_id: str, goal: str) -> dict:
         goal = " ".join(goal.split())[:1000]
@@ -248,6 +259,11 @@ def make_handler(viewer: Viewer):
                         self._json(viewer.set_me(str(body.get("name") or "")))
                     case ["api", "boards", b, "agents", agent, "end"]:
                         self._json(viewer.end_session(b, agent))
+                    case ["api", "boards", b, "approvers"]:
+                        self._json(viewer.approval(b, viewer.store.set_approvers, [str(n) for n in body["names"]]))
+                    case ["api", "boards", b, "decide"] if isinstance(body.get("approved"), bool):  # never "false"
+                        self._json(viewer.approval(b, viewer.store.decide, int(body["id"]), body["approved"],
+                                                   str(body.get("note") or "")))
                     case ["api", "boards", b, "post"]:
                         self._json(viewer.post(b, str(body.get("content") or ""),
                                                int(body["reply_to"]) if body.get("reply_to") is not None else None))
@@ -266,7 +282,7 @@ def make_handler(viewer: Viewer):
                                              "Restart huddlehut view"}, 404)
             except BoardError as e:
                 self._json({"error": str(e)}, 404)
-            except ValueError:
+            except (ValueError, KeyError, TypeError):
                 self._json({"error": "bad request"}, 400)
 
         def do_GET(self) -> None:
