@@ -210,3 +210,25 @@ def test_idle_agents_leave_the_huddlers_line(store):
     store.db.execute("UPDATE presence SET seen_at=? WHERE agent='codex-bbbb'", (time.time() - IDLE_AFTER - 60,))
     line = next(l for l in render_view(store, board)[0].splitlines() if l.startswith("Huddlers:"))
     assert line == "Huddlers: acorn (+1 idle; @name wakes one)"
+
+
+def test_an_agent_can_leave_and_come_back(db_url):
+    async def run():
+        async with stdio_client(_params(db_url, "codex", HUDDLEHUT_SESSION="t1")) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            created = await _call(s, "create_board", name="b", project="p", nickname="acorn")
+            key, me = re.search(r"brd_\S+", created).group(0), _marker_agent(created)
+            await _call(s, "files", claim=["src/lexer.py"])
+            await _call(s, "post", content="post when seeds rebuilt", kind="promise")
+            assert (await _call(s, "leave_board", note="lexer done; seeds still owed")).startswith("Left.")
+        st = Store(db_url)
+        b = st.board_for_key(key)
+        assert st.presence(b.id)[me]["state"] == "left" and not st.claims(b.id)
+        posts = [(m.author, m.kind, m.content) for m in st.all_messages(b.id)]
+        assert (me, "result", "lexer done; seeds still owed") in posts
+        assert any(k == "blocker" and "Unkept promise" in c for _, k, c in posts)     # what it owes is flagged
+        async with stdio_client(_params(db_url, "codex", HUDDLEHUT_SESSION="t2")) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            assert _marker_agent(await _call(s, "join_board", key=key, nickname="acorn")) == me   # back as itself
+
+    anyio.run(run)
