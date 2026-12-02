@@ -50,11 +50,21 @@ def command(codex: str, sid: str, prompt: str) -> list[str]:
     return [codex, "queue", "--thread", sid, "--message", prompt, "--resume"]
 
 
-def prompt_for(store, state: dict, msgs) -> str:
-    """Just the news and how to answer. If the thread's board server restarted, the hook notices on the
-    agent's next board call and tells it how to get its identity back (hook._restarted)."""
+def prompt_for(store, state: dict, msgs) -> tuple[str, list[int]]:
+    """Build a bounded prompt and report exactly which pings it contains."""
+    from .compact import entry_lines
+
+    batch = msgs[:hook.MAX_LINES]
+    lines, ids, size = [], [], 0
+    for message, line in zip(batch, entry_lines(store, batch, reply_context=False)):
+        if lines and size + len(line) > hook.MAX_CHARS:
+            break
+        ids.append(message.id)
+        lines.append(line)
+        size += len(line) + 1
     board = store.get_board(state["board"])
-    return f"[huddlehut {board.name}] new for you:\n{hook._render(store, msgs)}\n{hook.WOKEN}"
+    body = "\n".join(lines)
+    return f"[huddlehut {board.name}] new for you:\n{body}\n{hook.WOKEN}", ids
 
 
 def log(sid: str, line: str) -> None:
@@ -77,10 +87,11 @@ def wake(store, sid: str, cwd: str, state: dict, msgs) -> int | str:
         return "no codex"
     me = state["me"]
     cwd = cwd if os.path.isdir(cwd) else str(Path.home())
-    cmd = command(codex, sid, prompt_for(store, state, msgs))
+    prompt, ids = prompt_for(store, state, msgs)
+    cmd = command(codex, sid, prompt)
     state["waking_until"] = time.time() + GUARD  # lapses on its own: the turn runs elsewhere
     hook.save(sid, state)
-    log(sid, f"waking {me} for {', '.join(f'#{m.id}' for m in msgs)}")
+    log(sid, f"waking {me} for {', '.join(f'#{mid}' for mid in ids)}")
     out = hook.HOME / "wake" / f"{sid}.log"
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -92,4 +103,6 @@ def wake(store, sid: str, cwd: str, state: dict, msgs) -> int | str:
     except OSError as e:
         code = f"{type(e).__name__}: {e}"
     log(sid, f"queued for {me}, codex exit {code}")
+    if code == 0:
+        store.record_wake_delivery(state["board"], me, ids)
     return code

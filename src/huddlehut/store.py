@@ -172,6 +172,10 @@ _BOARD_COLS = """
     compact_error TEXT
 """
 
+_WAKE_DELIVERIES = """CREATE TABLE IF NOT EXISTS wake_deliveries (
+    board_id TEXT NOT NULL, reader TEXT NOT NULL, message_id BIGINT NOT NULL,
+    PRIMARY KEY (board_id, reader, message_id))"""
+
 SQLITE_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS boards ({_BOARD_COLS.format(real="REAL")});
 CREATE TABLE IF NOT EXISTS messages (
@@ -189,6 +193,7 @@ CREATE TABLE IF NOT EXISTS cursors (
     board_id TEXT NOT NULL, reader TEXT NOT NULL, last_id INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (board_id, reader)
 );
+{_WAKE_DELIVERIES};
 CREATE TABLE IF NOT EXISTS presence (
     board_id TEXT NOT NULL, agent TEXT NOT NULL, seen_at REAL NOT NULL,
     state TEXT NOT NULL DEFAULT 'active', cwd TEXT, toplevel TEXT, branch TEXT, nickname TEXT, model TEXT,
@@ -245,6 +250,7 @@ POSTGRES_SCHEMA = [
     """CREATE TABLE IF NOT EXISTS cursors (
         board_id TEXT NOT NULL, reader TEXT NOT NULL, last_id BIGINT NOT NULL DEFAULT 0,
         PRIMARY KEY (board_id, reader))""",
+    _WAKE_DELIVERIES,
     """CREATE TABLE IF NOT EXISTS presence (
         board_id TEXT NOT NULL, agent TEXT NOT NULL, seen_at DOUBLE PRECISION NOT NULL,
         state TEXT NOT NULL DEFAULT 'active', cwd TEXT, toplevel TEXT, branch TEXT, nickname TEXT, model TEXT,
@@ -798,14 +804,34 @@ class Store:
             (board_id, reader, last_id),
         )
 
-    def unread(self, board_id: str, reader: str, limit: int = 500) -> list[Message]:
-        """Others' messages after the reader's cursor (a reader's own posts are never unread)."""
+    def record_wake_delivery(self, board_id: str, reader: str, message_ids) -> None:
+        """A wake delivers individual posts without consuming the intervening inbox."""
+        with self.db.tx():
+            for mid in message_ids:
+                self.db.execute(
+                    "INSERT INTO wake_deliveries (board_id, reader, message_id) VALUES (?, ?, ?)"
+                    " ON CONFLICT (board_id, reader, message_id) DO NOTHING",
+                    (board_id, reader, mid),
+                )
+
+    def unread(self, board_id: str, reader: str, limit: int | None = 500, *,
+               tagged_only: bool = False, include_wake_deliveries: bool = False) -> list[Message]:
+        """Others' messages after the cursor. Explicit rereads can include posts already queued as wakes."""
         cursor = self.get_cursor(board_id, reader) or 0
-        rows = self._all(
-            "SELECT * FROM messages WHERE board_id=? AND id>? AND author<>? ORDER BY id LIMIT ?",
-            (board_id, cursor, reader, limit),
-        )
-        return [_message(r) for r in rows]
+        sql = "SELECT * FROM messages m WHERE m.board_id=? AND m.id>? AND m.author<>?"
+        params = [board_id, cursor, reader]
+        if not include_wake_deliveries:
+            sql += (" AND NOT EXISTS (SELECT 1 FROM wake_deliveries w"
+                    " WHERE w.board_id=m.board_id AND w.reader=? AND w.message_id=m.id)")
+            params.append(reader)
+        if tagged_only:
+            sql += " AND m.content LIKE ?"
+            params.append("%@%")
+        sql += " ORDER BY m.id"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
+        return [_message(r) for r in self._all(sql, params)]
 
     # ---- presence (who is around, and where they work) --------------------
 

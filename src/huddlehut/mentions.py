@@ -65,6 +65,22 @@ def names_agents(store, board_id: str, text: str) -> bool:
     return bool(tags(text) & (agent_names(store, board_id) | set(EVERYONE_WORDS)))
 
 
+def _aliases(store, board_id: str, me: str, msgs) -> set[str]:
+    names = mention_names(me, set(store.presence(board_id)) | {m.author for m in msgs})
+    nick = store.nicknames(board_id).get(me)
+    if nick:
+        names.add(nick)
+    return {name.lower() for name in names}
+
+
+def pings(store, board_id: str, me: str, msgs) -> list:
+    """Only explicit @tags for this agent or everyone can start an idle Codex turn."""
+    if not msgs:
+        return []
+    names = _aliases(store, board_id, me, msgs) | set(EVERYONE_WORDS)
+    return [m for m in msgs if tags(m.content) & names]
+
+
 def needs(store, board_id: str, me: str, msgs) -> list:
     """Unread messages that call for this agent: ones that mention it (or everyone), replies to its posts,
     and questions or blockers that name no agent (anyone may answer). A question for someone else isn't
@@ -72,11 +88,8 @@ def needs(store, board_id: str, me: str, msgs) -> list:
     if not msgs:
         return []
     mine = {r["id"] for r in store._all("SELECT id FROM messages WHERE board_id=? AND author=?", (board_id, me))}
-    names = mention_names(me, set(store.presence(board_id)) | {m.author for m in msgs})
-    nick = store.nicknames(board_id).get(me)
-    if nick:
-        names.add(nick)
-    others = agent_names(store, board_id) - {n.lower() for n in names}
+    names = _aliases(store, board_id, me, msgs)
+    others = agent_names(store, board_id) - names
     approver = me in store.approvers(board_id)
 
     def for_me(m) -> bool:

@@ -1,6 +1,4 @@
-"""Idle Codex agents get woken. Codex's Stop hook marks a thread idle; one wake service per machine
-watches every linked Codex thread and resumes an idle one with `codex exec resume` when the board
-needs its agent."""
+"""The wake service queues explicit board pings to idle Codex threads."""
 
 import json
 import re
@@ -10,7 +8,7 @@ import time
 from concurrent.futures import Executor, Future
 
 from huddlehut import codex_wake, hook, wake_service
-from test_hooks import env, link, run  # noqa: F401  (env is a fixture)
+from test_hooks import bash, env, link, run  # noqa: F401  (env is a fixture)
 
 
 class Inline(Executor):
@@ -119,7 +117,7 @@ def test_a_link_without_a_transcript_is_found_by_thread_id(env, monkeypatch, tmp
     assert wake_service.due(store, wake_service.codex_threads()) == []      # mid-turn: leave it be
 
 
-def test_a_tick_queues_what_needs_the_agent_to_its_thread(env, monkeypatch, capsys, tmp_path):
+def test_a_tick_queues_only_explicit_pings_and_keeps_routine_posts_unread(env, monkeypatch, capsys, tmp_path):
     store, board, key = env
     calls = tmp_path / "calls.json"
     fake = tmp_path / "codex"
@@ -136,10 +134,18 @@ def test_a_tick_queues_what_needs_the_agent_to_its_thread(env, monkeypatch, caps
     store.set_nickname(board.id, "codex-cccc", "acorn")
     run("stop", {"session_id": "C1", "cwd": str(tmp_path)}, monkeypatch, capsys, client="codex")
 
+    mine = store.post(key, "codex-cccc", "Ready for review", "note")
+    routine = [
+        store.post(key, "claude-code-aaaa", "Review complete", "answer", reply_to=mine.id),
+        store.post(key, "claude-code-aaaa", "Who owns the tests?", "question"),
+        store.post(key, "claude-code-aaaa", "Fixtures are missing", "blocker"),
+        store.post(key, "claude-code-aaaa", "Acorn finished the lexer", "status"),
+    ]
     busy = set()
-    store.post(key, "claude-code-aaaa", "fyi lexer merged", "note")         # doesn't need it
     assert wake_service.tick(store, busy, Inline()) == [] and not calls.exists()
-    store.post(key, "claude-code-aaaa", "@acorn are the seeds rebuilt?", "note")
+    store.post(key, "claude-code-aaaa", "@acorn are the seeds rebuilt?", "answer", reply_to=mine.id)
+    routine.append(store.post(key, "claude-code-aaaa", "Updated fixtures", "status"))
+    store.post(key, "claude-code-aaaa", "@everyone verify seed checks", "note")
     assert wake_service.tick(store, busy, Inline()) == ["C1"] and busy == set()
 
     call = json.loads(calls.read_text())
@@ -148,15 +154,61 @@ def test_a_tick_queues_what_needs_the_agent_to_its_thread(env, monkeypatch, caps
     assert argv[:4] == ["queue", "--thread", "C1", "--message"] and argv[5:] == ["--resume"] and call["waking"]
     prompt = argv[4]
     # just the news and one line: a restarted board server is the hook's to notice (test_hooks)
-    assert prompt.startswith("[huddlehut parser] new for you:\n") and "@acorn are the seeds rebuilt?" in prompt
+    assert prompt.startswith("[huddlehut parser] new for you:\n")
+    assert "@acorn are the seeds rebuilt?" in prompt and "@everyone verify seed checks" in prompt
+    assert mine.content not in prompt
+    assert all(post.content not in prompt for post in routine)
     assert prompt.endswith('Answer on the board. Reply here with just "ok" unless the user needs to act.')
     assert "join_board" not in prompt and len(prompt.splitlines()) == 4
-    assert store.unread(board.id, "codex-cccc") == []                      # delivered once
-    assert hook.load("C1")["waking_until"] > time.time()                   # and not woken again meanwhile
+    assert [post.id for post in store.unread(board.id, "codex-cccc")] == [post.id for post in routine]
+    state = hook.load("C1")
+    assert state["waking_until"] > time.time()
     log = (hook.HOME / "wake.log").read_text()
     assert "waking codex-cccc for" in log and "queued for codex-cccc, codex exit 0" in log
+
+    hook.save("C1", {**state, "waking_until": 0})
+    assert wake_service.tick(store, busy, Inline()) == []
+    _, out, _ = run("post-tool", bash("C1"), monkeypatch, capsys, client="codex")
+    context = out["hookSpecificOutput"]["additionalContext"]
+    assert all(post.content in context for post in routine)
+    assert "are the seeds rebuilt?" not in context and "verify seed checks" not in context
+    assert store.unread(board.id, "codex-cccc") == []
+
+    hook.save("C1", {**hook.load("C1"), "waking_until": time.time() + 60})
     store.post(key, "claude-code-aaaa", "@acorn also the lexer?", "note")
     assert wake_service.tick(store, busy, Inline()) == []
+
+
+def test_a_failed_queue_keeps_the_ping_available_for_retry(env, monkeypatch):
+    store, board, key = env
+    me = "codex-cccc"
+    hook.save("C1", {"board": board.id, "client": "codex", "me": me, "active": 1, "stopped_at": 2})
+    ping = store.post(key, "claude-code-aaaa", "@cccc review the lexer")
+    exit_codes = iter([1, 0])
+    monkeypatch.setenv("HUDDLEHUT_CODEX_WAKE", "1")
+    monkeypatch.setattr(codex_wake, "codex_bin", lambda: sys.executable)
+    monkeypatch.setattr(codex_wake, "command", lambda binary, *_: [binary, "-c", f"raise SystemExit({next(exit_codes)})"])
+    busy = set()
+
+    assert wake_service.tick(store, busy, Inline()) == ["C1"]
+    assert [post.id for post in store.unread(board.id, me)] == [ping.id]
+
+    hook.save("C1", {**hook.load("C1"), "waking_until": 0})
+    assert wake_service.tick(store, busy, Inline()) == ["C1"]
+    assert store.unread(board.id, me) == []
+    assert wake_service.tick(store, busy, Inline()) == []
+
+
+def test_a_backlog_of_routine_posts_does_not_hide_a_new_ping(env):
+    store, board, key = env
+    me = "codex-cccc"
+    state = {"board": board.id, "client": "codex", "me": me, "active": 1, "stopped_at": 2}
+    for _ in range(500):
+        store.post(key, "claude-code-aaaa", "Fixture update")
+    ping = store.post(key, "claude-code-aaaa", "@cccc review the lexer")
+
+    due = wake_service.due(store, [("C1", state)])
+    assert [(sid, [post.id for post in posts]) for sid, _, posts in due] == [("C1", [ping.id])]
 
 
 def test_service_runs_alone_and_leaves_when_nothing_is_linked(env, monkeypatch):
