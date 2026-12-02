@@ -42,6 +42,25 @@ def test_each_agent_is_working_idle_unlinked_or_not_responding(store):
     assert "codex-dddd" not in reach(store, board.id)
 
 
+def test_a_ping_the_wake_service_delivered_still_counts_until_the_agent_acts(store):
+    board, key = store.create_board("b", "p", "claude-code-aaaa")
+    store.set_nickname(board.id, "codex-bbbb", "otter")
+    store.touch(board.id, "codex-bbbb", cwd="/work")
+    _age(store, "presence", "seen_at", "board_id = ? AND agent = ?", (board.id, "codex-bbbb"), 3600)
+    old = store.post(key, "claude-code-aaaa", "@otter rerun the gate?", "question")
+    _age(store, "messages", "created_at", "id = ?", (old.id,), STUCK_AFTER + 60)
+    store.record_wake_delivery(board.id, "codex-bbbb", [old.id])      # queued to its thread, never answered
+    r = reach(store, board.id)["codex-bbbb"]
+    assert (r["status"], r["waiting"]) == ("not responding", 1)
+
+    store.touch(board.id, "codex-bbbb", cwd="/work")                  # it answered: the old ping no longer counts
+    new = store.post(key, "claude-code-aaaa", "@otter and the cleanup?", "question")
+    _age(store, "messages", "created_at", "id = ?", (new.id,), STUCK_AFTER + 30)
+    _age(store, "presence", "seen_at", "board_id = ? AND agent = ?", (board.id, "codex-bbbb"), STUCK_AFTER + 60)
+    r = reach(store, board.id)["codex-bbbb"]
+    assert (r["status"], r["waiting"]) == ("not responding", 1)       # the new one, not hidden by the old
+
+
 def test_the_viewer_shows_reach_on_each_agent(store):
     board, key = store.create_board("b", "p", "claude-code-aaaa")
     store.set_nickname(board.id, "claude-code-aaaa", "mochi")

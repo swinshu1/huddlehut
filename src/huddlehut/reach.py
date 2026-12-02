@@ -27,7 +27,9 @@ def reach_of(store, board_id: str, agent: str, p: dict, now: float | None = None
     """{"status", "linked", "waiting" (how many messages need it), "since" (the oldest one's time),
     "current" (its board server runs the current feature level; else restarting its session updates it)}."""
     now = now or time.time()
-    waiting = needs(store, board_id, agent, store.unread(board_id, agent))
+    # what needs it and arrived after it last acted; a ping the wake service delivered still waits on an answer
+    unread = store.unread(board_id, agent, include_wake_deliveries=True)
+    waiting = [m for m in needs(store, board_id, agent, unread) if m.created_at > p["seen_at"]]
     since = waiting[0].created_at if waiting else None
     linked = bool(p.get("cwd"))
     if since and now - since > STUCK_AFTER and p["seen_at"] < since:
