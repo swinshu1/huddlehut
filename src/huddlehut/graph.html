@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Huddle Hut 3D</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Ccircle%20cx%3D%2221%22%20cy%3D%2240%22%20r%3D%2210%22%20fill%3D%22%23AFA9EC%22/%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2234%22%20r%3D%2210%22%20fill%3D%22%235DCAA5%22/%3E%3Ccircle%20cx%3D%2243%22%20cy%3D%2240%22%20r%3D%2210%22%20fill%3D%22%23ED93B1%22/%3E%3C/svg%3E">
+<style>
+:root {  /* always dark: the glow reads best on night */
+  --bg: #16161a; --bg2: #0a0a0c; --fg: #f2f2f7; --muted: #8e8e93; --card: rgba(30,30,34,.88); --edge: rgba(255,255,255,.09);
+  --font: ui-rounded, "SF Pro Rounded", "Nunito", system-ui, -apple-system, sans-serif; color-scheme: dark;
+}
+html, body { margin: 0; height: 100%; overflow: hidden; color: var(--fg); font: 14px/1.5 var(--font);
+  background: radial-gradient(120% 90% at 50% 40%, var(--bg) 0%, var(--bg2) 100%); }
+#graph { position: fixed; inset: 0; }
+header { position: fixed; top: 22px; left: 26px; display: flex; align-items: baseline; gap: 10px; z-index: 2; }
+header a { color: var(--muted); text-decoration: none; font-size: 13px; }
+header a:hover { color: var(--fg); }
+header h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.01em; }
+.empty[hidden] { display: none; }
+.empty { position: fixed; inset: 0; display: grid; place-items: center; color: var(--muted); pointer-events: none; }
+.scene-tooltip { font: 13px/1.45 var(--font) !important; color: var(--fg) !important; }
+.tip { max-width: 280px; padding: 10px 12px; border-radius: 12px; background: var(--card); box-shadow: 0 0 0 1px var(--edge), 0 8px 28px rgba(0,0,0,.12);
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+.tip b { font-weight: 600; } .tip span { color: var(--muted); }
+.panel { position: fixed; left: 26px; bottom: 24px; z-index: 2; width: 300px; padding: 14px 16px; border-radius: 16px;
+  background: var(--card); box-shadow: 0 0 0 1px var(--edge), 0 12px 36px rgba(0,0,0,.35); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
+.panel[hidden] { display: none; }
+.panel h2 { margin: 0; font-size: 15px; font-weight: 600; } .panel p { margin: 4px 0 12px; color: var(--muted); }
+.panel button { font: inherit; font-size: 13px; border: 0; border-radius: 999px; padding: 6px 14px; cursor: pointer;
+  color: var(--fg); background: rgba(255,255,255,.1); } .panel button:hover { background: rgba(255,255,255,.16); }
+.panel button.on { color: #1b2232; background: #f4f2ec; } .panel button.on:hover { background: #fff; }
+.panel .err { color: #ff9f8a; margin: 8px 0 0; font-size: 12.5px; }
+.tip .st { margin: 2px 0 6px; } .tip ul { list-style: none; margin: 0; padding: 0; }
+.tip li { padding: 3px 0; border-top: 1px solid var(--edge); } .tip li:first-child { border-top: 0; }
+</style>
+<script type="importmap">{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+  "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+  "three/": "https://cdn.jsdelivr.net/npm/three@0.187.0/"}}</script>
+</head>
+<body>
+<header><a href="/" id="back">← board</a><h1 id="title"></h1></header>
+<div id="graph"></div>
+<div class="empty" id="empty" hidden>nobody here right now</div>
+<div class="panel" id="panel" hidden></div>
+<script type="module">
+import * as THREE from "three";
+import ForceGraph3D from "https://esm.sh/3d-force-graph@1.80.1?external=three";
+import {forceX, forceY, forceZ} from "https://esm.sh/d3-force-3d@3.0.6";
+
+const board = location.hash.slice(1);
+document.getElementById("back").href = `/#/b/${board}`;
+const dark = {matches: true};
+const hue = n => { let h = 0; for (const c of n) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"})[c]);
+const node = x => typeof x === "object" ? x : byId.get(x) || {id: String(x), name: String(x)};
+const ink = (n, a = 1) => (n = node(n)).user ? (dark.matches ? `rgba(242,242,247,${a})` : `rgba(29,29,31,${a})`)
+  : `hsla(${hue(n.id)}, ${dark.matches ? 70 : 55}%, ${dark.matches ? 68 : 50}%, ${a})`;
+
+const glow = (() => {  // one soft radial texture, tinted per node
+  const c = document.createElement("canvas"); c.width = c.height = 256;
+  const g = c.getContext("2d"), r = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  for (let i = 0; i <= 10; i++) r.addColorStop(i / 10, `rgba(255,255,255,${(.5 * (1 - i / 10) ** 2.2).toFixed(3)})`);
+  g.fillStyle = r; g.fillRect(0, 0, 256, 256);
+  return new THREE.CanvasTexture(c);
+})();
+
+function wrap(g, text, width) {
+  const lines = [], words = text.split(" ");
+  let line = "";
+  for (const w of words) {
+    const next = line ? line + " " + w : w;
+    if (g.measureText(next).width > width && line) { lines.push(line); line = w; } else line = next;
+  }
+  return line ? [...lines, line].slice(0, 2) : lines.slice(0, 2);
+}
+
+function label(n) {  // name over a quiet two-line status, drawn at 3x for crisp text
+  const s = 3, w = 260 * s, c = document.createElement("canvas"), g = c.getContext("2d");
+  g.font = `400 ${12.5 * s}px ${getComputedStyle(document.body).fontFamily}`;
+  const lines = n.status ? wrap(g, n.status, w - 8 * s) : [];
+  c.width = w; c.height = (22 + lines.length * 17 + 4) * s;
+  g.textAlign = "center"; g.textBaseline = "top";
+  g.font = `600 ${15 * s}px ${getComputedStyle(document.body).fontFamily}`;
+  g.fillStyle = ink(n, n.idle ? .5 : 1); g.fillText(n.name, w / 2, 0);
+  g.font = `400 ${12.5 * s}px ${getComputedStyle(document.body).fontFamily}`;
+  g.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--muted").trim();
+  g.globalAlpha = n.idle ? .55 : 1;
+  lines.forEach((l, i) => g.fillText(l, w / 2, (22 + i * 17) * s));
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({map: t, transparent: true, depthWrite: false}));
+  const k = .2; sprite.scale.set(c.width / s * k, c.height / s * k, 1);
+  sprite.center.set(.5, 1); sprite.position.y = -(n.user || n.approver ? 8.5 : 7.5);
+  return sprite;
+}
+
+function hat(r, a) {  // a captain's hat: white crown, navy band, dark brim, gold badge
+  const m = c => new THREE.MeshStandardMaterial({color: c, roughness: .45, transparent: true, opacity: a});
+  const cap = new THREE.Group();
+  const brim = new THREE.Mesh(new THREE.CylinderGeometry(r * .62, r * .66, r * .07, 40), m("#1b2232"));
+  const band = new THREE.Mesh(new THREE.CylinderGeometry(r * .5, r * .5, r * .26, 40), m("#24314f"));
+  const top = new THREE.Mesh(new THREE.CylinderGeometry(r * .74, r * .52, r * .2, 40), m("#f4f2ec"));
+  const badge = new THREE.Mesh(new THREE.SphereGeometry(r * .1, 16, 12), m("#d9ad45"));
+  band.position.y = r * .16; top.position.y = r * .38; badge.position.set(0, r * .17, r * .5);
+  cap.add(brim, band, top, badge);
+  cap.scale.setScalar(1.3); cap.position.y = r * .9; cap.rotation.x = -.18;
+  return cap;
+}
+
+function wing(r, color, opacity) {  // one feathered wing, root at the origin, reaching out along +x
+  const s = new THREE.Shape(), k = r;
+  s.moveTo(0, .15 * k);
+  s.bezierCurveTo(.6 * k, .95 * k, 1.6 * k, 1.35 * k, 2.6 * k, 1.4 * k);  // leading edge to the tip
+  s.quadraticCurveTo(2.5 * k, .85 * k, 2.1 * k, .75 * k);                  // then the feathers, back to the root
+  s.quadraticCurveTo(2 * k, .35 * k, 1.55 * k, .35 * k);
+  s.quadraticCurveTo(1.4 * k, 0, .95 * k, .02 * k);
+  s.quadraticCurveTo(.7 * k, -.3 * k, .3 * k, -.25 * k);
+  s.quadraticCurveTo(.1 * k, -.2 * k, 0, .15 * k);
+  return new THREE.Mesh(new THREE.ShapeGeometry(s, 24),
+    new THREE.MeshBasicMaterial({color, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false}));
+}
+
+function wings(r) {  // a pair that always faces you and slowly beats
+  const pair = new THREE.Group();
+  for (const side of [1, -1]) {
+    const w = new THREE.Group();
+    const back = wing(r, "#c9d6f2", .5); back.scale.setScalar(1.12); back.position.set(-.05 * r, -.06 * r, -.01);
+    w.add(back, wing(r, "#ffffff", .94));
+    w.scale.x = side; w.position.set(side * .7 * r, .15 * r, -.2 * r); w.userData.side = side;
+    pair.add(w);
+  }
+  const halo = new THREE.Mesh(new THREE.TorusGeometry(r * .55, r * .075, 16, 64),
+    new THREE.MeshBasicMaterial({color: "#f6d77a", transparent: true, opacity: .95}));
+  halo.rotation.x = Math.PI / 2.5; halo.position.y = r * 1.5; halo.userData.halo = true;
+  pair.add(halo, trident(r));
+  return pair;
+}
+
+function trident(r) {  // gold, held upright in front of the right wing
+  const gold = new THREE.MeshStandardMaterial({color: "#e2b54a", metalness: .75, roughness: .28, emissive: "#3a2a08"});
+  const rod = (len, w) => new THREE.Mesh(new THREE.CylinderGeometry(w, w, len, 12), gold);
+  const t = new THREE.Group(), k = r;
+  const shaft = rod(3.6 * k, .055 * k); shaft.position.y = 0;
+  const bar = rod(1 * k, .05 * k); bar.rotation.z = Math.PI / 2; bar.position.y = 1.8 * k;
+  t.add(shaft, bar);
+  for (const x of [-.5, 0, .5]) {
+    const prong = rod(.7 * k, .045 * k); prong.position.set(x * k, 2.15 * k, 0);
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(.1 * k, .32 * k, 12), gold); tip.position.set(x * k, 2.66 * k, 0);
+    t.add(prong, tip);
+  }
+  t.position.set(1.35 * k, -.4 * k, .6 * k); t.rotation.z = -.16;
+  return t;
+}
+
+function kit(r, a) {  // an approver's gold star badge and baton, facing you
+  const g = new THREE.Group();
+  const star = new THREE.Shape();
+  for (let i = 0; i < 10; i++) {
+    const rad = (i % 2 ? .19 : .42) * r, t = Math.PI / 2 + i * Math.PI / 5;
+    i ? star.lineTo(Math.cos(t) * rad, Math.sin(t) * rad) : star.moveTo(Math.cos(t) * rad, Math.sin(t) * rad);
+  }
+  const badge = new THREE.Mesh(new THREE.ExtrudeGeometry(star, {depth: .08 * r, bevelEnabled: true, bevelSize: .03 * r,
+    bevelThickness: .03 * r, bevelSegments: 2}), new THREE.MeshStandardMaterial({color: "#e2b54a", metalness: .75,
+    roughness: .3, emissive: "#3a2a08", transparent: true, opacity: a}));
+  badge.position.set(-.42 * r, -.18 * r, .98 * r);
+  const dark = new THREE.MeshStandardMaterial({color: "#1d2230", roughness: .5, transparent: true, opacity: a});
+  const silver = new THREE.MeshStandardMaterial({color: "#cfd4de", metalness: .8, roughness: .25, transparent: true, opacity: a});
+  const baton = new THREE.Group();
+  const rod = new THREE.Mesh(new THREE.CylinderGeometry(.09 * r, .11 * r, 2.3 * r, 16), dark);
+  const grip = new THREE.Mesh(new THREE.CylinderGeometry(.12 * r, .12 * r, .5 * r, 16), silver);
+  const cap = new THREE.Mesh(new THREE.SphereGeometry(.12 * r, 16, 12), silver);
+  grip.position.y = -.95 * r; cap.position.y = 1.15 * r;
+  baton.add(rod, grip, cap);
+  baton.position.set(1.3 * r, -.35 * r, .35 * r); baton.rotation.z = -.55;
+  g.add(badge, baton);
+  return g;
+}
+
+function nodeObject(n) {
+  const group = new THREE.Group(), r = n.user || n.approver ? 5 : 4, a = n.idle ? .35 : 1;  // you and approvers: 25% larger
+  const color = n.user ? new THREE.Color(dark.matches ? "#f2f2f7" : "#ffffff")
+    : new THREE.Color(ink(n).replace(/,\s*[\d.]+\)$/, ")").replace("hsla", "hsl"));
+  const halo = new THREE.Sprite(new THREE.SpriteMaterial({map: glow, color, transparent: true, opacity: .9 * a,
+    depthWrite: false, blending: dark.matches ? THREE.AdditiveBlending : THREE.NormalBlending}));
+  halo.scale.setScalar(r * 4.5);
+  const ball = new THREE.Mesh(new THREE.SphereGeometry(r, 48, 32),
+    new THREE.MeshStandardMaterial({color, roughness: .35, metalness: .05, transparent: true, opacity: a}));
+  group.add(halo, ball, label(n));
+  if (n.approver) { n.kit = kit(r, a); n.kit.add(hat(r, a)); group.add(n.kit); }  // the whole outfit faces you
+  if (n.user) { n.wings = wings(r); n.wings.userData.r = r; group.add(n.wings); }
+  return group;
+}
+
+const byId = new Map(), keyOf = n => [n.name, n.status, n.idle, n.approver].join("|");
+const graph = ForceGraph3D({controlType: "orbit"})(document.getElementById("graph"))
+  .backgroundColor("rgba(0,0,0,0)").showNavInfo(false)
+  .nodeThreeObject(nodeObject).nodeLabel(card)
+  .linkColor(l => lit(l) ? ink(l.source, .95) : hl.size ? "rgba(255,255,255,.04)"
+    : l.open ? ink(l.source, .55) : "rgba(255,255,255,.1)")
+  .linkHoverPrecision(8).onNodeHover(n => light(n && links(n))).onLinkHover(l => light(l && [l]))
+  .linkWidth(0).linkCurvature(.16).linkOpacity(1)
+  .linkDirectionalParticles(l => l.open || lit(l) ? 2 : 0).linkDirectionalParticleSpeed(.0045)
+  .linkDirectionalParticleWidth(1.3).linkDirectionalParticleColor(l => ink(l.source))
+  .linkLabel(l => `<div class="tip"><b>${esc(l.source.name)}</b> <span>${l.open ? (l.kind === "approval" ? "needs a go from" : "is waiting on") : "said to"}</span> <b>${esc(l.target.name)}</b><div class="st">${esc(l.ask)}</div></div>`)
+  .onNodeClick(n => {
+    if (picked === n.id) { picked = null; showPanel(); fitView(900); return; }  // second click: back out
+    const d = 90 / Math.hypot(n.x, n.y, n.z || 1);
+    graph.cameraPosition({x: n.x * (1 + d), y: n.y * (1 + d), z: n.z * (1 + d)}, n, 1100);
+    picked = n.id; showPanel();
+  })
+  .onBackgroundClick(() => { picked = null; showPanel(); fitView(900); })
+  .warmupTicks(200).cooldownTicks(30);  // laid out before the first frame, so it opens settled
+
+let picked = null, panelError = "";
+const panel = document.getElementById("panel");
+function showPanel() {  // the clicked agent, and whether it may approve for you
+  const n = picked && byId.get(picked);
+  panel.hidden = !n;
+  if (!n) return;
+  panel.innerHTML = `<h2>${esc(n.name)}</h2>${n.status ? `<p>${esc(n.status)}</p>` : "<p></p>"}` + (n.user ? "" :
+    `<button id="toggle" class="${n.approver ? "on" : ""}" title="${n.approver ? "stop letting it approve for you" : "let it approve requests for you"}">${n.approver ? "can approve" : "make approver"}</button>`)
+    + (panelError ? `<p class="err">${esc(panelError)}</p>` : "");
+}
+panel.addEventListener("click", async e => {
+  if (e.target.id !== "toggle") return;
+  const n = byId.get(picked), names = [...byId.values()].filter(x => x.approver && !x.user).map(x => x.name);
+  const next = n.approver ? names.filter(x => x !== n.name) : [...names, n.name];
+  e.target.disabled = true; panelError = "";
+  const r = await fetch(`/api/boards/${board}/approvers`, {method: "POST",
+    headers: {"X-Huddlehut": "1", "Content-Type": "application/json"}, body: JSON.stringify({names: next})});
+  if (!r.ok) panelError = (await r.json().catch(() => ({}))).error || "couldn't change approvers";
+  await refresh(); showPanel();
+});
+const hl = new Set(), lit = l => hl.has(l);
+const links = n => graph.graphData().links.filter(l => l.source === n || l.target === n);
+function light(ls) {  // brighten what's hovered, quiet the rest
+  hl.clear(); (ls || []).forEach(l => hl.add(l));
+  graph.linkColor(graph.linkColor()).linkDirectionalParticles(graph.linkDirectionalParticles());
+  document.getElementById("graph").style.cursor = ls ? "pointer" : "";
+}
+function card(n) {  // who it is, what it's doing, and every ask in and out
+  const row = l => {
+    const out = l.source === n, who = out ? l.target : l.source;
+    const verb = l.open ? (out ? (l.kind === "approval" ? "needs a go from" : "waiting on") : (l.kind === "approval" ? "needs your go" : "waits on you"))
+      : (out ? "said to" : "heard from");
+    return `<li><span>${verb}</span> <b>${esc(who.name)}</b><br>${esc(l.ask)}</li>`;
+  };
+  const ls = links(n).sort((a, b) => b.open - a.open);
+  return `<div class="tip"><b>${esc(n.name)}</b>${n.approver ? " <span>· can approve</span>" : ""}${n.user ? " <span>· you</span>" : ""}`
+    + (n.status ? `<div class="st">${esc(n.status)}</div>` : "")
+    + (ls.length ? `<ul>${ls.slice(0, 6).map(row).join("")}</ul>` : "") + "</div>";
+}
+
+function fitView(ms) {  // frame every node, from the front, filling the screen
+  const ns = graph.graphData().nodes.filter(n => Number.isFinite(n.x));
+  if (!ns.length) return false;
+  const lo = k => Math.min(...ns.map(n => n[k])), hi = k => Math.max(...ns.map(n => n[k]));
+  const c = ["x", "y", "z"].map(k => (lo(k) + hi(k)) / 2), cam = graph.camera();
+  const t = Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2), pad = 1.12;
+  const d = Math.max((hi("x") - lo("x") + 30) / 2 / (t * cam.aspect), (hi("y") - lo("y") + 34) / 2 / t) * pad
+    + (hi("z") - lo("z")) / 2;
+  graph.cameraPosition({x: c[0], y: c[1], z: c[2] + d}, {x: c[0], y: c[1], z: c[2]}, ms);
+  return true;
+}
+graph.d3Force("charge").strength(-150).distanceMax(150);
+for (const [k, f] of [["x", forceX], ["y", forceY], ["z", forceZ]]) graph.d3Force(k, f(0).strength(.07));  // loners stay near
+graph.d3Force("link").distance(l => l.open ? 55 : 80);
+graph.lights().forEach(l => graph.scene().remove(l));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4);
+sun.position.set(60, 120, 90);
+graph.scene().add(new THREE.AmbientLight(0xffffff, 1.6), sun);
+
+const controls = graph.controls();
+controls.autoRotate = true; controls.autoRotateSpeed = .35; controls.enableDamping = true;
+let resume;
+controls.addEventListener("start", () => { controls.autoRotate = false; clearTimeout(resume); });
+controls.addEventListener("end", () => { resume = setTimeout(() => controls.autoRotate = true, 8000); });
+(function beat(t) {  // wings face the camera and beat slowly
+  byId.forEach(n => { if (n.kit) n.kit.quaternion.copy(graph.camera().quaternion); if (!n.wings) return;
+    n.wings.quaternion.copy(graph.camera().quaternion);
+    n.wings.children.forEach(w => {
+      if (w.userData.side) w.rotation.z = w.userData.side * Math.sin(t / 650) * .14;
+      if (w.userData.halo) w.position.y = n.wings.userData.r * 1.5 + Math.sin(t / 900) * .35;
+    }); });
+  requestAnimationFrame(beat);
+})(0);
+
+let first = true;
+async function refresh() {
+  const r = await fetch(`/api/boards/${board}/graph`, {cache: "no-store"}).catch(() => null);
+  if (!r || !r.ok) return;  // viewer restarting or offline: keep the last picture
+  const d = await r.json();
+  document.title = `${d.board} · 3D`; document.getElementById("title").textContent = d.board;
+  let changed = first;
+  const nodes = d.nodes.map(n => {  // keep each node's object (and place) unless what it shows changed
+    const old = byId.get(n.id);
+    if (old && keyOf(old) === keyOf(n)) return old;
+    changed = true;  // a fresh object redraws its label; it keeps the old one's place
+    const node = old ? {...n, x: old.x, y: old.y, z: old.z, vx: old.vx, vy: old.vy, vz: old.vz} : n;
+    byId.set(n.id, node);
+    return node;
+  });
+  const linkKey = l => `${l.source}>${l.target}:${l.open}:${l.ask}`;
+  const prev = graph.graphData().links.map(l => `${l.source.id ?? l.source}>${l.target.id ?? l.target}:${l.open}:${l.ask}`).sort().join();
+  if (d.links.map(linkKey).sort().join() !== prev || nodes.length !== graph.graphData().nodes.length) changed = true;
+  document.getElementById("empty").hidden = nodes.length > 1;
+  if (!changed) return;
+  graph.graphData({nodes, links: d.links});
+  showPanel();
+  if (first) (function tryFit(n) { if (!fitView(0) && n) setTimeout(() => tryFit(n - 1), 100); })(30);
+  first = false;
+}
+refresh(); setInterval(refresh, 8000);
+addEventListener("resize", () => graph.width(innerWidth).height(innerHeight));
+</script>
+</body>
+</html>

@@ -57,6 +57,7 @@ decide(id, approved, note), as strictly as the user would, never on your own req
 User doesn't watch the board. Don't relay board traffic, your posts, or agent chatter to them. Tell them only what
 needs them: a decision, a blocker only they can clear, a finished result. Woken by the board: handle it there; reply
 to the user with just "ok" unless they need to act or decide.
+Your part done, board still going: leave_board(note) frees your files and shows you gone; join_board to come back.
 Done: close_board(outcome)."""
 
 mcp = MCPServer("huddlehut", instructions=INSTRUCTIONS)
@@ -444,6 +445,21 @@ def _goal(c: Conversation, done, undo, add, key: str) -> str:
         return f"error: {e}"
     lines = [f"goal: {board.goal}" if board.goal else "", render_progress(store, board.id)]
     return pre + ("\n".join(ln for ln in lines if ln) or "(no goal or milestones yet)")
+
+
+@tool
+def leave_board(note: str = "", key: str = "", ctx: Context | None = None) -> str:
+    """Leave when your part is done and the board goes on. note: what you finished or hand off. Frees your files; promises you still owe are flagged for others. join_board brings you back under your name."""
+    try:
+        with LOCK:
+            c = conversation(ctx)
+            k, board, _ = _board(c, key, view=False)
+            if note.strip():
+                store.post(k, c.author, note, kind="result")
+            store.end_session(board.id, c.author, by=c.author, reason="left the board")
+    except BoardError as e:
+        return f"error: {e}"
+    return "Left. Your files are free; join_board brings you back."
 
 
 @tool
