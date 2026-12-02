@@ -50,6 +50,11 @@ def command(codex: str, sid: str, prompt: str) -> list[str]:
     return [codex, "queue", "--thread", sid, "--message", prompt, "--resume"]
 
 
+# This prompt carries only the pings. A Codex agent sees the board only through its tools, so one that
+# just says "ok" never sees anything else waiting for it: have it look first.
+READ_FIRST = "Call read_messages() first: you only see the board through its tools, and more may be waiting."
+
+
 def prompt_for(store, state: dict, msgs) -> tuple[str, list[int]]:
     """Build a bounded prompt and report exactly which pings it contains."""
     from .compact import entry_lines
@@ -64,7 +69,7 @@ def prompt_for(store, state: dict, msgs) -> tuple[str, list[int]]:
         size += len(line) + 1
     board = store.get_board(state["board"])
     body = "\n".join(lines)
-    return f"[huddlehut {board.name}] new for you:\n{body}\n{hook.WOKEN}", ids
+    return f"[huddlehut {board.name}] new for you:\n{body}\n{READ_FIRST} {hook.WOKEN}", ids
 
 
 def log(sid: str, line: str) -> None:

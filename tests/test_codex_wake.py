@@ -159,6 +159,7 @@ def test_a_tick_queues_only_explicit_pings_and_keeps_routine_posts_unread(env, m
     assert mine.content not in prompt
     assert all(post.content not in prompt for post in routine)
     assert prompt.endswith('Answer on the board. Reply here with just "ok" unless the user needs to act.')
+    assert prompt.splitlines()[-1].startswith("Call read_messages() first")   # it only sees the rest through tools
     assert "join_board" not in prompt and len(prompt.splitlines()) == 4
     assert [post.id for post in store.unread(board.id, "codex-cccc")] == [post.id for post in routine]
     state = hook.load("C1")
