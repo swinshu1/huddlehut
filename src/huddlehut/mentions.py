@@ -35,7 +35,10 @@ def mentions(text: str, names: set[str]) -> bool:
 
 def names_in(text: str, names) -> bool:
     """Whether text names any of these (with or without the @), everyone-words aside."""
-    return any(re.search(rf"(?<![\w-])@?{re.escape(n)}(?![\w-])", text, re.I) for n in names)
+    if not names:
+        return False
+    alts = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))  # one pass, longest first
+    return re.search(rf"(?<![\w-])@?(?:{alts})(?![\w-])", text, re.I) is not None
 
 
 def tags(text: str) -> set[str]:
