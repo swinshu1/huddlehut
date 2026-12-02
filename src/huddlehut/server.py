@@ -136,7 +136,7 @@ class Conversation:
             pass
         return key
 
-    def inbox(self, key: str) -> tuple[list, int, str]:
+    def inbox(self, key: str, *, include_wake_deliveries: bool = False) -> tuple[list, int, str]:
         """Others' messages since this agent (or its hooks) last looked; advances the cursor."""
         board = store.board_for_key(key)
         cursor = store.get_cursor(board.id, self.author)
@@ -146,7 +146,7 @@ class Conversation:
             cursor = store.max_message_id(board.id)
             store.set_cursor(board.id, self.author, cursor)
             return [], cursor, board.status
-        new = store.unread(board.id, self.author)
+        new = store.unread(board.id, self.author, include_wake_deliveries=include_wake_deliveries)
         if new:
             cursor = new[-1].id
             store.set_cursor(board.id, self.author, cursor)
@@ -392,7 +392,7 @@ async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = ""
         deadline = time.monotonic() + min(max(wait_seconds, 0), 50)
         while True:
             with LOCK:  # not across the wait: other conversations keep going meanwhile
-                new, last, status = c.inbox(k)
+                new, last, status = c.inbox(k, include_wake_deliveries=since_id >= 0)
             if new or status != "open" or time.monotonic() >= deadline:
                 break
             await asyncio.sleep(1.0)

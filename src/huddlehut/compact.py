@@ -38,15 +38,20 @@ the summary."""
 
 def render_entries(store: Store, msgs: list[Message], shown_ids: set[int] | None = None) -> str:
     """Lines for messages; a reply to something not shown alongside it gets a snippet of the target."""
+    return "\n".join(entry_lines(store, msgs, shown_ids))
+
+
+def entry_lines(store: Store, msgs: list[Message], shown_ids: set[int] | None = None, *,
+                reply_context: bool = True) -> list[str]:
     if not msgs:
-        return ""
+        return []
     shown_ids = shown_ids or {m.id for m in msgs}
     targets = {m.reply_to for m in msgs if m.reply_to and m.reply_to not in shown_ids}
-    snips = store.snippets(targets)
+    snips = store.snippets(targets) if reply_context else {}
     names = store.labels(msgs[0].board_id)
     if names.get(USER, USER) != USER:
         names[USER] += " (user)"  # so agents know a named post came from the user
-    return "\n".join(fmt_message(m, snips.get(m.reply_to, ""), names.get(m.author)) for m in msgs)
+    return [fmt_message(m, snips.get(m.reply_to, ""), names.get(m.author)) for m in msgs]
 
 
 def _log_chars(log: list[Message]) -> int:

@@ -3,8 +3,8 @@
 Claude Code wakes an idle agent with its asyncRewake Stop hook. Codex hooks can't wake an idle thread,
 so this process does it from outside. The registry is the hook links already on disk
 (~/.huddlehut/sessions: which thread is which agent, its board, key and transcript). Every POLL seconds
-the service checks each linked Codex thread for unread board messages that need its agent, and if the
-thread is idle it resumes it with `codex exec resume` (codex_wake.wake).
+the service checks idle linked Codex threads for explicit board pings and queues those pings
+with `codex queue --resume` (codex_wake.wake).
 
 Idle means not mid-turn: the transcript's latest task event is a completion (hook.thread_running), or,
 without a readable transcript, its Stop hook ran after its last tool call. A thread whose last reply
@@ -26,7 +26,7 @@ import time
 from concurrent.futures import Executor, ThreadPoolExecutor
 from pathlib import Path
 
-from . import codex_wake, hook
+from . import codex_wake, hook, mentions
 
 POLL = float(os.environ.get("HUDDLEHUT_WAKE_POLL", "5"))
 LINGER = float(os.environ.get("HUDDLEHUT_WAKE_LINGER", "900"))
@@ -96,7 +96,7 @@ def idle(key: str, state: dict) -> bool:
 
 
 def due(store, links, busy=frozenset()) -> list[tuple[str, dict, list]]:
-    """The threads to wake now, with the messages that need them."""
+    """The threads to wake now, with the explicit pings that triggered them."""
     from .store import BoardError
 
     out, now = [], time.time()
@@ -109,9 +109,10 @@ def due(store, links, busy=frozenset()) -> list[tuple[str, dict, list]]:
             continue
         if board.status != "open" or (store.presence(board.id).get(state["me"]) or {}).get("state") == "left":
             continue
-        msgs = store.unread(board.id, state["me"])
-        if hook._needs_me(store, board.id, state["me"], msgs) and idle(key, state):  # cheap checks first
-            out.append((key, state, msgs))
+        msgs = store.unread(board.id, state["me"], limit=None, tagged_only=True)
+        pings = mentions.pings(store, board.id, state["me"], msgs)
+        if pings and idle(key, state):
+            out.append((key, state, pings))
     return out
 
 
@@ -119,11 +120,17 @@ def cwd_of(state: dict) -> str:
     return state.get("cwd") or (state.get("git") or {}).get("cwd") or str(Path.home())
 
 
-def _job(key: str, state: dict, msgs, busy: set) -> None:
+def _job(url: str, key: str, busy: set) -> None:
     from .store import Store
 
     try:
-        codex_wake.wake(Store(), key, cwd_of(state), state, msgs)  # its own connection: it runs in a worker
+        state = hook.load(key)
+        if not state:
+            return
+        store = Store(url)  # the worker uses its own connection
+        # A user turn may have started or read the ping while this job waited for a worker.
+        for _, current, pings in due(store, [(key, state)]):
+            codex_wake.wake(store, key, cwd_of(current), current, pings)
     except Exception as e:
         codex_wake.log(key, f"{type(e).__name__}: {e}")
     finally:
@@ -133,10 +140,9 @@ def _job(key: str, state: dict, msgs, busy: set) -> None:
 def tick(store, busy: set, pool: Executor) -> list[str]:
     """One look at every linked Codex thread; wakes the ones that are due. Returns their link keys."""
     started = []
-    for key, state, msgs in due(store, codex_threads(), busy):
-        store.set_cursor(state["board"], state["me"], msgs[-1].id)  # delivered: the wake prompt carries them
+    for key, _, _ in due(store, codex_threads(), busy):
         busy.add(key)
-        pool.submit(_job, key, state, msgs, busy)
+        pool.submit(_job, store.url, key, busy)
         started.append(key)
     return started
 
