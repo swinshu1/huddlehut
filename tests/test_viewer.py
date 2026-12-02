@@ -202,3 +202,40 @@ def test_user_at_all_answers_every_open_question(store, monkeypatch):
     assert v.board(board.id)["waiting"] == []
     later = store.post(key, "codex-aaaa", "@user one more?", "question")
     assert later.id in {m.id for m in store.open_items(board.id)}  # only questions asked before it
+
+
+def test_the_user_can_answer_or_clear_a_session_waiting_on_them(store, monkeypatch):
+    from huddlehut import wake_service
+    monkeypatch.setattr(wake_service, "ensure", lambda: None)
+    board, key = store.create_board("b", "p", "codex-aaaa")
+    store.set_nickname(board.id, "codex-aaaa", "pippin")
+    store.set_nickname(board.id, "codex-bbbb", "lark")
+    store.set_waiting(board.id, "codex-aaaa", "May I install pytest 9.2.0 once with pip --user?")
+    store.set_waiting(board.id, "codex-bbbb", "Should I rerun the gate?")
+    v = Viewer(store)
+    assert {w["author"] for w in v.board(board.id)["waiting"] if w["source"] == "session"} == {"codex-aaaa", "codex-bbbb"}
+
+    v.answer_session(board.id, "codex-aaaa", "yes, once, then clean up")       # answered here: posted to it
+    v.answer_session(board.id, "codex-bbbb", "")                              # answered elsewhere: just cleared
+    assert v.board(board.id)["waiting"] == []
+    last = store.all_messages(board.id)[-1]
+    assert (last.author, last.kind, last.content) == ("user", "answer", "@pippin yes, once, then clean up")
+    assert len(store.all_messages(board.id)) == 1
+    with pytest.raises(Exception):
+        v.answer_session(board.id, "codex-zzzz", "hi")
+
+
+def test_writing_to_a_waiting_agent_clears_its_card(store, monkeypatch):
+    from huddlehut import wake_service
+    monkeypatch.setattr(wake_service, "ensure", lambda: None)
+    board, key = store.create_board("b", "p", "codex-aaaa")
+    for agent, nick in (("codex-aaaa", "pippin"), ("codex-bbbb", "lark"), ("codex-cccc", "sage")):
+        store.set_nickname(board.id, agent, nick)
+        store.set_waiting(board.id, agent, "May I go ahead?")
+    v = Viewer(store)
+    v.post(board.id, "@pippin yes")                                # names one: only its card clears
+    assert {w["author"] for w in v.board(board.id)["waiting"]} == {"codex-bbbb", "codex-cccc"}
+    v.post(board.id, "quick status check")                         # the viewer adds @all; not typed: nothing clears
+    assert len(v.board(board.id)["waiting"]) == 2
+    v.post(board.id, "@all all confirmations are go")              # typed @all answers everyone
+    assert v.board(board.id)["waiting"] == []

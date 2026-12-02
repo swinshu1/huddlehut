@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlparse
 from .compact import presence_tag
 from .graph import board_graph
 from .reach import reach
-from .mentions import names_agents
+from .mentions import names_agents, tags
 from . import wake_service
 from .service import distill_in_background, sweep_stale_sessions
 from .store import IDLE_AFTER, MAX_POST_CHARS, USER, BoardError, Message, Store, short_id, short_model
@@ -138,6 +138,7 @@ class Viewer:
                 if asked.author != USER and not names_agents(self.store, b.id, content):
                     content = f"@{name} {content}"
                 m = self.store.post_to(b, USER, content, kind="answer", reply_to=reply_to)
+                self._answered(b.id, content, everyone=False)
                 wake_service.ensure()
                 return {"ok": True, "id": m.id}
             to_all = bool(ALL_TAG.search(content))  # typed @all: an answer to every open question
@@ -148,8 +149,16 @@ class Viewer:
             m = self.store.post_to(b, USER, content, kind="question" if content.endswith("?") else "note")
             if to_all:
                 self.store.answer_open_questions(b.id, m.id)
+            self._answered(b.id, content, everyone=to_all)
         wake_service.ensure()  # idle Codex agents get woken by it
         return {"ok": True, "id": m.id}
+
+    def _answered(self, board_id: str, content: str, everyone: bool) -> None:
+        """The user wrote to agents that were waiting on them (or typed @all): their cards clear."""
+        named, names = tags(content), self.store.labels(board_id)
+        for agent, p in self.store.presence(board_id).items():
+            if p.get("waiting") and (everyone or (names.get(agent) or "").lower() in named or short_id(agent) in named):
+                self.store.set_waiting(board_id, agent, None)
 
     def approval(self, board_id: str, act, *args) -> dict:  # the user decides, or names approvers
         with self.lock:
@@ -193,6 +202,23 @@ class Viewer:
             board = self.store.close_board_by_id(board_id, "user", outcome[:1000])
         distill_in_background(self.store.url, board.id)  # lessons, as when an agent closes it
         return {"ok": True}
+
+    def answer_session(self, board_id: str, agent: str, content: str) -> dict:
+        """The user answers a session that's waiting on them (it asked in its own chat). An answer is posted
+        to it on the board as an @mention, which wakes it; either way its card clears."""
+        content = " ".join(content.split())
+        with self.lock:
+            b = self._open_board(board_id)
+            if agent not in self.store.presence(b.id):
+                raise BoardError(f"no agent {agent} on this board")
+            mid = None
+            if content:
+                name = self.store.labels(b.id).get(agent) or agent
+                mid = self.store.post_to(b, USER, f"@{name} {content}", "answer").id
+            self.store.set_waiting(b.id, agent, None)
+        if mid:
+            wake_service.ensure()
+        return {"ok": True, "id": mid}
 
     def end_session(self, board_id: str, agent: str) -> dict:
         with self.lock:
@@ -262,6 +288,8 @@ def make_handler(viewer: Viewer):
                 match parts:
                     case ["api", "me"]:
                         self._json(viewer.set_me(str(body.get("name") or "")))
+                    case ["api", "boards", b, "agents", agent, "answer"]:
+                        self._json(viewer.answer_session(b, agent, str(body.get("content") or "")))
                     case ["api", "boards", b, "agents", agent, "end"]:
                         self._json(viewer.end_session(b, agent))
                     case ["api", "boards", b, "approvers"]:
