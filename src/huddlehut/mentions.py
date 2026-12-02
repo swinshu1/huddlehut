@@ -33,9 +33,18 @@ def mentions(text: str, names: set[str]) -> bool:
     return bool(EVERYONE.search(text)) or names_in(text, names)
 
 
+def name_pattern(names) -> re.Pattern | None:
+    """One regex that finds any of these names (with or without the @); build once, test many posts."""
+    if not names:
+        return None
+    alts = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    return re.compile(rf"(?<![\w-])@?(?:{alts})(?![\w-])", re.I)
+
+
 def names_in(text: str, names) -> bool:
     """Whether text names any of these (with or without the @), everyone-words aside."""
-    return any(re.search(rf"(?<![\w-])@?{re.escape(n)}(?![\w-])", text, re.I) for n in names)
+    pattern = name_pattern(names)
+    return bool(pattern and pattern.search(text))
 
 
 def tags(text: str) -> set[str]:
@@ -89,7 +98,7 @@ def needs(store, board_id: str, me: str, msgs) -> list:
         return []
     mine = {r["id"] for r in store._all("SELECT id FROM messages WHERE board_id=? AND author=?", (board_id, me))}
     names = _aliases(store, board_id, me, msgs)
-    others = agent_names(store, board_id) - names
+    others = name_pattern(agent_names(store, board_id) - names)  # built once for every post below
     approver = me in store.approvers(board_id)
 
     def for_me(m) -> bool:
@@ -97,6 +106,6 @@ def needs(store, board_id: str, me: str, msgs) -> list:
             return True
         if m.kind == "approval":  # for the user and the approvers they named
             return approver and m.author != me
-        return m.kind in ("question", "blocker") and not names_in(m.content, others)
+        return m.kind in ("question", "blocker") and not (others and others.search(m.content))
 
     return [m for m in msgs if for_me(m)]
