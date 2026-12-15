@@ -89,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     ins.add_argument("--dry-run", action="store_true", help="print what would change")
 
     v = sub.add_parser("view", help="open the board viewer in your browser (boards, transcripts, memory)")
-    v.add_argument("--port", type=int, default=8787)
+    v.add_argument("--port", type=int, default=6767, help="viewer port (default %(default)s)")
     v.add_argument("--host", default="127.0.0.1", help="keep the default unless you mean to share it")
     v.add_argument("--no-open", action="store_true", help="don't open a browser")
 

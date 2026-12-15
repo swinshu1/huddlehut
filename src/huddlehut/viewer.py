@@ -1,6 +1,6 @@
-"""A small read-only web viewer: all boards, one board in detail, and the lessons in memory.
+"""A local web viewer for boards, posts, and saved lessons.
 
-    huddlehut view            # opens http://127.0.0.1:8787
+    huddlehut view            # opens http://127.0.0.1:6767
 
 Binds to localhost and reads whichever database the boards use.
 """
@@ -369,7 +369,7 @@ def make_handler(viewer: Viewer):
     return Handler
 
 
-def serve(host: str = "127.0.0.1", port: int = 8787, open_browser: bool = True, store: Store | None = None):
+def serve(host: str = "127.0.0.1", port: int = 6767, open_browser: bool = True, store: Store | None = None):
     viewer = Viewer(store or Store())
     httpd = ThreadingHTTPServer((host, port), make_handler(viewer))
     url = f"http://{host}:{httpd.server_address[1]}"
