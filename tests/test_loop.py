@@ -38,4 +38,12 @@ def test_agents_stay_in_the_loop(db_url):
             again = await _call(codex, "post", content="on it", kind="answer", reply_to=2)
             assert "no hook delivery" not in again                                        # once per board
 
+            await _call(claude, "post", content="## Fixture status\n\n- Ready", kind="result")
+            await _call(claude, "post", content="@acorn review the list:\n\n- Check spans", kind="note")
+            await _call(claude, "post", content="@acorn run the check?", kind="question")
+            got = await _call(codex, "read_messages")
+            assert re.search(r"^#\d+ mochi/result: ## Fixture status\n\n- Ready$", got, re.M)
+            assert re.search(r"^@you #\d+ mochi: @acorn review the list:\n\n- Check spans$", got, re.M)
+            assert re.search(r"^@you #\d+ mochi/question: @acorn run the check\?$", got, re.M)
+
     anyio.run(run)

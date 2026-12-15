@@ -197,13 +197,12 @@ def render_view(store: Store, board: Board) -> tuple[str, int]:
     if inventory:
         parts.append(inventory)
     if open_items:
-        lines = render_entries(store, open_items).split("\n")
         # flag open promises whose author is gone: someone else has to pick them up
         lines = [
-            ln.replace(f" {names.get(m.author, m.author)}/",
-                       f" {names.get(m.author, m.author)}{presence_tag(seen.get(m.author))}/", 1)
-            if m.kind == "promise" else ln
-            for ln, m in zip(lines, open_items)
+            entry.replace(f" {names.get(m.author, m.author)}/",
+                          f" {names.get(m.author, m.author)}{presence_tag(seen.get(m.author))}/", 1)
+            if m.kind == "promise" else entry
+            for entry, m in zip(entry_lines(store, open_items), open_items)
         ]
         parts.append("Open:\n" + "\n".join(lines))
     if board.summary:

@@ -45,3 +45,37 @@ def test_code_and_written_parentheses_arrive_intact(raw):
 
 def test_prose_is_still_tidied_around_code():
     assert tidy("ran `make check` (474 passed in 3.1s) and ruff clean") == "ran `make check` (tests pass)"
+    assert tidy("ran `` `474 passed` ``; ruff clean") == "ran `` `474 passed` ``; lint clean"
+
+
+def test_markdown_posts_keep_their_source(store):
+    board, key = store.create_board("b", "p", "a")
+    store.claim(board.id, "a", ["src/api.py"])
+    posts = [
+        ("result", "## Output\n\n- first  \n  continued\n  - nested\n\n~~~sh\n  echo 'changed: src/api.py'\n~~~\n"),
+        ("note", "    print('474 pass, ruff clean')\n    print('src/api.py')"),
+        ("note", "Read [src/api.py](https://example.test/source) for details."),
+        ("status", "- **Own** src/lexer.py\n- Read `own src/example.py`\n\n```sh\necho 'own src/fixture.py'\n```"),
+        ("status", "    own src/indented.py"),
+    ]
+    for kind, raw in posts:
+        posted = store.post(key, "a", raw, kind)
+        assert store.get_message(posted.id).content == raw
+    assert {claim["path"] for claim in store.claims(board.id)} == {"src/api.py", "src/lexer.py"}
+
+
+def test_plain_status_keeps_code_and_still_claims_prose_paths(store):
+    board, key = store.create_board("b", "p", "a")
+    store.claim(board.id, "a", ["src/api.py"])
+    text = r"Read \` and `src/api.py` and `own src/example.py`"
+    posted = store.post(key, "a", text + "; own src/new.py", "status")
+    assert posted.content == text
+    assert {claim["path"] for claim in store.claims(board.id)} == {"src/api.py", "src/new.py"}
+
+
+def test_plain_line_breaks_still_allow_post_cleanup(store):
+    board, key = store.create_board("b", "p", "a")
+    assert store.post(key, "a", "474 passed, ruff clean\n").content == "tests pass"
+    status = store.post(key, "a", "own src/api.py\nWorking on the lexer.", "status")
+    assert status.content == "Working on the lexer."
+    assert [claim["path"] for claim in store.claims(board.id)] == ["src/api.py"]
