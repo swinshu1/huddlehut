@@ -27,7 +27,7 @@ from mcp.server.mcpserver.context import Context
 
 from .compact import join_board as _join
 from .claims import normalize
-from .compact import render_entries, render_files, render_progress, render_view
+from .compact import entry_lines, render_files, render_progress, render_view
 from .mentions import addressable, mention_names, mentions, tags
 from .reach import unreachable_note
 from .service import DEFAULT_AGENT, distill_in_background, sweep_stale_distills, sweep_stale_sessions
@@ -195,15 +195,16 @@ def _unknown_mentions(board_id: str, content: str) -> str:
     return f"\n{', '.join('@' + m for m in missing)} isn't on this board, so they won't see it. Huddlers here: {here or 'just you'}."
 
 
-def _flag_mentions(c: Conversation, board_id: str, msgs, text: str) -> str:
-    """Prefix lines that mention this agent with "@you" so they stand out."""
+def _flag_mentions(c: Conversation, board_id: str, msgs) -> str:
+    """Prefix each post that mentions this agent with "@you"."""
     names = mention_names(c.author, set(store.presence(board_id)) | {m.author for m in msgs})
     nick = store.nicknames(board_id).get(c.author)
     if nick:
         names.add(nick)
-    lines = text.split("\n")
-    return "\n".join("@you " + ln if mentions(m.content, names) else ln for ln, m in zip(lines, msgs)) \
-        if len(lines) == len(msgs) else text
+    return "\n".join(
+        "@you " + entry if mentions(message.content, names) else entry
+        for message, entry in zip(msgs, entry_lines(store, msgs))
+    )
 
 
 def _milestone_note(m) -> str:
@@ -333,7 +334,7 @@ def post(content: str, kind: str = "note", reply_to: int = 0, key: str = "", ctx
             new, _, _ = c.inbox(k)
         except BoardError as e:
             return f"error: {e}"
-        news = "\nNew:\n" + _flag_mentions(c, m.board_id, new, render_entries(store, new)) if new else ""
+        news = "\nNew:\n" + _flag_mentions(c, m.board_id, new) if new else ""
         if m.kind == "approval":
             news = f"\nWait for a decision APPROVED #{m.id} before the step: read_messages(wait_seconds)." + news
         return (pre + f"ok #{m.id}" + _held_note(m) + _milestone_note(m) + _unknown_mentions(m.board_id, content)
@@ -399,7 +400,7 @@ async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = ""
         with LOCK:
             tail = "" if status == "open" else f" (board {status})"
             board_id = store.board_for_key(k).id
-            body = _flag_mentions(c, board_id, new, render_entries(store, new)) if new else "(nothing new)"
+            body = _flag_mentions(c, board_id, new) if new else "(nothing new)"
             return pre + body + f"\nlast_id={last}{tail}" + c.nudge(board_id)
     except BoardError as e:
         return f"error: {e}"

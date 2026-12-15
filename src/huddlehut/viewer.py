@@ -2,7 +2,7 @@
 
     huddlehut view            # opens http://127.0.0.1:8787
 
-Standard library only; binds to localhost; reads whichever database the boards use.
+Binds to localhost and reads whichever database the boards use.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from .compact import presence_tag
 from .graph import board_graph
 from .reach import reach
 from .mentions import names_agents, tags
+from .post_markdown import has_structured_markdown, render_post
 from . import wake_service
 from .service import distill_in_background, sweep_stale_sessions
 from .store import IDLE_AFTER, MAX_POST_CHARS, USER, BoardError, Message, Store, short_id, short_model
@@ -35,9 +36,21 @@ def _asks_user(name: str):
     return re.compile(rf"(?<![\w-])@(?:{names})(?![\w-])", re.I)
 
 
+def _body(content: str) -> dict:
+    html = render_post(content)
+    return {"content": content, "content_html": html} if html is not None else {"content": content}
+
+
+def _addressed(content: str, name: str) -> str:
+    html = render_post(content)
+    # A leading reference definition can precede the first visible paragraph.
+    separator = "\n\n" if html and ("\n" in content or not html.startswith("<p>")) else " "
+    return f"@{name}{separator}{content}"
+
+
 def _msg(m: Message, snippets: dict[int, str], names: dict[str, str]) -> dict:
     return {"id": m.id, "author": m.author, "name": names.get(m.author) or short_id(m.author),
-            "kind": m.kind, "content": m.content, "at": m.created_at,
+            "kind": m.kind, **_body(m.content), "at": m.created_at,
             "reply_to": m.reply_to, "reply_snippet": snippets.get(m.reply_to) if m.reply_to else None}
 
 
@@ -84,7 +97,7 @@ class Viewer:
                           "tag": presence_tag(p).strip(" ()"), "state": p["state"], "seen_at": p["seen_at"],
                           "files": files.get(a, []), "reach": reachable.get(a)} for a, p in seen.items()}
             # waiting on the user: sessions whose last reply asked them something, and open @user posts
-            waiting = [{"author": a, "name": names.get(a) or short_id(a), "content": p["waiting"],
+            waiting = [{"author": a, "name": names.get(a) or short_id(a), **_body(p["waiting"]),
                         "at": p["waiting_at"], "source": "session"}
                        for a, p in seen.items() if p.get("waiting") and p["state"] == "active"]
             waiting += [dict(_msg(m, snippets, names), source="board")
@@ -111,6 +124,11 @@ class Viewer:
                 "lessons": len(s.list_memories(board_id=b.id)),
             }
 
+    def rename_board(self, board_id: str, name: str) -> dict:
+        with self.lock:
+            board = self.store.rename_board(board_id, name)
+        return {"ok": True, "name": board.name}
+
     # ---- the board's goal: the user sets it and its milestones; changes show in the stream -------------
 
     def _open_board(self, board_id: str):
@@ -123,9 +141,10 @@ class Viewer:
         """The user says something on the board. It's for everyone (posted as @all, which wakes every agent)
         unless it @-names agents, and then it's for them. A bare ping asks them to look at the board.
         With reply_to, it answers that post: addressed to its author, and the ask stops waiting on the user."""
-        content = content.strip()
-        if not content:
+        if not content.strip():
             raise BoardError("say something first")
+        if not has_structured_markdown(content):
+            content = content.strip()
         with self.lock:
             b = self._open_board(board_id)
             if reply_to is not None:
@@ -136,17 +155,17 @@ class Viewer:
                     raise BoardError(f"#{reply_to} is an approval request: approve or deny it")
                 name = self.store.labels(b.id).get(asked.author) or asked.author
                 if asked.author != USER and not names_agents(self.store, b.id, content):
-                    content = f"@{name} {content}"
+                    content = _addressed(content, name)
                 m = self.store.post_to(b, USER, content, kind="answer", reply_to=reply_to)
                 self._answered(b.id, content, everyone=False)
                 wake_service.ensure()
                 return {"ok": True, "id": m.id}
             to_all = bool(ALL_TAG.search(content))  # typed @all: an answer to every open question
             if not names_agents(self.store, b.id, content):
-                content = f"@all {content}"
+                content = _addressed(content, "all")
             elif PING_ONLY.fullmatch(content):
                 content += " take a look at the board"
-            m = self.store.post_to(b, USER, content, kind="question" if content.endswith("?") else "note")
+            m = self.store.post_to(b, USER, content, kind="question" if content.rstrip().endswith("?") else "note")
             if to_all:
                 self.store.answer_open_questions(b.id, m.id)
             self._answered(b.id, content, everyone=to_all)
@@ -300,6 +319,11 @@ def make_handler(viewer: Viewer):
                     case ["api", "boards", b, "post"]:
                         self._json(viewer.post(b, str(body.get("content") or ""),
                                                int(body["reply_to"]) if body.get("reply_to") is not None else None))
+                    case ["api", "boards", b, "rename"]:
+                        name = body["name"]
+                        if not isinstance(name, str):
+                            raise TypeError("name must be a string")
+                        self._json(viewer.rename_board(b, name))
                     case ["api", "boards", b, "close"]:
                         self._json(viewer.close_board(b, str(body.get("outcome") or "")))
                     case ["api", "boards", b, "goal"]:

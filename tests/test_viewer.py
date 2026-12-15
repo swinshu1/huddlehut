@@ -1,6 +1,7 @@
 """The read-only board viewer: JSON API and page."""
 
 import json
+import re
 import threading
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -59,6 +60,8 @@ def test_boards_board_and_transcript(served):
     assert by_kind["promise"]["open"] is True and by_kind["question"]["open"] is False   # answered
     assert by_kind["answer"]["reply_snippet"] == "spans on AST nodes?"
     assert by_kind["status"]["name"] == "mochi" and by_kind["promise"]["name"] == "3f2a"
+    assert by_kind["status"]["content"] == "rewriting the lexer"
+    assert not by_kind["status"].get("content_html")
     assert d["waiting"] == []
 
     store.set_waiting(board.id, "claude-code-1a2b", "Should I rerun the measurement?")
@@ -68,6 +71,88 @@ def test_boards_board_and_transcript(served):
     store.post(key, "claude-code-1a2b", "user said yes", "answer", reply_to=q2.id)
     store.set_waiting(board.id, "claude-code-1a2b", None)
     assert get(f"{base}/api/boards/{board.id}")["waiting"] == []
+
+
+def test_markdown_stream_and_waiting_bodies_preserve_raw_content(served):
+    store, base = served
+    author, waiting_agent = "codex-3f2a", "claude-code-1a2b"
+    board, key = store.create_board("parser", "repo-x", author)
+    store.set_nickname(board.id, author, "mochi")
+    original = store.post(key, author, "Review the lexer changes", "note")
+    literal = f"@mochi #{original.id} src/lexer.py\n**literal**"
+    content = (
+        f"## Parser update\n\n@mochi **Ready** for *review*. See #{original.id} and src/lexer.py.\n\n"
+        "- Preserve spans\n- Check token order\n\n"
+        "[Design notes](https://example.org/design)\n\n"
+        f"```text\n{literal}\n```\n\n"
+        "    indented example\n\nNext steps."
+    )
+    result = store.post(key, author, content, "result", reply_to=original.id)
+    ask = "@user **Approve** the parser update?"
+    question = store.post(key, author, ask, "question")
+    session_question = "Should I run **the checks** with `make test`?"
+    store.set_waiting(board.id, waiting_agent, session_question)
+    user_message = "@mochi\n\n**Review notes** are ready."
+    url = f"{base}/api/boards/{board.id}"
+    reply = post(url + "/post", {"X-Huddlehut": "1"}, {"content": user_message})
+    fenced = "```text\n  code line\n```"
+    broadcast = post(url + "/post", {"X-Huddlehut": "1"}, {"content": fenced})
+    table = (
+        "[guide]: https://example.org/guide\n\nReview notes\n\n"
+        "| Module | Main findings |\n| --- | ---: |\n| Buyer | Read [guide]. |"
+    )
+    shared = post(url + "/post", {"X-Huddlehut": "1"}, {"content": table})
+
+    data = get(url)
+    stream = {message["id"]: message for message in data["stream"]}
+    assert stream[result.id]["content"] == content
+    assert stream[result.id]["reply_to"] == original.id
+    assert stream[result.id]["reply_snippet"] == "Review the lexer changes"
+    formatted = stream[result.id]["content_html"]
+    assert "<h2>Parser update</h2>" in formatted
+    assert "<strong>Ready</strong> for <em>review</em>" in formatted
+    assert "<ul>" in formatted and "<li>Preserve spans</li>" in formatted and "<li>Check token order</li>" in formatted
+    assert 'href="https://example.org/design"' in formatted
+    blocks = re.findall(r"<pre><code(?: [^>]*)?>(.*?)</code></pre>", formatted, re.S)
+    assert [block.rstrip() for block in blocks] == [literal, "indented example"]
+    assert stream[reply["id"]]["content"] == user_message
+    assert "<strong>Review notes</strong>" in stream[reply["id"]]["content_html"]
+    assert stream[broadcast["id"]]["content"] == "@all\n\n" + fenced
+    assert '<pre><code class="language-text">  code line\n</code></pre>' in stream[broadcast["id"]]["content_html"]
+    shared_html = stream[shared["id"]]["content_html"]
+    assert "<th>Module</th>" in shared_html and "<td>Buyer</td>" in shared_html
+    assert 'href="https://example.org/guide"' in shared_html
+
+    waiting = {item["source"]: item for item in data["waiting"]}
+    assert waiting["board"]["id"] == question.id and waiting["board"]["content"] == ask
+    assert "<strong>Approve</strong>" in waiting["board"]["content_html"]
+    assert waiting["session"]["content"] == session_question
+    assert "<strong>the checks</strong>" in waiting["session"]["content_html"]
+    assert "<code>make test</code>" in waiting["session"]["content_html"]
+
+
+def test_markdown_only_links_http_urls_and_keeps_raw_html_and_images_inert(served):
+    store, base = served
+    board, key = store.create_board("parser", "repo-x", "codex-3f2a")
+    content = (
+        "[HTTPS](https://example.org/design) and [HTTP](http://example.org/status)\n\n"
+        "[script URL](javascript:void%280%29) [data URL](data:text/plain,example) "
+        "[local URL](file:///tmp/viewer.txt) [relative URL](notes.md) "
+        "[protocol-relative URL](//example.org/notes) [email](mailto:user@example.org)\n\n"
+        '<mark data-example="true">literal markup</mark>\n\n'
+        "![Figure](https://example.org/figure.png)"
+    )
+    store.post(key, "codex-3f2a", content, "note")
+
+    message = get(f"{base}/api/boards/{board.id}")["stream"][0]
+    assert message["content"] == content
+    formatted = message["content_html"]
+    assert re.findall(r'<a\s[^>]*?\bhref="([^"]+)"', formatted) == [
+        "https://example.org/design",
+        "http://example.org/status",
+    ]
+    assert "<img" not in formatted
+    assert "<mark" not in formatted and "literal markup" in formatted
 
 
 def test_memory_list_and_search(served):
@@ -91,8 +176,10 @@ def test_unknown_board_is_404(served):
     assert e.value.code == 404
 
 
-def post(url, headers=None):
-    req = urllib.request.Request(url, data=b"", method="POST", headers=headers or {})
+def post(url, headers=None, body=None):
+    data = json.dumps(body).encode() if body is not None else b""
+    headers = {**(headers or {}), "Content-Type": "application/json"} if data else headers
+    req = urllib.request.Request(url, data=data, method="POST", headers=headers or {})
     with urllib.request.urlopen(req) as r:
         return json.loads(r.read())
 

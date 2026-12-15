@@ -23,7 +23,8 @@ _LINT = re.compile(
 )
 
 
-_CODE = re.compile(r"(`+)(?:(?!\1).)+?\1", re.S)  # `inline code` and ```blocks```: never rewritten
+# Match whole runs of backticks and skip openers escaped by an odd number of backslashes.
+INLINE_CODE = re.compile(r"(?<![\\`])(?:\\\\)*(`+)(?!`).*?(?<!`)\1(?!`)", re.S)
 
 
 def tidy(text: str) -> str:
@@ -31,7 +32,7 @@ def tidy(text: str) -> str:
         return text
     # tidy only the prose between code spans: commands and snippets must arrive byte for byte
     parts, last = [], 0
-    for m in _CODE.finditer(text):
+    for m in INLINE_CODE.finditer(text):
         parts += [_tidy_prose(text[last:m.start()]), m.group(0)]
         last = m.end()
     parts.append(_tidy_prose(text[last:]))

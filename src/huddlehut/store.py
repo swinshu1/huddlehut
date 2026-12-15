@@ -516,6 +516,16 @@ class Store:
         )
         return self.get_board(board_id), key
 
+    def rename_board(self, board_id: str, name: str) -> Board:
+        """Change a board's display name, including after it closes."""
+        name = name.strip()
+        if not name:
+            raise BoardError("enter a board name")
+        row = self._one("UPDATE boards SET name=? WHERE id=? RETURNING *", (name, board_id))
+        if not row:
+            raise BoardError(f"no board {board_id}")
+        return _board(row)
+
     def get_board(self, board_id: str) -> Board:
         row = self._one("SELECT * FROM boards WHERE id = ?", (board_id,))
         if not row:
@@ -632,10 +642,18 @@ class Store:
             kind = "note"
         if not content.strip():
             raise BoardError("empty message")
+        from .post_markdown import has_structured_markdown, post_prose
         from .tidy import tidy
 
-        content = tidy(content)  # "474 pass, ruff+mypy clean" -> "tests pass"
-        content, conflicts = self._quiet_files(board, author, kind, content)
+        conflicts: list = []
+        if has_structured_markdown(content):
+            if kind == "status":
+                top = (self.presence(board.id).get(author) or {}).get("toplevel")
+                conflicts = self._claim_post_paths(board.id, author, post_prose(content), top)
+        else:
+            content = tidy(content)  # "474 pass, ruff+mypy clean" -> "tests pass"
+            content, conflicts = self._quiet_files(board, author, kind, content)
+            content = content.strip()
         if len(content) > MAX_POST_CHARS:
             raise BoardError(
                 f"{len(content)} chars, max {MAX_POST_CHARS}. Every agent rereads posts: "
@@ -648,11 +666,17 @@ class Store:
         row = self._one(
             "INSERT INTO messages (board_id, author, kind, content, created_at, reply_to)"
             " VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
-            (board.id, author, kind, content.strip(), time.time(), reply_to or None),
+            (board.id, author, kind, content, time.time(), reply_to or None),
         )
         m = self.get_message(row["id"])
         m.conflicts = conflicts  # files named in a status that someone else holds
         return m
+
+    def _claim_post_paths(self, board_id: str, author: str, prose: str, top: str | None) -> list:
+        from .claims import normalize, owned_paths
+
+        paths = list(dict.fromkeys(normalize(path, top) for path in owned_paths(prose)))
+        return self.claim(board_id, author, paths, top) if paths else []
 
     def _quiet_files(self, board: Board, author: str, kind: str, content: str) -> tuple[str, list]:
         """Keep file names out of posts; the inventory already shows who works on what.
@@ -660,19 +684,30 @@ class Store:
         - status: files it says it owns ("own src/parser/*") are claimed into the inventory
         - status and note: the author's own claimed files are dropped
         Files someone else holds stay in the text, since there the name is information."""
-        from .claims import normalize, overlap, owned_paths, strip_file_lists, strip_paths
+        from .claims import normalize, overlap, strip_file_lists, strip_paths
+        from .tidy import INLINE_CODE
 
-        text = strip_file_lists(content)
+        # Keep literal code intact when applying the file-inventory rules to surrounding prose.
+        marker = "\x01"
+        while marker in content:
+            marker += "\x01"
+        code: list[str] = []
+
+        def hide_code(match: re.Match) -> str:
+            code.append(match.group())
+            return f"{marker}{len(code) - 1}{marker}"
+
+        text = strip_file_lists(INLINE_CODE.sub(hide_code, content))
         conflicts: list = []
         if kind in ("status", "note"):
             top = (self.presence(board.id).get(author) or {}).get("toplevel")
             if kind == "status":
-                named = list(dict.fromkeys(normalize(p, top) for p in owned_paths(text)))
-                if named:
-                    conflicts = self.claim(board.id, author, named, top)
+                conflicts = self._claim_post_paths(board.id, author, text, top)
             own = [c["path"] for c in self.claims(board.id) if c["agent"] == author]
             if own:
                 text = strip_paths(text, lambda p: any(overlap(normalize(p, top), o) for o in own))
+        if code:
+            text = re.sub(rf"{marker}(\d+){marker}", lambda m: code[int(m[1])], text)
         if text.strip() != content.strip() and len(text.strip(" .,;:")) < 3:
             text = "working"  # the whole post was file names (a short post like "42" or "ok" stays)
         return text, conflicts

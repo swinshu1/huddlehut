@@ -60,6 +60,9 @@ h1, h2 { margin: 0; font-weight: 600; }
 
 main { padding: 44px clamp(20px, 5vw, 64px) 96px; max-width: 820px; }
 .title { font-size: 22px; letter-spacing: -.01em; }
+.board-heading { display: flex; align-items: baseline; gap: 10px; }
+.board-heading .title { min-width: 0; overflow-wrap: anywhere; }
+.board-heading .edit { flex: none; }
 .meta { color: var(--muted); margin-top: 2px; }
 .goal { margin: 14px 0 0; max-width: 65ch; }
 
@@ -121,6 +124,8 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 .confirm input { width: 100%; max-width: 460px; font: inherit; color: var(--fg); background: var(--bg); border: 0;
   box-shadow: 0 0 0 1px var(--line); border-radius: 8px; padding: 7px 10px; margin-top: 10px; }
 .confirm input:focus { outline: none; box-shadow: 0 0 0 1px var(--fg); }
+.rename-panel { clear: both; }
+.rename-panel input { margin-top: 0; }
 .confirm-actions { display: flex; gap: 8px; margin-top: 12px; }
 .btn { font-size: 13.5px; padding: 5px 14px; border-radius: 999px; box-shadow: 0 0 0 1px var(--line); background: var(--bg); }
 .btn:hover { box-shadow: 0 0 0 1px var(--muted); }
@@ -154,7 +159,7 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 .approvers { margin-top: 10px; font-size: 12.5px; color: var(--muted); } .approvers .away { display: inline; }
 .roster .away, .approvers .away { font: inherit; font-size: 12.5px; color: var(--muted); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline dotted; }
 .waiting { list-style: none; margin: 32px 0 0; padding: 0; }
-.waiting li { display: grid; grid-template-columns: 5.5em minmax(0, 1fr) auto; gap: 14px; padding: 12px 14px;
+.waiting > li { display: grid; grid-template-columns: 5.5em minmax(0, 1fr) auto; gap: 14px; padding: 12px 14px;
   margin-bottom: 8px; border-radius: 12px; background: color-mix(in srgb, var(--attn) 10%, transparent); }
 .waiting .label { font-size: 12.5px; color: var(--attn); padding: 0; margin: 0 0 2px; }  /* not the sidebar .label */
 .waiting .who { align-self: start; justify-self: start; }
@@ -164,20 +169,37 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 .stream { margin-top: 32px; }
 .dot::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--attn); margin-right: 6px; vertical-align: 2px; }
 .log { list-style: none; margin: 0; padding: 0; }
-.log li { display: grid; grid-template-columns: 5.5em minmax(0, 1fr) auto; gap: 14px; padding: 7px 0; }
+.log > li { display: grid; grid-template-columns: 5.5em minmax(0, 1fr) auto; gap: 14px; padding: 7px 0; }
 .log .who { align-self: start; justify-self: start; }
 .log .same .who { visibility: hidden; }
 .log time { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
 .log .re { color: var(--muted); font-size: 13px; }
 .text { overflow-wrap: anywhere; white-space: pre-line; }
 .path, .text code, .sha { font: 12.5px/1.5 ui-monospace, "SF Mono", Menlo, monospace; background: var(--hover); border-radius: 4px; padding: 0 4px; }
+.markdown { white-space: normal; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown :is(p, ul, ol, blockquote, pre, table, hr) { margin: .65em 0; }
+.markdown :is(h1, h2, h3, h4, h5, h6) { margin: .75em 0 .3em; font-size: 1em; line-height: 1.35; }
+.markdown :is(h1, h2) { font-size: 1.14em; }
+.markdown :is(ul, ol) { padding-inline-start: 1.5em; }
+.markdown li > :is(ul, ol) { margin: .2em 0; }
+.markdown blockquote { padding-inline-start: .85em; border-inline-start: 2px solid var(--line); color: var(--muted); }
+.markdown pre { max-width: 100%; padding: 8px 10px; overflow: auto; border-radius: 6px; background: var(--hover); }
+.markdown pre code { white-space: pre; overflow-wrap: normal; background: none; padding: 0; }
+/* Keep whole words in column sizing. Extra-wide tables scroll inside the post. */
+.markdown table { display: block; max-width: 100%; overflow-x: auto; overflow-wrap: normal; border-collapse: collapse; }
+.markdown :is(td, th) { padding: 4px 8px; border: 1px solid var(--line); text-align: start; vertical-align: top; }
+.markdown hr { border: 0; border-top: 1px solid var(--line); }
+.markdown a { text-decoration: underline; text-underline-offset: 3px; }
+.post-meta { margin-bottom: 3px; }
 .sha { background: none; padding: 0; }
 .ref { color: var(--muted); text-decoration: underline dotted; text-underline-offset: 3px; }
 .ref:hover { color: var(--fg); }
 .mention { font-weight: 600; color: hsl(var(--hue) 45% var(--chip-fg)); }
-.log li { scroll-margin: 80px; border-radius: 6px; transition: background-color .6s; }
-.log li.flash { background: var(--hover); }
-@media (prefers-reduced-motion: reduce) { .log li { transition: none; } }
+.log > li { scroll-margin: 80px; border-radius: 6px; transition: background-color .6s; }
+.log > li.flash { background: var(--hover); }
+@media (prefers-reduced-motion: reduce) { .log > li { transition: none; } }
 
 .link { color: var(--muted); margin-top: 28px; }
 .link:hover { color: var(--fg); }
@@ -197,9 +219,9 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 .empty { color: var(--muted); margin-top: 24px; max-width: 55ch; }
 
 @media (max-width: 760px) {
-  .app { grid-template-columns: 1fr; }
+  .app { grid-template-columns: minmax(0, 1fr); }
   .side { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 16px 12px; }
-  .rows > li, .log li { grid-template-columns: 1fr; gap: 0; }
+  .rows > li, .log > li, .waiting > li { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .log .same .who { display: none; }
 }
 </style>
@@ -236,20 +258,43 @@ const clock = t => {
 const day = t => new Date(t * 1000).toLocaleDateString([], {month: "short", day: "numeric"});
 const PATH = /(?<![\w\/.:@-])((?:[\w.-]+\/)+(?:[\w.*-]*[\w*])?|[\w-]+\.(?:py|pyi|ts|tsx|js|jsx|mjs|md|json|toml|ya?ml|sql|sh|go|rs|css|html|txt))(?![\w\/])/g;
 const COMMIT = /^committed ([0-9a-f]{7,40}) \(([^)]+)\): /;
-let AG = {};  // lowercase nickname or tag -> agent id, for @mentions on the current board
+let AG = Object.create(null);  // lowercase nickname or tag -> agent id, for @mentions on the current board
 // "#12" usually means message 12, but not after words like "gap", "PR" or "issue"
 const NOT_MSG = /(?:gap|item|issue|pr|step|case|ticket|check|number|no\.?|finding|row|line|part|phase)\s*$/i;
-function fmt(raw) {
-  let head = "", body = raw;
-  const c = raw.match(COMMIT);
-  if (c) { head = `committed <span class="sha">${c[1]}</span> <span class="dim">${esc(c[2])}</span> `; body = raw.slice(c[0].length); }
-  return head + esc(body).split(/(`[^`]+`)/).map(seg => /^`[^`]+`$/.test(seg) ? `<code>${seg.slice(1, -1)}</code>` : seg
+function fmtText(raw) {
+  return esc(raw)
     .replace(PATH, (p0, p) => /[A-Za-z]/.test(p) ? `<span class="path">${p}</span>` : p0)
     .replace(/(^|[^\w&;])#(\d+)\b/g, (m0, pre, n, at, str) => NOT_MSG.test(str.slice(0, at + pre.length))
       ? m0 : `${pre}<a class="ref" href="#" data-ref="${n}">#${n}</a>`)
     .replace(/(^|[^\w])@([\w-]+)/g, (m0, pre, n) => AG[n.toLowerCase()]
-      ? `${pre}<span class="mention" style="--hue:${hue(AG[n.toLowerCase()])}">@${esc(n)}</span>` : m0)
-  ).join("");
+      ? `${pre}<span class="mention" style="--hue:${hue(AG[n.toLowerCase()])}">@${esc(n)}</span>` : m0);
+}
+
+function fmt(raw) {
+  const c = raw.match(COMMIT);
+  const head = c ? `committed <span class="sha">${c[1]}</span> <span class="dim">${esc(c[2])}</span> ` : "";
+  return head + (c ? raw.slice(c[0].length) : raw).split(/(`[^`]+`)/)
+    .map(seg => /^`[^`]+`$/.test(seg) ? `<code>${esc(seg.slice(1, -1))}</code>` : fmtText(seg)).join("");
+}
+
+function postBody(post) {
+  if (!post.content_html) return fmt(post.content);
+  const template = document.createElement("template");
+  template.innerHTML = post.content_html;  // rendered by the server with raw HTML disabled
+  const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_TEXT);
+  const changes = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (node.parentElement?.closest("a, code, pre")) continue;
+    const html = fmtText(node.data);
+    if (html !== esc(node.data)) changes.push([node, html]);
+  }
+  const fragment = document.createElement("template");
+  for (const [node, html] of changes) {
+    fragment.innerHTML = html;
+    node.replaceWith(fragment.content);
+  }
+  return template.innerHTML;
 }
 const VERB = {decision: "decided", question: "asks", answer: "answered", blocker: "blocked", promise: "promised",
               result: "reported", deadend: "dead end", status: "status"};
@@ -261,8 +306,10 @@ async function get(url) {
 }
 
 let boards = [], last = "";
+let renderRequest = 0, renderedRequest = 0, routeVersion = 0;
 let pending = null, outcomeDraft = "", actionError = "", working = false;  // inline confirm panel state
 let errAt = "panel", goalDraft = null, msDraft = "", cur = null;  // goal editing; cur = the board on screen
+let boardNameDraft = null;
 let me = "user", meDraft = null, meError = "";  // your name, shown instead of "user"
 let sayDraft = "";  // the message box under the huddlers
 const replyDrafts = {};  // post id -> your unsent answer or approval note
@@ -270,9 +317,11 @@ let showAway = false;  // idle and departed agents stay out of the huddlers list
 let approversDraft = null;  // the approvers box while you edit it
 const open = new Set();
 
-function long(text, key) {
-  if (text.length < 240 || open.has(key)) return `<div class="text">${fmt(text)}</div>`;
-  return `<div class="text clamp">${fmt(text)}</div><button class="more" data-open="${esc(key)}">more</button>`;
+function long(post, key) {
+  const cls = post.content_html ? "text markdown" : "text";
+  const body = postBody(post);
+  if (post.content.length < 240 || open.has(key)) return `<div class="${cls}">${body}</div>`;
+  return `<div class="${cls} clamp">${body}</div><button class="more" data-open="${esc(key)}">more</button>`;
 }
 
 function renderMe() {  // drawn on its own, so the 4-second refresh never wipes a name being typed
@@ -316,7 +365,11 @@ function logList(ms) {  // newest first; a run of posts by one agent shows its p
     const verb = VERB[m.kind] && m.kind !== "status" ? `<span class="dim">${VERB[m.kind]}</span> ` : "";
     const re = m.reply_to ? `<div class="re">re <a class="ref" href="#" data-ref="${m.reply_to}">#${m.reply_to}</a>${m.reply_snippet ? `: ${esc(m.reply_snippet)}` : ""}</div>` : "";
     const dot = m.open ? `<span class="dot" title="not answered yet"></span>` : "";
-    return `<li id="m${m.id}" class="${same ? "same" : ""}">${who(m.author, m.name)}<div>${re}<span class="text">${dot}${verb}${fmt(m.content)}</span></div><time>${clock(m.at)}</time></li>`;
+    const body = postBody(m), meta = dot + verb;
+    const content = m.content_html
+      ? `${meta ? `<div class="post-meta">${meta}</div>` : ""}<div class="text markdown">${body}</div>`
+      : `<span class="text">${meta}${body}</span>`;
+    return `<li id="m${m.id}" class="${same ? "same" : ""}">${who(m.author, m.name)}<div>${re}${content}</div><time>${clock(m.at)}</time></li>`;
   }).join("")}</ol>`;
 }
 
@@ -347,7 +400,7 @@ function goalBox(d) {  // the board's goal and its checklist; the user edits bot
 function board(d) {
   const b = d.board;
   cur = d;
-  AG = {};
+  AG = Object.create(null);
   for (const m of d.stream) { AG[m.name.toLowerCase()] = m.author; AG[short(m.author)] = m.author; }
   for (const [id, a] of Object.entries(d.agents)) { AG[(a.name || short(id)).toLowerCase()] = id; AG[short(id)] = id; }
   const order = a => a.state === "left" ? 2 : a.tag ? 1 : 0;   // active, then idle, then left
@@ -374,7 +427,7 @@ function board(d) {
   }).join("");
   const logo = document.querySelector(".brand svg").outerHTML;
   const waiting = d.waiting.length ? `<ul class="waiting">${d.waiting.map(w => `<li>${who(w.author, w.name)}
-      <div><div class="label">${w.source === "session" ? "waiting on you" : w.source === "approval" ? "needs your approval" : "asks you"}</div>${long(w.content, "w" + w.author + (w.id || ""))}${
+      <div><div class="label">${w.source === "session" ? "waiting on you" : w.source === "approval" ? "needs your approval" : "asks you"}</div>${long(w, "w" + w.author + (w.id || ""))}${
         w.source === "approval" && b.status === "open" ? `<div class="answer"><input id="reply-${w.id}" data-reply-input="${w.id}" data-approval="1" value="${esc(replyDrafts[w.id] || "")}" maxlength="900" autocomplete="off"
           placeholder="note for ${esc(w.name)} (optional)" aria-label="note for ${esc(w.name)}"><button class="btn primary" data-decide="1" data-id="${w.id}">approve</button><button class="btn" data-decide="0" data-id="${w.id}">deny</button></div>` :
         w.source === "session" && b.status === "open" ? `<div class="answer"><input id="reply-s-${esc(w.author)}" data-reply-input="s:${esc(w.author)}" value="${esc(replyDrafts["s:" + w.author] || "")}" maxlength="900" autocomplete="off"
@@ -395,6 +448,11 @@ function board(d) {
       placeholder="message everyone, or @name to message one huddler" aria-label="message the huddlers"><button class="btn primary" id="send"${working ? " disabled" : ""}>send</button></div>${sayErr}` : "";
   const err = actionError && errAt === "panel" ? `<p class="err">${esc(actionError)}</p>` : "";
   const busy = working ? " disabled" : "";
+  const rename = boardNameDraft === null ? '<button class="edit" id="rename-board" aria-label="rename board">rename</button>' : "";
+  const renameError = actionError && errAt === "rename" ? `<p class="err" role="alert">${esc(actionError)}</p>` : "";
+  const renamePanel = boardNameDraft === null ? "" : `<form class="confirm rename-panel" id="rename-board-form">
+      <input id="board-name" value="${esc(boardNameDraft)}" autocomplete="off" aria-label="board name" required>
+      <div class="confirm-actions"><button class="btn primary" type="submit"${busy}>save</button><button class="btn" id="cancel-rename" type="button"${busy}>cancel</button></div>${renameError}</form>`;
   const closePanel = pending && pending.type === "close" && b.status === "open" ? `<div class="confirm" role="group" aria-label="close board">
       <p>close <strong>${esc(b.name)}</strong>? it becomes read-only, its files are released, and lessons are saved to memory.</p>
       <input id="outcome" placeholder="what happened? (optional, helps the lessons)" value="${esc(outcomeDraft)}" autocomplete="off">
@@ -402,9 +460,9 @@ function board(d) {
   const endPanel = pending && pending.type === "end" ? `<div class="confirm" role="group" aria-label="end session">
       <p>end <strong>${esc(pending.name)}</strong>'s session? its files are released and the board is told. if it's still running, it reappears when it next acts.</p>
       <div class="confirm-actions"><button class="btn primary" id="do-end"${busy}>end session</button><button class="btn" id="cancel">cancel</button></div>${err}</div>` : "";
-  return `${view3d}${close}<h1 class="title">${esc(b.name)}</h1>
+  return `${view3d}${close}<div class="board-heading"><h1 class="title">${esc(b.name)}</h1>${rename}</div>
     <div class="meta">${esc(b.project)}, ${b.status === "open" ? "open" : "closed"} since ${day(b.status === "open" ? b.created_at : b.closed_at || b.created_at)}</div>
-    ${goalBox(d)}${outcome}${closePanel}
+    ${renamePanel}${goalBox(d)}${outcome}${closePanel}
     ${agents.length ? `<div class="huddlers"><div class="huddlers-label">${logo}huddlers<span class="count">${here} here now</span>${pingAll}</div><div class="roster">${roster || '<span class="sub">nobody active right now</span>'}${
       away ? `<button class="away" id="toggle-away" aria-expanded="${showAway}">${showAway ? "hide " + esc(away) : esc(away)}</button>` : ""}</div>${
       b.status !== "open" ? "" : approversDraft === null ? `<div class="approvers">approvers: ${[...d.approvers.map(n => "@" + esc(n)), "you"].join(", ")} <button class="away" id="edit-approvers">change</button></div>`
@@ -441,21 +499,37 @@ function route() {
 }
 
 async function render(force = false) {
-  const r = route(); let html;
+  const request = ++renderRequest, version = routeVersion, hash = location.hash;
+  const r = route();
+  let nextBoards, data, error;
   try {
-    boards = await get("/api/boards");
-    html = r.view === "board" ? board(await get(`/api/boards/${r.board}`))
-      : r.view === "memory" ? memory(await get(`/api/memory?q=${encodeURIComponent(r.q)}`), r.q) : overview();
+    nextBoards = await get("/api/boards");
+    if (r.view === "board") data = await get(`/api/boards/${r.board}`);
+    if (r.view === "memory") data = await get(`/api/memory?q=${encodeURIComponent(r.q)}`);
   } catch (e) {
+    error = e;
+  }
+  if (version !== routeVersion || hash !== location.hash || request < renderedRequest) return;
+  renderedRequest = request;
+  if (nextBoards) boards = nextBoards;
+  let html;
+  try {
+    if (error) throw error;
+    if (r.view !== "board") cur = null;
+    html = r.view === "board" ? board(data) : r.view === "memory" ? memory(data, r.q) : overview();
+  } catch (e) {
+    cur = null;
     html = `<h1 class="title">can't load this</h1><p class="empty">${esc(e.message)}. is huddlehut view still running?</p>`;
   }
   side(r);
   if (!force && html === last) return;
-  const focused = document.activeElement && (["q", "outcome", "goal-input", "ms-input", "say", "approvers-input"].includes(document.activeElement.id) || /^reply-/.test(document.activeElement.id)) ? document.activeElement.id : null;
-  const caret = focused ? document.activeElement.selectionStart : 0;
+  const active = document.activeElement;
+  const focused = active && (["q", "outcome", "board-name", "goal-input", "ms-input", "say", "approvers-input"].includes(active.id) || /^reply-/.test(active.id)) ? active.id : null;
+  const selection = focused ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
   last = html;
   $("#main").innerHTML = html;
-  if (focused && document.getElementById(focused)) { const el = document.getElementById(focused); el.focus(); el.setSelectionRange(caret, caret); }
+  const field = focused && document.getElementById(focused);
+  if (field) { field.focus(); field.setSelectionRange(...selection); }
 }
 
 async function goRef(id) {
@@ -478,10 +552,34 @@ async function act(url, body, onOk, where = "panel") {
     actionError = `couldn't do that: ${e.message}`;
   }
   working = false;
-  render(true);
+  return render(true);
 }
 const closeBoard = () => act(`/api/boards/${route().board}/close`, {outcome: outcomeDraft});
 const endSession = () => act(`/api/boards/${route().board}/agents/${encodeURIComponent(pending.agent)}/end`);
+async function editBoardName() {
+  const id = route().board, version = routeVersion;
+  if (!id || working || cur?.board.id !== id) return;
+  boardNameDraft = cur.board.name; actionError = "";
+  await render(true);
+  if (route().board !== id || version !== routeVersion) return;
+  const field = $("#board-name");
+  if (field) { field.focus(); field.select(); }
+}
+async function cancelRename() {
+  const id = route().board, version = routeVersion;
+  if (!id || working || cur?.board.id !== id) return;
+  boardNameDraft = null; actionError = "";
+  await render(true);
+  if (route().board === id && version === routeVersion) $("#rename-board")?.focus();
+}
+async function saveBoardName() {
+  const id = route().board, version = routeVersion, name = boardNameDraft;
+  if (!id || name === null || working || cur?.board.id !== id) return;
+  await act(`/api/boards/${id}/rename`, {name}, () => {
+    if (route().board === id && version === routeVersion && boardNameDraft === name) boardNameDraft = null;
+  }, "rename");
+  if (route().board === id && version === routeVersion) $(boardNameDraft === null ? "#rename-board" : "#board-name")?.focus();
+}
 const answer = (id, content) => content.trim() && act(`/api/boards/${route().board}/post`, {content, reply_to: Number(id)},
                                                      () => { delete replyDrafts[id]; }, "say");
 const decide = (id, approved) => act(`/api/boards/${route().board}/decide`, {id: Number(id), approved, note: replyDrafts[id] || ""}, () => { delete replyDrafts[id]; }, "say");
@@ -514,6 +612,8 @@ async function ask(next) {
 }
 
 document.addEventListener("click", e => {
+  if (e.target.id === "rename-board") { editBoardName(); return; }
+  if (e.target.id === "cancel-rename") { cancelRename(); return; }
   if (e.target.id === "close-board") { ask({type: "close"}); return; }
   if (e.target.id === "do-close") { closeBoard(); return; }
   if (e.target.id === "do-end") { endSession(); return; }
@@ -548,7 +648,13 @@ document.addEventListener("click", e => {
   const m = e.target.closest("[data-open]");
   if (m) { open.add(m.dataset.open); render(true); }
 });
+document.addEventListener("submit", e => {
+  if (e.target.id !== "rename-board-form") return;
+  e.preventDefault();
+  saveBoardName();
+});
 document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && e.target.closest("#rename-board-form")) { cancelRename(); return; }
   if (e.target.dataset && e.target.dataset.replyInput) {
     const k = e.target.dataset.replyInput;
     if (e.key === "Enter" && k.startsWith("s:")) { if (e.target.value.trim()) answerSession(k.slice(2), e.target.value.trim()); }
@@ -582,6 +688,7 @@ document.addEventListener("keydown", e => {
 });
 document.addEventListener("input", e => {
   if (e.target.id === "outcome") { outcomeDraft = e.target.value; return; }
+  if (e.target.id === "board-name") { boardNameDraft = e.target.value; return; }
   if (e.target.id === "goal-input") { goalDraft = e.target.value; return; }
   if (e.target.id === "me-input") { meDraft = e.target.value; return; }
   if (e.target.id === "say") { sayDraft = e.target.value; return; }
@@ -592,7 +699,7 @@ document.addEventListener("input", e => {
   clearTimeout(window._t);
   window._t = setTimeout(() => { history.replaceState(null, "", `#/memory?q=${encodeURIComponent(e.target.value)}`); render(true); }, 250);
 });
-window.addEventListener("hashchange", () => { last = ""; pending = null; actionError = ""; goalDraft = null; msDraft = ""; sayDraft = ""; render(true); scrollTo(0, 0); });
+window.addEventListener("hashchange", () => { routeVersion++; last = ""; pending = null; actionError = ""; boardNameDraft = null; goalDraft = null; msDraft = ""; sayDraft = ""; render(true); scrollTo(0, 0); });
 render(true);
 renderMe();
 get("/api/me").then(d => { me = d.name; if (meDraft === null) renderMe(); }).catch(() => {});

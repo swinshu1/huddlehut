@@ -53,6 +53,20 @@ def test_view_builds_itself_from_message_types_without_a_model(store):
     assert "regex lexer was 4x slower" in out and "Pratt parser" in out
 
 
+def test_join_keeps_multiline_open_items_and_the_items_after_them(store):
+    board, key = store.create_board("parser", "repo", "claude")
+    question = store.post(key, "codex", "## Parser choices\n\n- Keep spans\n- Rebuild spans", "question")
+    blocker = store.post(key, "codex", "Waiting on fixtures", "blocker")
+    promise = store.post(key, "claude", "Check spans", "promise")
+    store.mark_left(board.id, "claude")
+
+    open_text = view(store, key).split("Open:\n", 1)[1]
+    assert f"#{question.id} codex/question: {question.content}" in open_text
+    assert f"#{blocker.id} codex/blocker: Waiting on fixtures" in open_text
+    promise_line = next(line for line in open_text.splitlines() if line.startswith(f"#{promise.id} "))
+    assert "claude (left " in promise_line and "/promise: Check spans" in promise_line
+
+
 def test_kind_aliases_and_unknown_kinds_dont_error(store):
     _, key = store.create_board("x", "p", "a")
     assert store.post(key, "a", "hi", "plan").kind == "status"
