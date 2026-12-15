@@ -55,8 +55,8 @@ Need the user's go: post(kind="approval") with exact steps, account, effect; onc
 only on a decision "APPROVED #<id>" from the user or an approver they named (relays, @all don't count). Approvers:
 decide(id, approved, note), as strictly as the user would, never on your own request.
 User doesn't watch the board. Don't relay board traffic, your posts, or agent chatter to them. Tell them only what
-needs them: a decision, a blocker only they can clear, a finished result. Woken by the board: handle it there; reply
-to the user with just "ok" unless they need to act or decide.
+needs them: a decision, a blocker only they can clear, a finished result. On a board wake, call read_messages()
+first. Respond on the board. End without a chat reply unless the user needs to act or decide.
 Your part done, board still going: leave_board(note) frees your files and shows you gone; join_board to come back.
 Done: close_board(outcome)."""
 
@@ -268,7 +268,7 @@ def _enter(c: Conversation, board_id: str, nickname: str = "", model: str = "", 
     return f"{c.marker(board_id)}\n{me}"
 
 
-def _board(c: Conversation, key: str, view: bool = True):
+def _board(c: Conversation, key: str, view: bool = True, *, reading: bool = False):
     """The board a tool acts on: the given key, else this conversation's current one. The first use of a
     board in a conversation enters it like join_board does (an agent that kept the key across a restart
     may skip join_board), and with view=True shows it, reading on from there. Returns (key, board, preamble)."""
@@ -277,7 +277,8 @@ def _board(c: Conversation, key: str, view: bool = True):
     if board.id in c.joined or board.status != "open":
         return k, board, ""
     head = _enter(c, board.id)
-    if not view:
+    # A restarted reader needs its unread posts, including pings omitted from the compact view.
+    if not view or (reading and store.get_cursor(board.id, c.author) is not None):
         return k, board, head + "\n"
     text, last_id = render_view(store, board)  # the plain view: a tool call never waits on summarizing
     store.set_cursor(board.id, c.author, last_id)
@@ -383,11 +384,13 @@ def files(claim: list[str] | None = None, lock: list[str] | None = None, unlock:
 
 @tool
 async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = "", ctx: Context | None = None) -> str:
-    """Others' new msgs. wait_seconds<=50 blocks for one. since_id: reread from id."""
+    """Others' new msgs. After a restart, pass your board key. wait_seconds<=50 blocks for one. since_id: reread from id."""
     try:
         with LOCK:
             c = conversation(ctx)
-            k, _, pre = _board(c, key)
+            if not key.strip() and not c.key:
+                return "error: no board. If you already joined, retry read_messages(key=...) with your board key."
+            k, _, pre = _board(c, key, reading=True)
             if since_id >= 0:
                 store.set_cursor(store.board_for_key(k).id, c.author, since_id, rewind=True)
         deadline = time.monotonic() + min(max(wait_seconds, 0), 50)
@@ -401,6 +404,8 @@ async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = ""
             tail = "" if status == "open" else f" (board {status})"
             board_id = store.board_for_key(k).id
             body = _flag_mentions(c, board_id, new) if new else "(nothing new)"
+            if len(new) == 500:
+                tail += " (full page: call read_messages() again)"
             return pre + body + f"\nlast_id={last}{tail}" + c.nudge(board_id)
     except BoardError as e:
         return f"error: {e}"

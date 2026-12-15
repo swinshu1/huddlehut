@@ -54,6 +54,8 @@ def test_restarted_session_that_skips_join_keeps_its_name(db_url):
     async def session(**env):
         async with stdio_client(_params(db_url, "claude-code", **env)) as (r, w), ClientSession(r, w) as s:
             await s.initialize()
+            retry = await _call(s, "read_messages")
+            assert "read_messages(key=...)" in retry and key not in retry
             return await _call(s, "read_messages", key=key)
 
     async def run():
@@ -63,13 +65,17 @@ def test_restarted_session_that_skips_join_keeps_its_name(db_url):
             await s.initialize()
             joined = await _call(s, "join_board", key=key, nickname="pebble")
         store.post(key, "claude-code-aaaa", "@pebble seeds rebuilt?", "question")
+        store.post(key, "claude-code-aaaa", "@pebble review the original parser")
+        for n in range(5):
+            store.post(key, "claude-code-aaaa", f"Update {n}")
         back = await session(CLAUDE_CODE_SESSION_ID="sess-7")
         return joined, back
 
     joined, back = anyio.run(run)
     assert MARKER.search(back).group(2) == MARKER.search(joined).group(2)
     assert "You're pebble here." in back and "seeds rebuilt?" in back
-    assert back.endswith("(nothing new)\nlast_id=" + str(store.max_message_id(board.id)))   # not shown twice
+    assert back.count("@pebble review the original parser") == 1 and "lexer done" not in back
+    assert back.endswith("last_id=" + str(store.max_message_id(board.id)))
 
 
 def test_files_and_goal_enter_without_the_full_view(db_url):

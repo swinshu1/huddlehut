@@ -16,7 +16,8 @@ def test_stop_lets_an_agent_waiting_on_the_user_stop(env, repo, monkeypatch, cap
     assert run("stop", {"session_id": "S1", "last_assistant_message": WAITING}, monkeypatch, capsys) is None
     assert len(store.unread(board.id, ME)) == 1                 # kept for its next turn, not consumed
     out = run("stop", {"session_id": "S1", "last_assistant_message": "Done. tests pass."}, monkeypatch, capsys)
-    assert "rerun the milestone check" in out["hookSpecificOutput"]["additionalContext"]
+    assert out["hookSpecificOutput"]["additionalContext"] == hook.WAKE_NOTICE
+    assert len(store.unread(board.id, ME)) == 1
 
 
 def test_waiter_does_not_wake_an_agent_waiting_on_the_user(env, repo, monkeypatch, capsys):

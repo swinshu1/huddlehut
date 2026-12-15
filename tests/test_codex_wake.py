@@ -1,11 +1,15 @@
-"""The wake service queues explicit board pings to idle Codex threads."""
+"""The wake service signals idle Codex threads for explicit board pings."""
 
 import json
 import re
-import sys
 import threading
 import time
 from concurrent.futures import Executor, Future
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import pytest
+from websockets.exceptions import ConnectionClosedError
 
 from huddlehut import codex_wake, hook, wake_service
 from test_hooks import bash, env, link, run  # noqa: F401  (env is a fixture)
@@ -31,6 +35,57 @@ def codex_link(board, me, monkeypatch, capsys, sid="C1", key="", transcript_path
     if transcript_path:
         inp["transcript_path"] = transcript_path
     return run("post-tool", inp, monkeypatch, capsys, client="codex")
+
+
+@pytest.fixture
+def app_server(tmp_path, monkeypatch):
+    """Capture requests to a fixture daemon without starting Codex or opening a socket."""
+    daemon = SimpleNamespace(mode="idle", calls=[], connections=[])
+    socket = str(tmp_path / "codex.sock")
+
+    class Connection:
+        def __init__(self):
+            self.responses = []
+
+        def send(self, data):
+            request = json.loads(data)
+            daemon.calls.append(request)
+            method = request["method"]
+            if method == "initialized" or (method == "thread/resume" and daemon.mode == "eof"):
+                return
+            reply = {"jsonrpc": "2.0", "id": request["id"]}
+            if method == "initialize":
+                reply["result"] = {"userAgent": "codex-fixture"}
+            elif method == "thread/resume":
+                status = "active" if daemon.mode == "active" else "idle"
+                reply["result"] = {"thread": {"id": "C1", "status": {"type": status}}}
+            else:
+                assert method == "turn/start"
+                if daemon.mode == "malformed":
+                    self.responses.append("{invalid")
+                    return
+                if daemon.mode == "rpc_error":
+                    reply["error"] = {"code": -32000, "message": "test turn unavailable"}
+                else:
+                    reply["result"] = {"turn": {"id": "turn-1", "status": "inProgress"}}
+            self.responses.append(json.dumps(reply))
+
+        def recv(self, timeout=None):
+            if not self.responses:
+                raise ConnectionClosedError(None, None)
+            return self.responses.pop(0)
+
+    @contextmanager
+    def connect(path, **kwargs):
+        daemon.connections.append(path)
+        assert path == socket
+        yield Connection()
+
+    monkeypatch.setattr(codex_wake, "codex_bin", lambda: str(tmp_path / "unused-codex"))
+    monkeypatch.setattr(codex_wake, "daemon_socket", lambda _: socket)
+    monkeypatch.setattr("websockets.sync.client.unix_connect", connect)
+    monkeypatch.setenv("HUDDLEHUT_CODEX_WAKE", "1")
+    return daemon
 
 
 def test_codex_stop_marks_the_thread_idle_and_keeps_the_service_up(env, monkeypatch, capsys, tmp_path):
@@ -117,17 +172,8 @@ def test_a_link_without_a_transcript_is_found_by_thread_id(env, monkeypatch, tmp
     assert wake_service.due(store, wake_service.codex_threads()) == []      # mid-turn: leave it be
 
 
-def test_a_tick_queues_only_explicit_pings_and_keeps_routine_posts_unread(env, monkeypatch, capsys, tmp_path):
+def test_a_tick_signals_explicit_pings_without_sending_or_consuming_posts(env, monkeypatch, capsys, tmp_path, app_server):
     store, board, key = env
-    calls = tmp_path / "calls.json"
-    fake = tmp_path / "codex"
-    fake.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
-                    f"state = json.load(open({str(hook._state_path('C1'))!r}))\n"
-                    f"json.dump({{'argv': sys.argv[1:], 'cwd': os.getcwd(), 'waking': 'waking_until' in state}},"
-                    f" open({str(calls)!r}, 'w'))\n")
-    fake.chmod(0o755)
-    monkeypatch.setenv("HUDDLEHUT_CODEX_BIN", str(fake))
-    monkeypatch.setenv("HUDDLEHUT_CODEX_WAKE", "1")
     monkeypatch.setattr(wake_service, "ensure", lambda: False)
     t = transcript(tmp_path / "t.jsonl", "task_started", "task_complete")
     codex_link(board, "codex-cccc", monkeypatch, capsys, key=key, transcript_path=t)
@@ -135,68 +181,70 @@ def test_a_tick_queues_only_explicit_pings_and_keeps_routine_posts_unread(env, m
     run("stop", {"session_id": "C1", "cwd": str(tmp_path)}, monkeypatch, capsys, client="codex")
 
     mine = store.post(key, "codex-cccc", "Ready for review", "note")
-    routine = [
+    posts = [
         store.post(key, "claude-code-aaaa", "Review complete", "answer", reply_to=mine.id),
         store.post(key, "claude-code-aaaa", "Who owns the tests?", "question"),
         store.post(key, "claude-code-aaaa", "Fixtures are missing", "blocker"),
         store.post(key, "claude-code-aaaa", "Acorn finished the lexer", "status"),
     ]
     busy = set()
-    assert wake_service.tick(store, busy, Inline()) == [] and not calls.exists()
-    store.post(key, "claude-code-aaaa", "@acorn are the seeds rebuilt?", "answer", reply_to=mine.id)
-    routine.append(store.post(key, "claude-code-aaaa", "Updated fixtures", "status"))
-    store.post(key, "claude-code-aaaa", "@everyone verify seed checks", "note")
+    assert wake_service.tick(store, busy, Inline()) == [] and not app_server.connections
+    posts.extend([
+        store.post(key, "claude-code-aaaa", "@acorn are the seeds rebuilt?", "answer", reply_to=mine.id),
+        store.post(key, "claude-code-aaaa", "Updated fixtures", "status"),
+        store.post(key, "claude-code-aaaa", "@everyone verify seed checks", "note"),
+    ])
     assert wake_service.tick(store, busy, Inline()) == ["C1"] and busy == set()
 
-    call = json.loads(calls.read_text())
-    argv = call["argv"]
-    # queued to the thread: whatever has it open (the Codex app) takes it as a turn; else the daemon resumes it
-    assert argv[:4] == ["queue", "--thread", "C1", "--message"] and argv[5:] == ["--resume"] and call["waking"]
-    prompt = argv[4]
-    # just the news and one line: a restarted board server is the hook's to notice (test_hooks)
-    assert prompt.startswith("[huddlehut parser] new for you:\n")
-    assert "@acorn are the seeds rebuilt?" in prompt and "@everyone verify seed checks" in prompt
-    assert mine.content not in prompt
-    assert all(post.content not in prompt for post in routine)
-    assert prompt.endswith('Answer on the board. Reply here with just "ok" unless the user needs to act.')
-    assert prompt.splitlines()[-1].startswith("Call read_messages() first")   # it only sees the rest through tools
-    assert "join_board" not in prompt and len(prompt.splitlines()) == 4
-    assert [post.id for post in store.unread(board.id, "codex-cccc")] == [post.id for post in routine]
+    calls = app_server.calls.copy()
+    assert [call["method"] for call in calls] == ["initialize", "initialized", "thread/resume", "turn/start"]
+    assert calls[2]["params"] == {"threadId": "C1", "excludeTurns": True}
+    assert calls[3]["params"] == {"threadId": "C1", "input": [],
+                                   "toolOutput": {"name": "huddlehut", "output": hook.WAKE_NOTICE}}
+    raw = json.dumps(calls)
+    assert key not in raw and all(post.content not in raw for post in [mine, *posts])
+    assert "read_messages()" in hook.WAKE_NOTICE and '"ok"' not in hook.WAKE_NOTICE
+    assert [post.id for post in store.unread(board.id, "codex-cccc")] == [post.id for post in posts]
     state = hook.load("C1")
     assert state["waking_until"] > time.time()
-    log = (hook.HOME / "wake.log").read_text()
-    assert "waking codex-cccc for" in log and "queued for codex-cccc, codex exit 0" in log
+    assert wake_service.tick(store, busy, Inline()) == []
 
     hook.save("C1", {**state, "waking_until": 0})
-    assert wake_service.tick(store, busy, Inline()) == []
+    assert wake_service.tick(store, busy, Inline()) == [] and app_server.calls == calls
     _, out, _ = run("post-tool", bash("C1"), monkeypatch, capsys, client="codex")
     context = out["hookSpecificOutput"]["additionalContext"]
-    assert all(post.content in context for post in routine)
-    assert "are the seeds rebuilt?" not in context and "verify seed checks" not in context
+    assert all(post.content in context for post in posts)
     assert store.unread(board.id, "codex-cccc") == []
 
-    hook.save("C1", {**hook.load("C1"), "waking_until": time.time() + 60})
-    store.post(key, "claude-code-aaaa", "@acorn also the lexer?", "note")
-    assert wake_service.tick(store, busy, Inline()) == []
+    ping = store.post(key, "claude-code-aaaa", "@acorn also the lexer?", "note")
+    assert wake_service.tick(store, busy, Inline()) == ["C1"]
+    assert [post.id for post in store.unread(board.id, "codex-cccc")] == [ping.id]
+    assert sum(call["method"] == "turn/start" for call in app_server.calls) == 2
 
 
-def test_a_failed_queue_keeps_the_ping_available_for_retry(env, monkeypatch):
+@pytest.mark.parametrize("failure", ["active", "eof", "malformed", "rpc_error"])
+def test_an_unavailable_or_busy_daemon_keeps_the_ping_available_for_retry(env, app_server, failure):
     store, board, key = env
+    app_server.mode = failure
     me = "codex-cccc"
     hook.save("C1", {"board": board.id, "client": "codex", "me": me, "active": 1, "stopped_at": 2})
     ping = store.post(key, "claude-code-aaaa", "@cccc review the lexer")
-    exit_codes = iter([1, 0])
-    monkeypatch.setenv("HUDDLEHUT_CODEX_WAKE", "1")
-    monkeypatch.setattr(codex_wake, "codex_bin", lambda: sys.executable)
-    monkeypatch.setattr(codex_wake, "command", lambda binary, *_: [binary, "-c", f"raise SystemExit({next(exit_codes)})"])
     busy = set()
 
     assert wake_service.tick(store, busy, Inline()) == ["C1"]
     assert [post.id for post in store.unread(board.id, me)] == [ping.id]
+    expected = ["initialize", "initialized", "thread/resume"]
+    if failure in ("malformed", "rpc_error"):
+        expected.append("turn/start")
+    assert [call["method"] for call in app_server.calls] == expected
 
-    hook.save("C1", {**hook.load("C1"), "waking_until": 0})
+    app_server.mode = "idle"
+    assert not hook.load("C1")["waking_until"]
+    assert wake_service.tick(store, busy, Inline()) == []
+    hook.save("C1", {**hook.load("C1"), "retry_after": 0})
     assert wake_service.tick(store, busy, Inline()) == ["C1"]
-    assert store.unread(board.id, me) == []
+    assert [post.id for post in store.unread(board.id, me)] == [ping.id]
+    assert app_server.calls[-1]["method"] == "turn/start"
     assert wake_service.tick(store, busy, Inline()) == []
 
 
@@ -239,7 +287,7 @@ def test_session_end_of_a_woken_turn_keeps_the_agent_on_the_board(env, monkeypat
     assert not hook.load("C1") and store.presence(board.id)["codex-cccc"]["state"] == "left"
 
 
-def test_the_link_keeps_the_key_for_the_wake_message(env, monkeypatch, capsys):
+def test_the_link_keeps_the_key_for_board_reattachment(env, monkeypatch, capsys):
     store, board, key = env
     made = [{"type": "text", "text": f"[{board.id} you=codex-cccc]\nkey {key} (share it)"}]
     run("post-tool", {"session_id": "C2", "tool_name": "mcp__huddlehut__create_board", "tool_response": made},

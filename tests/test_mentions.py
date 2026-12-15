@@ -45,9 +45,8 @@ def test_idle_agent_woken_by_mention(env, repo, monkeypatch, capsys):
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO('{"session_id": "S1"}'))
     code = hook.main(["wait", "--client", "claude"])
     err = capsys.readouterr().err
-    assert code == 2 and err.startswith("[huddlehut b] new for you:\n") and "snapshot rebuilt" in err
-    # the news and one line: its reply lands in the user's chat, so one word unless they're needed
-    assert err.rstrip().endswith('Answer on the board. Reply here with just "ok" unless the user needs to act.')
+    assert code == 2 and err.strip() == hook.WAKE_NOTICE
+    assert [m.content for m in store.unread(board.id, ME)] == ["aaaa: snapshot rebuilt, go ahead"]
 
 
 def test_plain_chatter_does_not_wake_or_hold(env, repo, monkeypatch, capsys):
@@ -58,7 +57,7 @@ def test_plain_chatter_does_not_wake_or_hold(env, repo, monkeypatch, capsys):
     store.post(key, OTHER, "@claude can you rerun the milestone check?", "note")
     out = run("stop", {"session_id": "S1"}, monkeypatch, capsys)
     ctx = out["hookSpecificOutput"]["additionalContext"]
-    assert "rerun the milestone check" in ctx and ctx.endswith("tell them only if they need to act or decide.")
+    assert ctx == hook.WAKE_NOTICE
 
 
 def test_a_question_wakes_only_the_agents_it_names(store):

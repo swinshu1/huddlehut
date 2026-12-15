@@ -79,7 +79,8 @@ TICKET_TTL = 3600  # how long a wake ticket stays good
 # 1: goal tool, entering a board on any tool use, wake tickets, reach notes, milestone reminders.
 # 2: one agent per conversation: Codex names its thread on every call, and the Codex app shares one server.
 # 3: approval requests and decide().
-SERVER_LEVEL = 3
+# 4: quiet wake instructions and inbox reads after a server restart.
+SERVER_LEVEL = 4
 SESSION_TIMEOUT = float(os.environ.get("HUDDLEHUT_SESSION_TIMEOUT_DAYS", "3")) * 86400  # then it's ended
 
 CUTE_NAMES = ("mochi", "pebble", "sprout", "biscuit", "dumpling", "noodle", "pickle", "waffle", "acorn", "button",

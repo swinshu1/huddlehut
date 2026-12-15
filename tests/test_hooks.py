@@ -2,6 +2,7 @@ import io
 import json
 import re
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -128,11 +129,30 @@ def test_stop_continues_only_for_things_that_need_me(env, monkeypatch, capsys):
     assert out is None                                                       # loop guard
     _, out, _ = run("stop", {"session_id": "S1"}, monkeypatch, capsys)
     assert out["hookSpecificOutput"]["hookEventName"] == "Stop"
-    assert f"re #{mine.id}" in out["hookSpecificOutput"]["additionalContext"]
+    assert out["hookSpecificOutput"]["additionalContext"] == hook.WAKE_NOTICE
+    assert [m.content for m in store.unread(board.id, "claude-code-aaaa")] == ["fyi lunch", "yes"]
+    assert run("stop", {"session_id": "S1"}, monkeypatch, capsys)[1] is None
 
     store.post(key, "codex-bbbb", "who owns ast.py?", "question")
     _, out, _ = run("stop", {"session_id": "S1"}, monkeypatch, capsys, client="codex")
-    assert out["decision"] == "block" and "who owns ast.py?" in out["reason"]
+    assert out == {"decision": "block", "reason": hook.WAKE_NOTICE}
+    assert store.unread(board.id, "claude-code-aaaa")[-1].content == "who owns ast.py?"
+
+
+def test_codex_wake_resume_leaves_the_inbox_for_the_tool(env, monkeypatch, capsys):
+    store, board, key = env
+    link(board, monkeypatch, capsys)
+    hook.save("S1", {**hook.load("S1"), "waking_until": time.time() + 30})
+    ping = store.post(key, "codex-bbbb", "@all review the parser")
+    for i in range(5):
+        store.post(key, "codex-bbbb", f"Update {i}")
+    event = {"session_id": "S1", "source": "resume"}
+    assert run("session-start", event, monkeypatch, capsys, client="codex")[1] is None
+    hook.save("S1", {**hook.load("S1"), "notified": ping.id, "waking_until": 0})
+    event["source"] = "compact"
+    _, out, _ = run("session-start", event, monkeypatch, capsys, client="codex")
+    assert out["hookSpecificOutput"]["additionalContext"] == hook.WAKE_NOTICE
+    assert store.unread(board.id, "claude-code-aaaa")[0].id == ping.id
 
 
 def test_session_start_reinjects_view_after_compaction(env, monkeypatch, capsys):
@@ -152,8 +172,31 @@ def test_wait_wakes_on_reply(env, monkeypatch, capsys):
     q = store.post(key, "claude-code-aaaa", "need review of #3", "question")
     from huddlehut.store import Store
     threading.Timer(0.5, lambda: Store(store.url).post(key, "codex-bbbb", "looks good", "answer", reply_to=q.id)).start()
-    code, _, err = run("wait", {"session_id": "S1"}, monkeypatch, capsys)
-    assert code == 2 and "looks good" in err
+    assert run("wait", {"session_id": "S1"}, monkeypatch, capsys) == (2, None, hook.WAKE_NOTICE + "\n")
+    assert "read_messages()" in hook.WAKE_NOTICE and '"ok"' not in hook.WAKE_NOTICE
+    assert [m.content for m in store.unread(board.id, "claude-code-aaaa")] == ["looks good"]
+    _, out, _ = run("post-tool", bash(), monkeypatch, capsys)
+    assert "looks good" in out["hookSpecificOutput"]["additionalContext"]
+    assert not store.unread(board.id, "claude-code-aaaa")
+
+
+def test_wait_and_stop_signal_each_urgent_post_once_without_consuming_it(env, monkeypatch, capsys):
+    store, board, key = env
+    link(board, monkeypatch, capsys)
+    me = "claude-code-aaaa"
+    cursor = store.get_cursor(board.id, me)
+    session = {"session_id": "S1"}
+    first = store.post(key, "codex-bbbb", "@aaaa check parser")
+    assert run("stop", session, monkeypatch, capsys)[1]["hookSpecificOutput"]["additionalContext"] == hook.WAKE_NOTICE
+    note = store.post(key, "codex-bbbb", "still working")
+    monkeypatch.setattr(hook, "WAIT_SECONDS", 0.2)
+    assert run("wait", session, monkeypatch, capsys) == (0, None, "")
+    monkeypatch.setattr(hook, "WAIT_SECONDS", 10)
+    second = store.post(key, "codex-bbbb", "@aaaa new issue")
+    assert run("wait", session, monkeypatch, capsys) == (2, None, hook.WAKE_NOTICE + "\n")
+    assert run("stop", session, monkeypatch, capsys) == (0, None, "")
+    assert store.get_cursor(board.id, me) == cursor
+    assert store.unread(board.id, me) == [first, note, second]
 
 
 def test_wait_steps_aside_when_agent_resumes(env, monkeypatch, capsys):

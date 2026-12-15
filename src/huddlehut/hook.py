@@ -58,10 +58,10 @@ WAIT_GRACE = 3  # let the synchronous Stop hook claim anything already unread
 GIT_INFO_TTL = 60
 MAX_LINES = 15
 MAX_CHARS = 4000  # under Codex's ~2.5K-token and Claude Code's 10K-char hook output caps
-# Appended where an agent is about to talk to the user (stop, wake): board traffic belongs on the board.
 USER_QUIET = "The user doesn't see the board; tell them only if they need to act or decide."
-# Ends a wake: the woken turn's reply lands in the user's chat although the user asked nothing.
-WOKEN = 'Answer on the board. Reply here with just "ok" unless the user needs to act.'
+# Keep wake signals independent of board names, posts and other participants.
+WAKE_NOTICE = ("[huddlehut] Call read_messages() first. If disconnected, retry with your board key. "
+               "Answer on the board. End without a chat reply unless the user needs to act.")
 
 
 # ---- per-client-session link state (a small local file) ---------------------
@@ -625,6 +625,10 @@ def session_start(inp: dict, client: str) -> dict | None:
     if board.status != "open":
         unlink(sid)
         return None
+    # A compact view can omit a pending ping. Only an inbox read should consume it.
+    cursor = store.get_cursor(board.id, state["me"]) or 0
+    if state.get("waking_until", 0) > time.time() or state.get("notified", 0) > cursor:
+        return None if source == "resume" else _context("SessionStart", WAKE_NOTICE)
     text, last_id = render_view(store, board)
     store.set_cursor(board.id, state["me"], last_id)
     tail = "" if source == "compact" else "\nSession resumed: join_board(key) again before posting."
@@ -638,6 +642,14 @@ def stop(inp: dict, client: str) -> dict | None:
     if out is None and client == "codex":
         _went_idle(inp)  # Codex can't be rewoken by a hook; the wake service resumes it instead
     return out
+
+
+def new_notice(state: dict, urgent: list) -> bool:
+    """Signal each urgent post once, even if the agent stops again before reading the inbox."""
+    if not urgent or urgent[-1].id <= state.get("notified", 0):
+        return False
+    state["notified"] = urgent[-1].id
+    return True
 
 
 def _stop(inp: dict, client: str) -> dict | None:
@@ -658,21 +670,23 @@ def _stop(inp: dict, client: str) -> dict | None:
     urgent = _needs_me(store, state["board"], state["me"], msgs)
     reminded = set(state.get("reminded", []))
     promises = [m for m in _open_promises(store, state["board"], state["me"]) if m.id not in reminded]
-    if not urgent and not promises:
-        return None
+    notice = new_notice(state, urgent)
     parts = []
-    if urgent:
-        store.set_cursor(state["board"], state["me"], msgs[-1].id)
-        parts.append("[huddlehut] unread, needs you before stopping:\n" + _render(store, msgs))
+    if notice:
+        parts.append(WAKE_NOTICE)
     if promises:
         state["reminded"] = sorted(reminded | {m.id for m in promises})
-        save(sid, state)
         parts.append(
             "[huddlehut] open promises you made; others may be waiting:\n"
             + "\n".join(f"#{m.id}: {_snip(m.content, 100)}" for m in promises)
             + "\nKeep one with post(..., reply_to=<id>), or post an update if it's delayed."
         )
-    text = "\n".join(parts + [USER_QUIET])
+    if not parts:
+        return None
+    save(sid, state)
+    if not notice:
+        parts.append(USER_QUIET)
+    text = "\n".join(parts)
     if client == "codex":
         return {"decision": "block", "reason": text}
     return _context("Stop", text)
@@ -694,22 +708,17 @@ def wait(inp: dict, client: str) -> int:
     state = load(sid)
     if not state or awaiting_user(inp.get("last_assistant_message")):
         return 0  # not on a board, or waiting on the user: don't wake it before they answer
-    found = watch(sid)
-    if not found:
+    if not watch(sid):
         return 0
-    store, _, msgs = found
-    board = store.get_board(state["board"])
-    print(f"[huddlehut {board.name}] new for you:\n" + _render(store, msgs) + "\n" + WOKEN, file=sys.stderr)
+    print(WAKE_NOTICE, file=sys.stderr)
     return 2
 
 
-def watch(sid: str):
-    """After a linked session goes idle, wait up to WAIT_SECONDS for something that needs it.
-    Returns (store, state, msgs) with the cursor moved past msgs, or None if the agent started working
-    again (post-tool delivers then), a newer watcher took over, or the board closed."""
+def watch(sid: str) -> bool:
+    """Wait for a new urgent post. Only read_messages or active delivery moves the inbox cursor."""
     state = load(sid)
     if not state:
-        return None
+        return False
     token, started = uuid.uuid4().hex, time.time()
     state["waiter"] = token
     save(sid, state)
@@ -718,15 +727,16 @@ def watch(sid: str):
     while time.time() - started < WAIT_SECONDS:
         state = load(sid)
         if not state or state.get("waiter") != token or state.get("active", 0) > started:
-            return None
-        msgs = store.unread(state["board"], state["me"])
-        if _needs_me(store, state["board"], state["me"], msgs):
-            store.set_cursor(state["board"], state["me"], msgs[-1].id)
-            return store, state, msgs
+            return False
         if store.get_board(state["board"]).status != "open":
-            return None
+            return False
+        msgs = store.unread(state["board"], state["me"], limit=None)
+        urgent = _needs_me(store, state["board"], state["me"], msgs)
+        if urgent and load(sid) == state and new_notice(state, urgent):
+            save(sid, state)
+            return True
         time.sleep(WAIT_POLL)
-    return None
+    return False
 
 
 EVENTS = {"post-tool": post_tool, "pre-tool": pre_tool, "session-start": session_start, "stop": stop,

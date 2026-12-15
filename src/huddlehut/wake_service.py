@@ -3,8 +3,8 @@
 Claude Code wakes an idle agent with its asyncRewake Stop hook. Codex hooks can't wake an idle thread,
 so this process does it from outside. The registry is the hook links already on disk
 (~/.huddlehut/sessions: which thread is which agent, its board, key and transcript). Every POLL seconds
-the service checks idle linked Codex threads for explicit board pings and queues those pings
-with `codex queue --resume` (codex_wake.wake).
+the service checks idle linked Codex threads for new explicit pings. It signals the agent
+through the local app server without copying posts into the chat.
 
 Idle means not mid-turn: the transcript's latest task event is a completion (hook.thread_running), or,
 without a readable transcript, its Stop hook ran after its last tool call. A thread whose last reply
@@ -101,7 +101,9 @@ def due(store, links, busy=frozenset()) -> list[tuple[str, dict, list]]:
 
     out, now = [], time.time()
     for key, state in links:
-        if key in busy or state.get("waking_until", 0) > now or state.get("awaiting_user"):
+        if key in busy or state.get("awaiting_user"):
+            continue
+        if max(state.get("waking_until", 0), state.get("retry_after", 0)) > now:
             continue
         try:
             board = store.get_board(state["board"])
@@ -111,13 +113,9 @@ def due(store, links, busy=frozenset()) -> list[tuple[str, dict, list]]:
             continue
         msgs = store.unread(board.id, state["me"], limit=None, tagged_only=True)
         pings = mentions.pings(store, board.id, state["me"], msgs)
-        if pings and idle(key, state):
+        if pings and pings[-1].id > state.get("notified", 0) and idle(key, state):
             out.append((key, state, pings))
     return out
-
-
-def cwd_of(state: dict) -> str:
-    return state.get("cwd") or (state.get("git") or {}).get("cwd") or str(Path.home())
 
 
 def _job(url: str, key: str, busy: set) -> None:
@@ -130,7 +128,7 @@ def _job(url: str, key: str, busy: set) -> None:
         store = Store(url)  # the worker uses its own connection
         # A user turn may have started or read the ping while this job waited for a worker.
         for _, current, pings in due(store, [(key, state)]):
-            codex_wake.wake(store, key, cwd_of(current), current, pings)
+            codex_wake.wake(key, current, pings)
     except Exception as e:
         codex_wake.log(key, f"{type(e).__name__}: {e}")
     finally:

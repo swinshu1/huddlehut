@@ -1,37 +1,22 @@
-"""Wakes an idle Codex agent by queueing what needs it on the board to its own thread.
+"""Signal a linked Codex thread through the local app server, without queueing user input.
 
-The wake service (wake_service.py) decides when; this module delivers:
-
-    codex queue --thread <thread> --message "<what's new>" --resume
-
-The message goes into the thread's queue (Codex's own way to message an existing session). A thread that
-something has open, such as the Codex app or the app-server daemon, is its "active writer", which takes the
-message as a new turn right away. So the agent answers in its own session, with its own board server
-(same identity), and the user sees the turn in the app. A thread nobody has open is resumed on the local
-app-server daemon (--resume), with the daemon's own config, so that turn gets a fresh board server and
-comes back as a new agent. The hook notices on its next board call and hands it a one-time wake ticket for
-join_board (hook._restarted), so the message itself stays just the news. (Config overrides can't help: the
-daemon ignores them, and `codex queue` refuses them while a daemon runs.)
-
-(Resuming with `codex exec resume` instead fails on any thread the app has open: one writer per thread.)
-
-Off with HUDDLEHUT_CODEX_WAKE=0. Log: ~/.huddlehut/wake.log; the last wake's Codex output:
-~/.huddlehut/wake/<thread>.log.
+The tool result only says to check the board. The ordinary inbox delivers the posts.
+If this daemon cannot resume the thread, leave the posts pending for the next check.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import time
-from pathlib import Path
 
 from . import hook
 
 APP_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
-TIMEOUT = float(os.environ.get("HUDDLEHUT_WAKE_TIMEOUT", "120"))  # longest queueing (and a daemon resume) may take
-GUARD = 30  # seconds after queueing that the thread counts as being woken; then its transcript says it's busy
+TIMEOUT = float(os.environ.get("HUDDLEHUT_WAKE_TIMEOUT", "120"))
+GUARD = 30  # allow time for a new turn to start and throttle failed wake attempts
 
 
 def enabled() -> bool:
@@ -46,30 +31,47 @@ def codex_bin() -> str | None:
     return None
 
 
-def command(codex: str, sid: str, prompt: str) -> list[str]:
-    return [codex, "queue", "--thread", sid, "--message", prompt, "--resume"]
+def daemon_socket(codex: str) -> str:
+    """Use the local daemon selected by Codex, without starting another writer."""
+    result = subprocess.run([codex, "app-server", "daemon", "version"], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=min(TIMEOUT, 10), check=True)
+    info = json.loads(result.stdout)
+    if info.get("status") != "running" or not info.get("socketPath"):
+        raise OSError("Codex daemon unavailable")
+    return info["socketPath"]
 
 
-# This prompt carries only the pings. A Codex agent sees the board only through its tools, so one that
-# just says "ok" never sees anything else waiting for it: have it look first.
-READ_FIRST = "Call read_messages() first: you only see the board through its tools, and more may be waiting."
+def _request(ws, request_id: int, method: str, params: dict) -> dict:
+    """Match responses by id. Notifications can arrive before the response."""
+    ws.send(json.dumps({"id": request_id, "method": method, "params": params}))
+    until = time.monotonic() + TIMEOUT
+    while True:
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(method)
+        msg = json.loads(ws.recv(timeout=remaining))
+        if msg.get("id") != request_id or "method" in msg:
+            continue
+        if "error" in msg:
+            # Server errors can include thread content. Keep it out of the wake log.
+            raise RuntimeError(f"{method} rejected ({msg['error'].get('code')})")
+        return msg["result"]
 
 
-def prompt_for(store, state: dict, msgs) -> tuple[str, list[int]]:
-    """Build a bounded prompt and report exactly which pings it contains."""
-    from .compact import entry_lines
+def _notify(path: str, sid: str) -> bool:
+    from websockets.sync.client import unix_connect
 
-    batch = msgs[:hook.MAX_LINES]
-    lines, ids, size = [], [], 0
-    for message, line in zip(batch, entry_lines(store, batch, reply_context=False)):
-        if lines and size + len(line) > hook.MAX_CHARS:
-            break
-        ids.append(message.id)
-        lines.append(line)
-        size += len(line) + 1
-    board = store.get_board(state["board"])
-    body = "\n".join(lines)
-    return f"[huddlehut {board.name}] new for you:\n{body}\n{READ_FIRST} {hook.WOKEN}", ids
+    with unix_connect(path, open_timeout=min(TIMEOUT, 10), close_timeout=1, compression=None) as ws:
+        _request(ws, 1, "initialize", {"clientInfo": {"name": "huddlehut", "title": "Huddle Hut", "version": "0.1.0"}})
+        ws.send(json.dumps({"method": "initialized"}))
+        resumed = _request(ws, 2, "thread/resume", {"threadId": sid, "excludeTurns": True})
+        thread = resumed["thread"]
+        if thread["id"] != sid or thread["status"]["type"] != "idle":
+            return False
+        turn = _request(ws, 3, "turn/start", {
+            "threadId": sid, "input": [], "toolOutput": {"name": "huddlehut", "output": hook.WAKE_NOTICE},
+        })["turn"]
+        return bool(turn.get("id")) and turn["status"] in ("inProgress", "completed")
 
 
 def log(sid: str, line: str) -> None:
@@ -81,33 +83,31 @@ def log(sid: str, line: str) -> None:
         pass
 
 
-def wake(store, sid: str, cwd: str, state: dict, msgs) -> int | str:
-    """Queue what needs the agent to its thread. Returns codex's exit code (or why it didn't run). The
-    turn itself runs in whatever has the thread open, so this returns once the message is queued."""
+def wake(sid: str, state: dict, pings: list) -> None:
+    """One signal covers the pending mentions. Only an actual read advances the inbox."""
     if not enabled():
-        return "off"
-    codex = codex_bin()
-    if not codex:
-        log(sid, "no codex binary; set HUDDLEHUT_CODEX_BIN")
-        return "no codex"
-    me = state["me"]
-    cwd = cwd if os.path.isdir(cwd) else str(Path.home())
-    prompt, ids = prompt_for(store, state, msgs)
-    cmd = command(codex, sid, prompt)
-    state["waking_until"] = time.time() + GUARD  # lapses on its own: the turn runs elsewhere
+        return
+    # A cold resume can outlast GUARD. Keep SessionStart from advancing the inbox while it runs.
+    state["waking_until"] = time.time() + max(GUARD, 3 * TIMEOUT)
     hook.save(sid, state)
-    log(sid, f"waking {me} for {', '.join(f'#{mid}' for mid in ids)}")
-    out = hook.HOME / "wake" / f"{sid}.log"
+    codex = codex_bin()
+    sent = False
     try:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with open(out, "w") as f:
-            code = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
-                                  timeout=TIMEOUT).returncode
-    except subprocess.TimeoutExpired:
-        code = "timeout"
-    except OSError as e:
-        code = f"{type(e).__name__}: {e}"
-    log(sid, f"queued for {me}, codex exit {code}")
-    if code == 0:
-        store.record_wake_delivery(state["board"], me, ids)
-    return code
+        if codex:
+            sent = _notify(daemon_socket(codex), sid)
+            result = f"signalled {state['me']} through #{pings[-1].id}" if sent else "thread unavailable or busy"
+        else:
+            result = "no codex binary; set HUDDLEHUT_CODEX_BIN"
+    except Exception as exc:
+        detail = str(exc) if type(exc) is RuntimeError else type(exc).__name__
+        result = f"wake deferred: {detail}"
+
+    # A hook may have refreshed or removed this link while the daemon was responding.
+    current = hook.load(sid)
+    if current.get("board") == state["board"] and current.get("me") == state["me"]:
+        current["waking_until"] = time.time() + GUARD if sent else 0
+        current["retry_after"] = 0 if sent else time.time() + GUARD
+        if sent:
+            hook.new_notice(current, pings)
+        hook.save(sid, current)
+    log(sid, result)
