@@ -53,7 +53,8 @@ def test_locked_file_blocks_every_edit_until_unlocked(env, repo, monkeypatch, ca
         assert out["hookSpecificOutput"]["permissionDecisionReason"].startswith("[huddlehut] Locked: src/api.py held by")
     store.unlock(board.id, OTHER)
     out = run("pre-tool", edit(repo / "src" / "api.py", repo), monkeypatch, capsys)
-    assert "Edit again to proceed" in out["hookSpecificOutput"]["permissionDecisionReason"]   # soft now
+    assert "permissionDecision" not in out["hookSpecificOutput"]
+    assert "held by" in out["hookSpecificOutput"]["additionalContext"]
     assert run("pre-tool", edit(repo / "src" / "api.py", repo), monkeypatch, capsys) is None
 
 
@@ -73,6 +74,21 @@ def test_locked_file_blocks_commits_every_time(env, repo, monkeypatch, capsys):
     for _ in range(2):
         out = run("pre-tool", bash("git commit -am all", repo), monkeypatch, capsys)
         assert "locked files" in out["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_advisory_edit_mode_keeps_commit_protection(env, repo, monkeypatch, capsys):
+    store, board, _ = env
+    _other_holds(store, board, repo, lock=True)
+    link(board, monkeypatch, capsys, repo)
+    monkeypatch.setenv("HUDDLEHUT_EDIT_LOCK_MODE", "advisory")
+    path = repo / "src" / "api.py"
+    out = run("pre-tool", edit(path, repo), monkeypatch, capsys)["hookSpecificOutput"]
+    assert "permissionDecision" not in out and "src/api.py held by bbbb" in out["additionalContext"]
+    assert run("pre-tool", edit(path, repo), monkeypatch, capsys) is None
+
+    path.write_text("x = 7\n")
+    out = run("pre-tool", bash("git commit -am all", repo), monkeypatch, capsys)
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
 # ---- file names stay out of posts ---------------------------------------------

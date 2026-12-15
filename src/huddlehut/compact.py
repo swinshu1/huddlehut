@@ -54,6 +54,34 @@ def entry_lines(store: Store, msgs: list[Message], shown_ids: set[int] | None = 
     return [fmt_message(m, snips.get(m.reply_to, ""), names.get(m.author)) for m in msgs]
 
 
+def take_inbox(store: Store, board_id: str, reader: str, limit: int, chars: int) -> tuple[list[Message], bool]:
+    """Deliver complete posts. If the next page would overflow, surface requests before the backlog."""
+    from .mentions import needs
+
+    def page(batch):
+        # Reserve space for each sender, message id and potential reply snippet.
+        used = 0
+        for i, m in enumerate(batch[:limit]):
+            used += len(m.content) + (180 if m.reply_to else 60)
+            if i and used > chars:
+                return batch[:i]
+        return batch[:limit]
+
+    pending = store.unread(board_id, reader, limit=limit + 1, active_only=True)
+    batch = page(pending)
+    more = len(batch) < len(pending)
+    if more:
+        candidates = store.unread(board_id, reader, limit=None, wake_only=True)
+        urgent = needs(store, board_id, reader, candidates)
+        if urgent:
+            batch = page(sorted(urgent, key=lambda m: m.author != USER))
+            store.record_wake_delivery(board_id, reader, [m.id for m in batch])
+            return batch, True
+    if batch:
+        store.set_cursor(board_id, reader, batch[-1].id)
+    return batch, more
+
+
 def _log_chars(log: list[Message]) -> int:
     return sum(len(m.content) for m in log)
 
@@ -145,18 +173,36 @@ def render_files(store: Store, board_id: str, per_agent: int = 8) -> str:
     return "Files:\n" + "\n".join(lines)
 
 
+def task_line(m: dict, names: dict, *, details: bool = False) -> str:
+    """Keep ordinary checklists short. Expanded tasks show who can act next."""
+    bits = [m["state"]] if details or m["owner"] or m["depends_on"] else []
+    for role in ("owner", "reviewer"):
+        if m[role]:
+            bits.append(f"{role} @{names.get(m[role], m[role])}")
+    if m["blocked_by"]:
+        bits.append("waiting for " + ", ".join(f"m{i}" for i in m["blocked_by"]))
+    elif details and m["depends_on"]:
+        bits.append("after " + ", ".join(f"m{i}" for i in m["depends_on"]))
+    if m["revision"]:
+        bits.append(f"revision {m['revision']}")
+    suffix = f" [{', '.join(bits)}]" if bits else ""
+    return f"m{m['id']} {m['text']}{suffix}"
+
+
 def render_progress(store: Store, board_id: str) -> str:
     """Milestones toward the board's goal: "Progress 1/3, todo: m7 lexer spans; m9 parser tests"."""
     ms = store.milestones(board_id)
     if not ms:
         return ""
     todo = [m for m in ms if not m["done_at"]]
-    rest = ("todo: " + "; ".join(f"m{m['id']} {m['text']}" for m in todo)) if todo else "all milestones done"
+    names = store.labels(board_id) if any(m["owner"] for m in todo) else {}
+    rest = ("todo: " + "; ".join(task_line(m, names) for m in todo)) if todo else "all milestones done"
     return f"Progress {len(ms) - len(todo)}/{len(ms)}, {rest}"
 
 
-def render_view(store: Store, board: Board) -> tuple[str, int]:
+def render_view(store: Store, board: Board, *, reader: str | None = None) -> tuple[str, int]:
     """The joiner's view and the board's newest message id."""
+    last_id = store.max_message_id(board.id)
     statuses = store.current_statuses(board.id)
     open_items = store.open_items(board.id)
     seen = store.presence(board.id)
@@ -215,12 +261,21 @@ def render_view(store: Store, board: Board) -> tuple[str, int]:
         if unsummarized:
             bits.append(f"{unsummarized} older log entries not yet summarized")
         parts.append(f"({'; '.join(bits)}; read_messages(since_id={board.summary_through}) shows all)")
-    last_id = store.max_message_id(board.id)
+    if reader:
+        # A preview can hide old notes and superseded statuses. Stop at the first unseen post.
+        visible = {m.id for items in (statuses, open_items, log) for m in items}
+        through = None
+        for msg in store.unread(board.id, reader, limit=len(visible) + 1, active_only=True):
+            if msg.id > last_id or msg.id not in visible:
+                break
+            through = msg.id
+        if through is not None:
+            store.set_cursor(board.id, reader, through)
     parts.append(f"last_id={last_id}")
     return "\n".join(parts), last_id
 
 
-def join_board(db_path: Path | str, key: str, client=None) -> tuple[str, int]:
+def join_board(db_path: Path | str, key: str, client=None, *, reader: str | None = None) -> tuple[str, int]:
     """Fold the log if it has outgrown the threshold, then render the view.
     Opens its own connection so it can run in a worker thread."""
     store = Store(db_path)
@@ -231,4 +286,4 @@ def join_board(db_path: Path | str, key: str, client=None) -> tuple[str, int]:
         except Exception:
             pass  # recorded as compact_error; the view falls back to a capped verbatim log
         board = store.get_board(board.id)
-    return render_view(store, board)
+    return render_view(store, board, reader=reader)

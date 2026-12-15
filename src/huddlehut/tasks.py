@@ -1,0 +1,216 @@
+"""Milestone dependencies and independent review. Store serializes changes per board."""
+
+from __future__ import annotations
+
+import json
+import time
+
+from .store import MAX_POST_CHARS, USER, BoardError, Store
+
+
+def _state(task: dict) -> str:
+    if task["done_at"] is not None:
+        return "done"
+    if task["blocked_by"]:
+        return "blocked"
+    if task["feedback"] is not None:
+        return "changes"
+    return "review" if task["submission"] is not None else "ready"
+
+
+def _required(text: str, field: str) -> str:
+    if not isinstance(text, str) or not text.strip():
+        raise BoardError(f"{field} is required")
+    if len(text.strip()) > MAX_POST_CHARS:
+        raise BoardError(f"{field} can be at most {MAX_POST_CHARS} characters")
+    return text.strip()
+
+
+def _action(task: dict | None) -> tuple | None:
+    if not task or not task["owner"] or task["state"] in ("done", "blocked"):
+        return None
+    target = task["reviewer"] if task["state"] == "review" else task["owner"]
+    return target, task["state"], task["revision"]
+
+
+class Tasks:
+    def __init__(self, store: Store, board_id: str):
+        self.store = store
+        self.board_id = board_id
+        # A single snapshot keeps dependency states and their evidence consistent for readers.
+        rows = store._all(
+            "SELECT m.*, r.submission, r.feedback FROM milestones m LEFT JOIN milestone_reviews r"
+            " ON r.milestone_id=m.id AND r.revision=m.revision AND r.invalidated_at IS NULL"
+            " WHERE m.board_id=? ORDER BY m.position, m.id", (board_id,))
+        self.items = {r["id"]: dict(r) for r in rows}
+        self.notices = {}
+        for mid, task in self.items.items():
+            self.notices[mid] = task.pop("notice_id")
+            task["depends_on"] = json.loads(task["depends_on"])
+            task["blocked_by"] = [d for d in task["depends_on"] if self.get(d)["done_at"] is None]
+            task["state"] = _state(task)
+
+    def get(self, mid: int) -> dict:
+        if type(mid) is not int or mid not in self.items:
+            raise BoardError(f"no milestone {mid} on this board")
+        return self.items[mid]
+
+    def _member(self, name: str) -> str | None:
+        if not isinstance(name, str):
+            raise BoardError("use a board nickname, agent id or user")
+        if name == "":
+            return None
+        value = name.strip().removeprefix("@")
+        if value.lower() in (USER, self.store.user_name()):
+            return USER
+        members = self.store.presence(self.board_id)
+        if value not in members and value == self.store.get_board(self.board_id).created_by:
+            return value
+        matches = [a for a, p in members.items() if p["state"] != "left"
+                   and (a == value or p["nickname"] == value.lower())]
+        if len(matches) != 1:
+            raise BoardError(f"choose a current member of this board instead of {name!r}")
+        return matches[0]
+
+    def _plan(self, current: dict, owner, reviewer, depends_on) -> tuple:
+        owner = current.get("owner") if owner is None else self._member(owner)
+        reviewer = current.get("reviewer") if reviewer is None else self._member(reviewer)
+        if reviewer and not owner:
+            raise BoardError("a reviewed milestone needs an owner")
+        if reviewer and owner == reviewer:
+            raise BoardError("owner and reviewer must be different")
+        deps = current.get("depends_on", []) if depends_on is None else depends_on
+        if not isinstance(deps, list) or any(type(d) is not int for d in deps):
+            raise BoardError("depends_on must be a list of milestone ids")
+        # Walk the proposed prerequisites before writing any edge. Only this task's edges change.
+        pending, visited = list(deps), set()
+        while pending:
+            dep = pending.pop()
+            if dep == current.get("id"):
+                raise BoardError("milestone dependency cycle")
+            if dep not in visited:
+                visited.add(dep)
+                pending.extend(self.get(dep)["depends_on"])
+        return owner, reviewer, list(dict.fromkeys(deps))
+
+    def add(self, text, by, owner, reviewer, depends_on) -> dict:
+        if not isinstance(text, str):
+            raise BoardError("milestone text must be a string")
+        text = " ".join(text.split())[:300]
+        if not text:
+            raise BoardError("empty milestone")
+        owner, reviewer, deps = self._plan({}, owner, reviewer, depends_on)
+        pos = max((m["position"] for m in self.items.values()), default=0) + 1
+        row = self.store._one(
+            "INSERT INTO milestones (board_id, text, position, created_by, created_at, owner, reviewer, depends_on)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            (self.board_id, text, pos, by, time.time(), owner, reviewer, json.dumps(deps)))
+        return self._updated(row["id"], by)
+
+    def configure(self, mid, by, owner, reviewer, depends_on) -> dict:
+        task = self.get(mid)
+        if by not in (USER, task["configured_by"] or task["created_by"]):
+            raise BoardError("only the user or original creator can configure it; user assignments are protected")
+        if task["done_at"] is not None:
+            raise BoardError("reopen this milestone before changing it")
+        plan = self._plan(task, owner, reviewer, depends_on)
+        if plan == (task["owner"], task["reviewer"], task["depends_on"]):
+            return task
+        self._invalidate(task)
+        self.store.db.execute("UPDATE milestones SET owner=?, reviewer=?, depends_on=?, configured_by=? WHERE id=?",
+                              (plan[0], plan[1], json.dumps(plan[2]), by, mid))
+        return self._updated(mid, by)
+
+    def _invalidate(self, task):
+        # Keep the revision number monotonic so delayed decisions cannot approve replacement work.
+        if task["submission"] is not None:
+            self.store.db.execute("UPDATE milestone_reviews SET invalidated_at=? WHERE milestone_id=? AND revision=?",
+                                  (time.time(), task["id"], task["revision"]))
+
+    def submit(self, mid, by, evidence) -> dict:
+        task = self.get(mid)
+        if by != task["owner"] or not task["reviewer"]:
+            raise BoardError("only the owner of a reviewed milestone can submit it")
+        if task["state"] not in ("ready", "changes"):
+            raise BoardError(f"cannot submit a milestone in state {task['state']}")
+        revision = task["revision"] + 1
+        self.store.db.execute(
+            "INSERT INTO milestone_reviews (milestone_id, revision, submitted_by, submitted_at, submission, reviewer)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (mid, revision, by, time.time(), _required(evidence, "evidence"), task["reviewer"]))
+        self.store.db.execute("UPDATE milestones SET revision=? WHERE id=?", (revision, mid))
+        return self._updated(mid, by)
+
+    def review(self, mid, by, approve, feedback, revision) -> dict:
+        task = self.get(mid)
+        if by != task["reviewer"] or by == task["owner"]:
+            raise BoardError("only the assigned independent reviewer can decide")
+        if task["state"] != "review" or type(revision) is not int or revision != task["revision"]:
+            raise BoardError("stale review: check the current submission and revision")
+        if type(approve) is not bool:
+            raise BoardError("approve must be true or false")
+        now = time.time()
+        self.store.db.execute(
+            "UPDATE milestone_reviews SET reviewed_by=?, reviewed_at=?, approved=?, feedback=?"
+            " WHERE milestone_id=? AND revision=?",
+            (by, now, int(approve), _required(feedback, "feedback"), mid, revision))
+        if approve:
+            self.store.db.execute("UPDATE milestones SET done_by=?, done_at=? WHERE id=?", (task["owner"], now, mid))
+        return self._updated(mid, by)
+
+    def _dependents(self, mid):
+        return [t for t in self.items.values() if mid in t["depends_on"]]
+
+    def set_done(self, mid, by, done) -> dict:
+        task = self.get(mid)
+        if done:
+            if task["blocked_by"]:
+                raise BoardError("milestone is blocked by unfinished prerequisites")
+            if task["reviewer"]:
+                raise BoardError("submit this milestone for independent review")
+            if task["owner"] and by != task["owner"]:
+                raise BoardError("only the owner can finish this milestone")
+            if task["done_at"] is not None:
+                return task
+            self.store.db.execute("UPDATE milestones SET done_by=?, done_at=? WHERE id=?", (by, time.time(), mid))
+        else:
+            if task["done_at"] is None:
+                return task
+            controller = task["configured_by"] or task["created_by"]
+            if task["owner"] and (not by or by not in (USER, controller, task["owner"], task["reviewer"])):
+                raise BoardError("only the user, current assigner, owner or reviewer can reopen assigned work")
+            if any(t["state"] in ("done", "review", "changes") for t in self._dependents(mid)):
+                raise BoardError("a dependent milestone has submitted or completed work")
+            self._invalidate(task)
+            self.store.db.execute("UPDATE milestones SET done_by=NULL, done_at=NULL WHERE id=?", (mid,))
+        return self._updated(mid, by)
+
+    def delete(self, mid):
+        self.get(mid)
+        if self._dependents(mid):
+            raise BoardError("remove dependent milestones or their dependencies first")
+        self._retire(mid)
+        self.store.db.execute("DELETE FROM milestones WHERE id=?", (mid,))
+
+    def _retire(self, mid):
+        if notice_id := self.notices.get(mid):
+            self.store.db.execute("UPDATE messages SET delivery='update' WHERE id=? AND board_id=?",
+                                  (notice_id, self.board_id))
+
+    def _updated(self, mid, by) -> dict:
+        # Finishing one task can release several others. Notify only newly actionable transitions.
+        after = Tasks(self.store, self.board_id)
+        for key, task in after.items.items():
+            action = _action(task)
+            if action == _action(self.items.get(key)):
+                continue
+            self._retire(key)
+            notice = None
+            if action and action[0] != by:
+                target, state, revision = action
+                label = {"ready": "ready", "review": "review requested", "changes": "changes requested"}[state]
+                msg = self.store.post_to(self.board_id, "huddlehut", f"m{key} r{revision} {label}. task(id={key})",
+                                         "note", delivery="action", target=target)
+                notice = msg.id
+            self.store.db.execute("UPDATE milestones SET notice_id=? WHERE id=?", (notice, key))
+        return after.get(mid)

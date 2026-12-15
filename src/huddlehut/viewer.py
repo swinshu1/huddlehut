@@ -27,7 +27,6 @@ from .store import IDLE_AFTER, MAX_POST_CHARS, USER, BoardError, Message, Store,
 
 
 PING_ONLY = re.compile(r"(?:@[\w-]+[\s,]*)+")
-ALL_TAG = re.compile(r"(?<![\w-])@all(?![\w-])", re.I)
 
 
 def _asks_user(name: str):
@@ -50,7 +49,7 @@ def _addressed(content: str, name: str) -> str:
 
 def _msg(m: Message, snippets: dict[int, str], names: dict[str, str]) -> dict:
     return {"id": m.id, "author": m.author, "name": names.get(m.author) or short_id(m.author),
-            "kind": m.kind, **_body(m.content), "at": m.created_at,
+            "kind": m.kind, "delivery": m.delivery, "target": m.target, **_body(m.content), "at": m.created_at,
             "reply_to": m.reply_to, "reply_snippet": snippets.get(m.reply_to) if m.reply_to else None}
 
 
@@ -83,11 +82,10 @@ class Viewer:
             b = s.get_board(board_id)
             seen = s.presence(b.id)
             names = s.labels(b.id)
-            msgs = s.all_messages(b.id)
-            total = len(msgs)
-            msgs = msgs[-limit:]
-            snippets = s.snippets({m.reply_to for m in msgs if m.reply_to})
-            open_ids = {m.id for m in s.open_items(b.id)}
+            msgs, total = s.recent_messages(b.id, limit)
+            opened = s.open_items(b.id)
+            snippets = s.snippets({m.reply_to for m in msgs + opened if m.reply_to})
+            open_ids = {m.id for m in opened}
             asks_user = _asks_user(s.user_name())
             files: dict[str, list[dict]] = {}
             for c in s.claims(b.id):
@@ -100,9 +98,8 @@ class Viewer:
             waiting = [{"author": a, "name": names.get(a) or short_id(a), **_body(p["waiting"]),
                         "at": p["waiting_at"], "source": "session"}
                        for a, p in seen.items() if p.get("waiting") and p["state"] == "active"]
-            waiting += [dict(_msg(m, snippets, names), source="board")
-                        for m in msgs if m.id in open_ids and m.kind != "approval" and asks_user.search(m.content)]
-            waiting += [dict(_msg(m, snippets, names), source="approval") for m in s.open_items(b.id) if m.kind == "approval"]
+            waiting += [dict(_msg(m, snippets, names), source="approval" if m.kind == "approval" else "board")
+                        for m in opened if m.kind == "approval" or (m.delivery != "fyi" and asks_user.search(m.content))]
             if b.status != "open":
                 waiting = []  # a closed board has nothing left to answer
             stream = []
@@ -110,14 +107,15 @@ class Viewer:
                 d = _msg(m, snippets, names)
                 d["open"] = m.id in open_ids
                 stream.append(d)
+            histories = s.milestone_histories(b.id)
             return {
                 "board": {"id": b.id, "name": b.name, "project": b.project, "goal": b.goal, "status": b.status,
                           "created_at": b.created_at, "closed_at": b.closed_at, "outcome": b.outcome},
                 "agents": agents,
                 "waiting": sorted(waiting, key=lambda w: w["at"] or 0, reverse=True),
                 "stream": stream,
-                "milestones": [{"id": m["id"], "text": m["text"], "done": bool(m["done_at"]), "done_at": m["done_at"],
-                                "done_by": m["done_by"], "done_by_name": names.get(m["done_by"]) or m["done_by"]}
+                "milestones": [{**m, "done": bool(m["done_at"]), "history": histories.get(m["id"], []),
+                                "done_by_name": names.get(m["done_by"]) or m["done_by"]}
                                for m in s.milestones(b.id)],
                 "message_count": total,
                 "approvers": [names.get(a) or short_id(a) for a in s.approvers(b.id)],
@@ -137,7 +135,7 @@ class Viewer:
             raise BoardError("this board is closed; reopen it first")
         return b
 
-    def post(self, board_id: str, content: str, reply_to: int | None = None) -> dict:
+    def post(self, board_id: str, content: str, reply_to: int | None = None, delivery: str = "auto") -> dict:
         """The user says something on the board. It's for everyone (posted as @all, which wakes every agent)
         unless it @-names agents, and then it's for them. A bare ping asks them to look at the board.
         With reply_to, it answers that post: addressed to its author, and the ask stops waiting on the user."""
@@ -148,27 +146,34 @@ class Viewer:
         with self.lock:
             b = self._open_board(board_id)
             if reply_to is not None:
-                asked = next((m for m in self.store.all_messages(b.id) if m.id == reply_to), None)
-                if asked is None:
+                asked = self.store.get_message(reply_to)
+                if asked.board_id != b.id:
                     raise BoardError(f"no message #{reply_to} on this board")
                 if asked.kind == "approval":
                     raise BoardError(f"#{reply_to} is an approval request: approve or deny it")
-                name = self.store.labels(b.id).get(asked.author) or asked.author
-                if asked.author != USER and not names_agents(self.store, b.id, content):
-                    content = _addressed(content, name)
-                m = self.store.post_to(b, USER, content, kind="answer", reply_to=reply_to)
-                self._answered(b.id, content, everyone=False)
-                wake_service.ensure()
+                # The asker owns the reply even if its text mentions another teammate.
+                target = asked.author if asked.author != USER and delivery in ("auto", "action") else None
+                if target and not names_agents(self.store, b.id, content):
+                    content = _addressed(content, self.store.labels(b.id).get(target) or target)
+                m = self.store.post_to(b, USER, content, kind="answer", reply_to=reply_to,
+                                       delivery="action" if target else delivery, target=target)
+                if target:
+                    self.store.set_waiting(b.id, target, None)
+                if delivery in ("auto", "action"):
+                    wake_service.ensure()
                 return {"ok": True, "id": m.id}
-            to_all = bool(ALL_TAG.search(content))  # typed @all: an answer to every open question
-            if not names_agents(self.store, b.id, content):
+            # Only an explicit broadcast can answer every question. Passive notes never answer one.
+            to_all = delivery in ("auto", "action") and "all" in tags(content)
+            if delivery == "auto" and not names_agents(self.store, b.id, content):
                 content = _addressed(content, "all")
-            elif PING_ONLY.fullmatch(content):
+            elif delivery in ("auto", "action") and PING_ONLY.fullmatch(content):
                 content += " take a look at the board"
-            m = self.store.post_to(b, USER, content, kind="question" if content.rstrip().endswith("?") else "note")
+            m = self.store.post_to(b, USER, content, kind="question" if content.rstrip().endswith("?") else "note",
+                                   delivery="action" if to_all else delivery)
             if to_all:
                 self.store.answer_open_questions(b.id, m.id)
-            self._answered(b.id, content, everyone=to_all)
+            if delivery in ("auto", "action"):
+                self._answered(b.id, content, everyone=to_all)
         wake_service.ensure()  # idle Codex agents get woken by it
         return {"ok": True, "id": m.id}
 
@@ -197,23 +202,36 @@ class Viewer:
                 self.store.post_to(b, "user", text[:MAX_POST_CHARS], kind="decision")
         return {"ok": True}
 
-    def add_milestone(self, board_id: str, text: str) -> dict:
+    def add_milestone(self, board_id: str, text: str, *, owner=None, reviewer=None, depends_on=None) -> dict:
         with self.lock:
             b = self._open_board(board_id)
-            m = self.store.add_milestone(b.id, text, "user")
-            self.store.post_to(b, "user", f"milestone added: {m['text']}", kind="note")
-        return {"ok": True}
+            m = self.store.add_milestone(b.id, text, USER, owner=owner, reviewer=reviewer, depends_on=depends_on)
+            if not m["owner"]:
+                self.store.post_to(b, USER, f"milestone added: {m['text']}", kind="note", delivery="update")
+        wake_service.ensure()
+        return {"ok": True, "id": m["id"]}
 
-    def update_milestone(self, board_id: str, mid: int, done: bool | None = None, delete: bool = False) -> dict:
+    def update_milestone(self, board_id: str, mid: int, **fields) -> dict:
         with self.lock:
             b = self._open_board(board_id)
             m = self.store._milestone(b.id, mid)
-            if delete:
+            if fields.keys() == {"delete"} and fields["delete"] is True:
                 self.store.delete_milestone(b.id, mid)
-            elif done is not None and done != bool(m["done_at"]):
-                self.store.set_milestone_done(b.id, mid, "user", done=done)
-                self.store.post_to(b, "user", f"milestone {'done' if done else 'reopened'}: {m['text']}",
-                                   kind="result" if done else "note")
+            elif fields.keys() == {"done"} and type(fields["done"]) is bool:
+                done = fields["done"]
+                if done != bool(m["done_at"]):
+                    self.store.set_milestone_done(b.id, mid, USER, done=done)
+                    self.store.post_to(b, USER, f"milestone {'done' if done else 'reopened'}: {m['text']}",
+                                       kind="result" if done else "note", delivery="update")
+            elif fields.keys() == {"evidence"}:
+                self.store.submit_milestone(b.id, mid, USER, fields["evidence"])
+            elif fields.keys() == {"approve", "feedback", "revision"}:
+                self.store.review_milestone(b.id, mid, USER, **fields)
+            elif fields and fields.keys() <= {"owner", "reviewer", "depends_on"}:
+                self.store.configure_milestone(b.id, mid, USER, **fields)
+            else:
+                raise TypeError("expected one milestone action")
+        wake_service.ensure()
         return {"ok": True}
 
     def close_board(self, board_id: str, outcome: str = "") -> dict:
@@ -233,7 +251,7 @@ class Viewer:
             mid = None
             if content:
                 name = self.store.labels(b.id).get(agent) or agent
-                mid = self.store.post_to(b, USER, f"@{name} {content}", "answer").id
+                mid = self.store.post_to(b, USER, f"@{name} {content}", "answer", delivery="action", target=agent).id
             self.store.set_waiting(b.id, agent, None)
         if mid:
             wake_service.ensure()
@@ -318,7 +336,8 @@ def make_handler(viewer: Viewer):
                                                    str(body.get("note") or "")))
                     case ["api", "boards", b, "post"]:
                         self._json(viewer.post(b, str(body.get("content") or ""),
-                                               int(body["reply_to"]) if body.get("reply_to") is not None else None))
+                                               int(body["reply_to"]) if body.get("reply_to") is not None else None,
+                                               body.get("delivery", "auto")))
                     case ["api", "boards", b, "rename"]:
                         name = body["name"]
                         if not isinstance(name, str):
@@ -329,11 +348,9 @@ def make_handler(viewer: Viewer):
                     case ["api", "boards", b, "goal"]:
                         self._json(viewer.set_goal(b, str(body.get("goal") or "")))
                     case ["api", "boards", b, "milestones"]:
-                        self._json(viewer.add_milestone(b, str(body.get("text") or "")))
+                        self._json(viewer.add_milestone(b, **body))
                     case ["api", "boards", b, "milestones", mid]:
-                        done = body.get("done")
-                        self._json(viewer.update_milestone(b, int(mid), None if done is None else bool(done),
-                                                           delete=bool(body.get("delete"))))
+                        self._json(viewer.update_milestone(b, int(mid), **body))
                     case _:
                         self._json({"error": "this viewer doesn't know that action; it may be out of date. "
                                              "Restart huddlehut view"}, 404)

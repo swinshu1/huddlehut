@@ -92,7 +92,7 @@ def test_stop_reminds_about_own_promise_once(env, repo, monkeypatch, capsys):
     link(board, monkeypatch, capsys, repo)
     pr = store.post(key, ME, "post when snapshot rebuilt", "promise")
     out = run("stop", {"session_id": "S1"}, monkeypatch, capsys)
-    assert f"#{pr.id}: post when snapshot rebuilt" in out["hookSpecificOutput"]["additionalContext"]
+    assert f"#{pr.id}: post when snapshot rebuilt" in out["reason"]
     assert run("stop", {"session_id": "S1"}, monkeypatch, capsys) is None   # not nagged every stop
 
 
@@ -188,6 +188,43 @@ def test_guard_catches_stash_and_hard_reset(env, repo, monkeypatch, capsys):
         assert out["hookSpecificOutput"]["permissionDecision"] == "deny", cmd
 
 
+def test_guard_limits_scoped_git_commands_to_paths_they_touch(env, repo, monkeypatch, capsys):
+    store, board, key = env
+    link(board, monkeypatch, capsys, repo)
+    claim(store, board, key, repo)
+    for path in ("src/api.py", "src/ui.py"):
+        (repo / path).write_text("changed\n")
+    git(repo, "add", "--all")
+
+    for cmd in ("git commit -m ui src/ui.py", "git -C src commit -m ui -- ui.py",
+                "git commit -m 'UI > parser' -- src/ui.py && git restore -- src/ui.py",
+                "git restore src/ui.py", "git checkout -- src/ui.py", "git stash push -- src/ui.py"):
+        assert run("pre-tool", bash(cmd, repo), monkeypatch, capsys) is None, cmd
+    for cmd in ("git commit -m api -- src/api.py", "git commit --include src/ui.py",
+                "git restore -- src/api.py", "git checkout -- src/api.py", "git stash push -- src/api.py"):
+        out = run("pre-tool", bash(cmd, repo), monkeypatch, capsys)
+        assert out["hookSpecificOutput"]["permissionDecision"] == "deny", cmd
+
+
+def test_guard_checks_redirected_commits_and_every_command_in_a_chain(env, repo, monkeypatch, capsys):
+    store, board, key = env
+    link(board, monkeypatch, capsys, repo)
+    claim(store, board, key, repo, paths=("src/ui.py",))
+    top = git(repo, "rev-parse", "--show-toplevel")
+    store.claim(board.id, OTHER, ["src/api.py"], top, lock=True)
+    for path in ("src/api.py", "src/ui.py"):
+        (repo / path).write_text("changed\n")
+    git(repo, "add", "--all")
+
+    for cmd in ("git commit -m work 2>&1", "git commit -m work > commit.log", "git commit -- \"$PATHSPEC\"",
+                "git commit -m ui -- src/ui.py && git commit -m rest",
+                "git commit -m ui -- src/ui.py\ngit commit -m rest"):
+        for _ in range(2):
+            out = run("pre-tool", bash(cmd, repo), monkeypatch, capsys)
+            assert "locked files" in out["hookSpecificOutput"]["permissionDecisionReason"], cmd
+            assert "src/api.py held by bbbb" in out["hookSpecificOutput"]["permissionDecisionReason"], cmd
+
+
 def test_guard_skips_unlinked_sessions_and_safe_commands(env, repo, monkeypatch, capsys):
     store, board, key = env
     assert run("pre-tool", bash("git commit -am x", repo, sid="nobody"), monkeypatch, capsys) is None
@@ -199,15 +236,16 @@ def test_guard_skips_unlinked_sessions_and_safe_commands(env, repo, monkeypatch,
 
 
 @pytest.mark.parametrize("cmd,expected", [
-    ("git commit -m 'add -a flag'", ("commit", True, None)),
-    ("git commit -am msg", ("commit", False, None)),
-    ("git add . && git commit -m x", ("commit", False, None)),
-    ("git -C sub commit -m x", ("commit", True, "sub")),
-    ("git stash push -u", ("stash away", False, None)),
-    ("git reset --hard HEAD~1", ("discard", False, None)),
+    ("git commit -m 'add -a flag'", ("commit", True, None, ())),
+    ("git commit -am msg", ("commit", False, None, ())),
+    ("git add . && git commit -m x", ("commit", False, None, ())),
+    ("git -C sub commit -m x", ("commit", True, "sub", ())),
+    ("git commit -m 'snapshot' -- 'a b.py'", ("commit", False, None, ("a b.py",))),
+    ("git stash push -u", ("stash away", False, None, ())),
+    ("git reset --hard HEAD~1", ("discard", False, None, ())),
     ("git restore --staged .", None),
-    ("git clean -fd", ("delete", False, None)),
+    ("git clean -fd", ("delete", False, None, ())),
     ("git push && git log", None),
 ])
 def test_risky_git_parsing(cmd, expected):
-    assert _risky_git(cmd) == expected
+    assert list(_risky_git(cmd)) == ([expected] if expected else [])

@@ -101,7 +101,7 @@ def test_codex_stop_marks_the_thread_idle_and_keeps_the_service_up(env, monkeypa
     assert state["stopped_at"] >= state["active"] and state["awaiting_user"] is False and state["cwd"] == "/work"
     assert ensured == [1]
 
-    store.post(key, "claude-code-aaaa", "who owns ast.py?", "question")
+    store.post(key, "claude-code-aaaa", "@cccc who owns ast.py?", "question")
     assert run("stop", {"session_id": "C1"}, monkeypatch, capsys, client="codex")[1]["decision"] == "block"
     assert ensured == [1]                                                    # kept going: not idle
     run("stop", {"session_id": "C1", "last_assistant_message": "Ship it?"}, monkeypatch, capsys, client="codex")
@@ -148,7 +148,7 @@ def test_due_picks_idle_codex_threads_whose_agent_is_needed(env, tmp_path):
     assert {k for k, _ in wake_service.codex_threads()} == set(links) - {"subagent", "claude"}
     assert wake_service.due(store, wake_service.codex_threads()) == []      # nothing needs anyone yet
 
-    store.post(key, "claude-code-aaaa", "@all rebase on main", "note")
+    store.post(key, "user", "@all rebase on main", "note")
     assert sorted(k for k, _, _ in wake_service.due(store, wake_service.codex_threads())) == ["idle", "older", "stopped"]
     assert [k for k, _, _ in wake_service.due(store, wake_service.codex_threads(), busy={"idle", "older"})] == ["stopped"]
 
@@ -163,13 +163,43 @@ def test_a_link_without_a_transcript_is_found_by_thread_id(env, monkeypatch, tmp
     tid = "01a1ec8c-8882-73e1-a200-44bb202e5f7e"
     hook.save(tid, {"board": board.id, "me": "codex-af18"})                # an old link: no client, transcript
     store.touch(board.id, "codex-af18")
-    store.post(key, "claude-code-aaaa", "@all come back", "note")
+    store.post(key, "user", "@all come back", "note")
     assert wake_service.due(store, wake_service.codex_threads()) == []      # can't tell if it's idle yet
     t = transcript(day / f"rollout-2026-11-17T18-46-35-{tid}.jsonl", "task_started", "task_complete")
     assert wake_service.transcript_of(tid, hook.load(tid)) == t
     assert [k for k, _, _ in wake_service.due(store, wake_service.codex_threads())] == [tid]
     transcript(day / f"rollout-2026-11-17T18-46-35-{tid}.jsonl", "task_complete", "task_started")
     assert wake_service.due(store, wake_service.codex_threads()) == []      # mid-turn: leave it be
+
+
+def test_poll_skips_passive_posts_and_retired_assignments_without_consuming_updates(env, monkeypatch):
+    store, board, key = env
+    me, other = "codex-cccc", "claude-code-aaaa"
+    store.set_nickname(board.id, me, "mochi")
+    store.set_nickname(board.id, other, "fig")
+    mid = store.add_milestone(board.id, "check build", "user", owner=me)["id"]
+    store.configure_milestone(board.id, mid, "user", owner=other)
+    updates = [
+        store.post(key, other, "@mochi parser ready", "result"),
+        store.post(key, other, "@mochi still working", "status"),
+        store.post(key, other, "@mochi see notes", "note", delivery="update"),
+        store.post(key, other, "lunch break"),
+    ]
+    store.post(key, other, "@mochi see docs", delivery="fyi")
+    links = [("thread", {"board": board.id, "me": me, "active": 1, "stopped_at": 2})]
+    scanned = []
+    needs = wake_service.mentions.needs
+
+    def capture(store, board_id, me, msgs):
+        scanned.extend(msgs)
+        return needs(store, board_id, me, msgs)
+
+    monkeypatch.setattr(wake_service.mentions, "needs", capture)
+    assert not wake_service.due(store, links) and not scanned
+    ping = store.post(key, other, "mochi: check the parser", "question")
+    action = store.post(key, other, "Check output", delivery="action", target=me)
+    assert wake_service.due(store, links)[0][2] == scanned == [ping, action]
+    assert store.unread(board.id, me, active_only=True) == updates + scanned
 
 
 def test_a_tick_signals_explicit_pings_without_sending_or_consuming_posts(env, monkeypatch, capsys, tmp_path, app_server):
@@ -185,14 +215,15 @@ def test_a_tick_signals_explicit_pings_without_sending_or_consuming_posts(env, m
         store.post(key, "claude-code-aaaa", "Review complete", "answer", reply_to=mine.id),
         store.post(key, "claude-code-aaaa", "Who owns the tests?", "question"),
         store.post(key, "claude-code-aaaa", "Fixtures are missing", "blocker"),
-        store.post(key, "claude-code-aaaa", "Acorn finished the lexer", "status"),
+        store.post(key, "claude-code-aaaa", "@acorn finished the lexer", "status"),
+        store.post(key, "claude-code-aaaa", "See example `@acorn`", "question"),
     ]
     busy = set()
     assert wake_service.tick(store, busy, Inline()) == [] and not app_server.connections
     posts.extend([
-        store.post(key, "claude-code-aaaa", "@acorn are the seeds rebuilt?", "answer", reply_to=mine.id),
+        store.post(key, "claude-code-aaaa", "acorn: are the seeds rebuilt?", "question"),
         store.post(key, "claude-code-aaaa", "Updated fixtures", "status"),
-        store.post(key, "claude-code-aaaa", "@everyone verify seed checks", "note"),
+        store.post(key, "user", "@everyone verify seed checks", "note"),
     ])
     assert wake_service.tick(store, busy, Inline()) == ["C1"] and busy == set()
 
@@ -216,7 +247,7 @@ def test_a_tick_signals_explicit_pings_without_sending_or_consuming_posts(env, m
     assert all(post.content in context for post in posts)
     assert store.unread(board.id, "codex-cccc") == []
 
-    ping = store.post(key, "claude-code-aaaa", "@acorn also the lexer?", "note")
+    ping = store.post(key, "claude-code-aaaa", "Review ready", delivery="action", target="codex-cccc")
     assert wake_service.tick(store, busy, Inline()) == ["C1"]
     assert [post.id for post in store.unread(board.id, "codex-cccc")] == [ping.id]
     assert sum(call["method"] == "turn/start" for call in app_server.calls) == 2

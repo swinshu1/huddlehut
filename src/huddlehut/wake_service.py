@@ -3,12 +3,12 @@
 Claude Code wakes an idle agent with its asyncRewake Stop hook. Codex hooks can't wake an idle thread,
 so this process does it from outside. The registry is the hook links already on disk
 (~/.huddlehut/sessions: which thread is which agent, its board, key and transcript). Every POLL seconds
-the service checks idle linked Codex threads for new explicit pings. It signals the agent
+the service checks idle linked Codex threads for new actionable posts. It signals the agent
 through the local app server without copying posts into the chat.
 
 Idle means not mid-turn: the transcript's latest task event is a completion (hook.thread_running), or,
-without a readable transcript, its Stop hook ran after its last tool call. A thread whose last reply
-waits on the user isn't woken (as with Claude Code), and neither is a subagent: its parent owns it.
+without a readable transcript, its Stop hook ran after its last tool call. Agents waiting for user
+input still receive directed user replies. A subagent is managed by its parent.
 
 Exactly one runs per machine: it holds an exclusive lock on ~/.huddlehut/wake.lock. Codex's Stop and
 SessionStart hooks and the viewer call ensure(), which starts it if nobody holds the lock. It exits
@@ -96,12 +96,12 @@ def idle(key: str, state: dict) -> bool:
 
 
 def due(store, links, busy=frozenset()) -> list[tuple[str, dict, list]]:
-    """The threads to wake now, with the explicit pings that triggered them."""
+    """The threads to wake now, with the new posts that need their agent."""
     from .store import BoardError
 
     out, now = [], time.time()
     for key, state in links:
-        if key in busy or state.get("awaiting_user"):
+        if key in busy:
             continue
         if max(state.get("waking_until", 0), state.get("retry_after", 0)) > now:
             continue
@@ -111,9 +111,8 @@ def due(store, links, busy=frozenset()) -> list[tuple[str, dict, list]]:
             continue
         if board.status != "open" or (store.presence(board.id).get(state["me"]) or {}).get("state") == "left":
             continue
-        msgs = store.unread(board.id, state["me"], limit=None, tagged_only=True)
-        pings = mentions.pings(store, board.id, state["me"], msgs)
-        if pings and pings[-1].id > state.get("notified", 0) and idle(key, state):
+        pings = mentions.wake_requests(store, state, waiting=state.get("awaiting_user", False))
+        if pings and idle(key, state):
             out.append((key, state, pings))
     return out
 

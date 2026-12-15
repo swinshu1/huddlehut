@@ -29,11 +29,13 @@ def test_claude_and_codex_sessions_share_a_board(db_url):
     async def run():
         async with stdio_client(_params(db, "claude-code")) as (r1, w1), ClientSession(r1, w1) as claude, \
                    stdio_client(_params(db, "codex")) as (r2, w2), ClientSession(r2, w2) as codex:
-            await claude.initialize()
-            await codex.initialize()
+            for client in (claude, codex):
+                instructions = (await client.initialize()).instructions
+                assert "read_messages(check_questions=True)" in instructions
+                assert "Only the first asker" in instructions
             tools = {t.name for t in (await codex.list_tools()).tools}
             assert tools == {"create_board", "join_board", "post", "read_messages", "files",
-                             "close_board", "reopen_board", "search_memories", "goal", "decide", "leave_board"}
+                             "close_board", "reopen_board", "search_memories", "goal", "task", "decide", "leave_board"}
 
             # no board yet -> helpful error, no crash
             assert (await _call(codex, "post", content="hi")).startswith("error: no board.")
@@ -58,7 +60,7 @@ def test_claude_and_codex_sessions_share_a_board(db_url):
             # codex answers; claude gets it piggybacked on its next post, without a read call
             assert await _call(codex, "post", content="yes", kind="answer", reply_to=2) == "ok #4"
             res = await _call(claude, "post", content="Pratt parser", kind="decision")
-            assert res == "ok #5\nNew:\n#3 acorn/status: tests in tests/parser\n#4 acorn/answer re #2 (spans on AST nodes?): yes"
+            assert res == "ok #5\nNew:\n#3 acorn/status: tests in tests/parser\n@you #4 acorn/answer re #2 (spans on AST nodes?): yes"
             # and nothing is delivered twice, nor its own posts echoed
             assert (await _call(claude, "read_messages")).startswith("(nothing new)")
 

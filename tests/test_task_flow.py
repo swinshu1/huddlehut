@@ -1,0 +1,127 @@
+"""Drive a shared board across real MCP conversations and the viewer's HTTP API."""
+
+from urllib.error import HTTPError
+
+import anyio
+import pytest
+from mcp import ClientSession
+from mcp.client.stdio import stdio_client
+
+from test_conversations import call, codex_meta
+from test_goal import board_json, send, served  # noqa: F401
+from test_mcp import _params
+
+
+def test_review_and_handoff(served):
+    store, base = served
+    board, key = store.create_board("release", "parser", "user")
+    url = f"{base}/api/boards/{board.id}/milestones"
+
+    async def run():
+        async with stdio_client(_params(store.url, "codex")) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            owner, reviewer, packager = [codex_meta(f"T-{n}") for n in ("build", "review", "package")]
+            for actor, nick in zip((owner, reviewer, packager), ("acorn", "mochi", "pebble")):
+                await call(s, "join_board", actor, key=key, nickname=nick)
+            mid = send(url, {"text": "Check parser.py for empty input", "owner": "acorn", "reviewer": "mochi"})["id"]
+            after = send(url, {"text": "Package", "owner": "pebble", "depends_on": [mid]})["id"]
+            assert "@you" in await call(s, "read_messages", owner)
+            assert "@you" not in await call(s, "read_messages", packager)
+            assert f"waiting for m{mid}" in await call(s, "task", packager)
+            assert "blocked" in await call(s, "goal", packager, done=[after])
+            assert "review" in await call(s, "goal", owner, done=[mid])
+            assert "revision 1" in await call(s, "task", owner, action="submit", id=f"m{mid}", evidence="author claim")
+            assert "@you" in await call(s, "read_messages", reviewer)
+            for action in ("show", "history"):
+                assert "author claim" not in await call(s, "task", reviewer, action=action, id=mid)
+            result = await call(s, "task", reviewer, action="changes", id=mid, revision=1, evidence="empty input fails")
+            assert "changes" in result
+            assert "empty input fails" in await call(s, "task", owner, id=mid)
+            assert "revision 2" in await call(s, "task", owner, action="submit", id=mid, evidence="fixed")
+            decision = dict(action="approve", id=mid, evidence="empty input returns []")
+            assert "stale" in await call(s, "task", reviewer, revision=1, **decision)
+            check = send(url, {"text": "Verify package inputs", "owner": "mochi", "depends_on": [mid]})["id"]
+            accepted = await call(s, "task", reviewer, revision=2, **decision)
+            assert "done" in accepted and f"Ready for you: m{check}" in accepted
+            assert "Progress 2/3" in await call(s, "goal", reviewer, done=[check])
+            assert "author claim" in await call(s, "task", reviewer, action="history", id=mid)
+            assert "@you" in await call(s, "read_messages", packager)
+            assert "Progress 3/3" in await call(s, "goal", packager, done=[after])
+            reviewed, packaged, _ = board_json(base, board.id)["milestones"]
+            assert [entry["approved"] for entry in reviewed["history"]] == [False, True]
+            assert reviewed["done"] and packaged["done"]
+
+    anyio.run(run)
+
+
+def test_passive_posts_and_user_review(served):
+    store, base = served
+    board, key = store.create_board("parser", "qa", "user")
+    url = f"{base}/api/boards/{board.id}"
+
+    async def run():
+        async with stdio_client(_params(store.url, "codex")) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            actor = codex_meta("T-author")
+            await call(s, "join_board", actor, key=key, nickname="mochi")
+            observer = codex_meta("T-reader")
+            assert "(no tasks)" in await call(s, "task", observer, key=key)
+            send(url + "/post", {"content": "@all new work"})
+            assert "new work" in await call(s, "read_messages", observer)
+            assert "new work" in await call(s, "read_messages", actor)
+            await call(s, "post", actor, content="@user which calendar?", kind="question")
+            question = store.open_items(board.id)[0]
+            assert "which calendar?" in await call(s, "read_messages", observer, check_questions=True)
+            send(url + "/post", {"content": "Use the warehouse calendar", "reply_to": question.id})
+            context = await call(s, "read_messages", observer, check_questions=True)
+            assert "Open requests:\n(none)" in context and "Use the warehouse calendar" in context
+            assert "which calendar?" in context
+            assert "which calendar?" in await call(s, "read_messages", observer)
+            assert "Use the warehouse calendar" in await call(s, "read_messages", actor)
+            send(url + "/post", {"content": "@mochi archived", "delivery": "fyi"})
+            send(url + "/post", {"content": "@mochi news", "delivery": "update"})
+            messages = await call(s, "read_messages", actor)
+            assert "news" in messages and "archived" not in messages and "@you" not in messages
+            assert "archived" in await call(s, "read_messages", actor, since_id=0)
+            send(url + "/post", {"content": "@mochi review", "delivery": "action"})
+            assert "@you" in await call(s, "read_messages", actor)
+            assert "ready" in await call(s, "task", actor, action="add", text="Ship", owner="mochi")
+            mid = store.milestones(board.id)[0]["id"]
+            assert "reviewer" in await call(s, "task", actor, action="configure", id=mid, reviewer="user")
+            assert "revision 1" in await call(s, "task", actor, action="submit", id=mid, evidence="compiled")
+            endpoint = f"{url}/milestones/{mid}"
+            for body in ({"done": "false"}, {"done": True}, {"done": False, "delete": True},
+                         {"approve": "false", "feedback": "ok", "revision": 1},
+                         {"approve": True, "feedback": "ok", "revision": True}):
+                with pytest.raises(HTTPError):
+                    send(endpoint, body)
+            send(endpoint, {"approve": True, "feedback": "checked output", "revision": 1})
+            assert store.milestones(board.id)[0]["state"] == "done"
+
+    anyio.run(run)
+
+
+def test_answer_survives_rejoin_and_a_full_page_of_updates(served):
+    store, base = served
+    board, key = store.create_board("long project", "qa", "user")
+    actor = codex_meta("T-long")
+
+    async def run():
+        for restart in (False, True):
+            async with stdio_client(_params(store.url, "codex")) as (r, w), ClientSession(r, w) as s:
+                await s.initialize()
+                await call(s, "join_board", actor, key=key, nickname="ash")
+                if not restart:
+                    for i in range(500):
+                        store.post(key, "codex-bbbb", f"update {i}", kind="status", delivery="update")
+                    send(f"{base}/api/boards/{board.id}/post", {"content": "@ash use the revised plan"})
+                    continue
+                reply = await call(s, "read_messages", actor)
+                assert "@you" in reply and "use the revised plan" in reply
+                next_page = await call(s, "read_messages", actor)
+                assert "update 0" in next_page and "revised plan" not in next_page
+                history = await call(s, "read_messages", actor, since_id=0)
+                assert "read_messages(since_id=500)" in history
+                assert "revised plan" in await call(s, "read_messages", actor, since_id=500)
+
+    anyio.run(run)

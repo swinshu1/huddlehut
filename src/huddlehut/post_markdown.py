@@ -61,10 +61,11 @@ def has_structured_markdown(content: str) -> bool:
     return _post_format(content)[1]
 
 
-def post_prose(content: str) -> str:
-    """Read prose for status file declarations without scanning code or joining separate blocks."""
-    separators = {"code_inline": "\0", "softbreak": " ", "hardbreak": " "}
-    return "\0".join(
+def post_prose(content: str, *, keep_lines: bool = False) -> str:
+    """Ignore code. Routing needs line starts, while file claims need distinct blocks."""
+    br = "\n" if keep_lines else " "
+    separators = {"code_inline": " " if keep_lines else "\0", "softbreak": br, "hardbreak": br}
+    return ("\n" if keep_lines else "\0").join(
         "".join(separators.get(child.type, child.content) for child in token.children or [])
         for token in _MARKDOWN.parse(content)
         if token.type == "inline"

@@ -51,7 +51,7 @@ def test_mention_by_nickname_holds_stop(env, repo, monkeypatch, capsys):
     store.set_nickname(board.id, ME, "pebble")
     store.post(key, OTHER, "@pebble snapshot rebuilt", "note")
     out = run("stop", {"session_id": "S1"}, monkeypatch, capsys)
-    assert out["hookSpecificOutput"]["additionalContext"] == hook.WAKE_NOTICE
+    assert out == {"decision": "block", "reason": hook.WAKE_NOTICE}
 
 
 def test_codex_hook_reports_model(env, repo, monkeypatch, capsys):

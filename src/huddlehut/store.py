@@ -20,6 +20,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import batched
 from pathlib import Path
 
 HOME = Path.home() / ".huddlehut"
@@ -65,6 +66,9 @@ MAX_POST_CHARS = 1000
 MESSAGE_KINDS = ("status", "decision", "question", "answer", "blocker", "promise", "result", "deadend", "note",
                  "approval")
 OPEN_KINDS = ("question", "blocker", "promise", "approval")
+# A normal reply closes a question or blocker, but only a decision closes an approval.
+_PENDING = ("m.answered_by IS NULL AND (m.kind='approval' OR NOT EXISTS"
+            " (SELECT 1 FROM messages r WHERE r.reply_to=m.id))")
 DURABLE_KINDS = ("decision", "result", "deadend", "answer")
 # Agents guess kind names; mapping beats an error round trip (which costs a whole extra turn).
 KIND_ALIASES = {"update": "note", "thinking": "note", "plan": "status", "progress": "status",
@@ -80,7 +84,8 @@ TICKET_TTL = 3600  # how long a wake ticket stays good
 # 2: one agent per conversation: Codex names its thread on every call, and the Codex app shares one server.
 # 3: approval requests and decide().
 # 4: quiet wake instructions and inbox reads after a server restart.
-SERVER_LEVEL = 4
+# 5: targeted delivery, milestone dependencies and independent review.
+SERVER_LEVEL = 5
 SESSION_TIMEOUT = float(os.environ.get("HUDDLEHUT_SESSION_TIMEOUT_DAYS", "3")) * 86400  # then it's ended
 
 CUTE_NAMES = ("mochi", "pebble", "sprout", "biscuit", "dumpling", "noodle", "pickle", "waffle", "acorn", "button",
@@ -177,6 +182,15 @@ _WAKE_DELIVERIES = """CREATE TABLE IF NOT EXISTS wake_deliveries (
     board_id TEXT NOT NULL, reader TEXT NOT NULL, message_id BIGINT NOT NULL,
     PRIMARY KEY (board_id, reader, message_id))"""
 
+_DELIVERY_COLS = ("delivery TEXT NOT NULL DEFAULT 'auto'", "target TEXT")
+_TASK_COLS = ("owner TEXT", "reviewer TEXT", "configured_by TEXT", "depends_on TEXT NOT NULL DEFAULT '[]'",
+              "revision INTEGER NOT NULL DEFAULT 0", "notice_id BIGINT")
+_REVIEWS = """CREATE TABLE IF NOT EXISTS milestone_reviews (
+    milestone_id BIGINT NOT NULL REFERENCES milestones(id) ON DELETE CASCADE, revision INTEGER NOT NULL,
+    submitted_by TEXT NOT NULL, submitted_at DOUBLE PRECISION NOT NULL, submission TEXT NOT NULL,
+    reviewer TEXT NOT NULL, reviewed_by TEXT, reviewed_at DOUBLE PRECISION, approved INTEGER, feedback TEXT,
+    invalidated_at DOUBLE PRECISION, PRIMARY KEY (milestone_id, revision))"""
+
 SQLITE_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS boards ({_BOARD_COLS.format(real="REAL")});
 CREATE TABLE IF NOT EXISTS messages (
@@ -187,7 +201,8 @@ CREATE TABLE IF NOT EXISTS messages (
     content    TEXT NOT NULL,
     created_at REAL NOT NULL,
     reply_to   INTEGER,
-    answered_by INTEGER
+    answered_by INTEGER,
+    {", ".join(_DELIVERY_COLS)}
 );
 CREATE INDEX IF NOT EXISTS messages_board ON messages(board_id, id);
 CREATE TABLE IF NOT EXISTS cursors (
@@ -214,8 +229,10 @@ CREATE TABLE IF NOT EXISTS wake_tickets (
 );
 CREATE TABLE IF NOT EXISTS milestones (
     id INTEGER PRIMARY KEY AUTOINCREMENT, board_id TEXT NOT NULL REFERENCES boards(id), text TEXT NOT NULL,
-    position REAL NOT NULL, created_by TEXT NOT NULL, created_at REAL NOT NULL, done_by TEXT, done_at REAL
+    position REAL NOT NULL, created_by TEXT NOT NULL, created_at REAL NOT NULL, done_by TEXT, done_at REAL,
+    {", ".join(_TASK_COLS)}
 );
+{_REVIEWS};
 CREATE TABLE IF NOT EXISTS memories (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     board_id      TEXT NOT NULL REFERENCES boards(id),
@@ -248,6 +265,7 @@ POSTGRES_SCHEMA = [
     "CREATE INDEX IF NOT EXISTS messages_board ON messages(board_id, id)",
     "CREATE INDEX IF NOT EXISTS messages_reply ON messages(reply_to)",
     "ALTER TABLE messages ADD COLUMN IF NOT EXISTS answered_by BIGINT",
+    *(f"ALTER TABLE messages ADD COLUMN IF NOT EXISTS {col}" for col in _DELIVERY_COLS),
     """CREATE TABLE IF NOT EXISTS cursors (
         board_id TEXT NOT NULL, reader TEXT NOT NULL, last_id BIGINT NOT NULL DEFAULT 0,
         PRIMARY KEY (board_id, reader))""",
@@ -275,6 +293,8 @@ POSTGRES_SCHEMA = [
         id BIGSERIAL PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id), text TEXT NOT NULL,
         position DOUBLE PRECISION NOT NULL, created_by TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL,
         done_by TEXT, done_at DOUBLE PRECISION)""",
+    *(f"ALTER TABLE milestones ADD COLUMN IF NOT EXISTS {col}" for col in _TASK_COLS),
+    _REVIEWS,
     """CREATE TABLE IF NOT EXISTS memories (
         id BIGSERIAL PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id), project TEXT NOT NULL,
         title TEXT NOT NULL, technique TEXT NOT NULL, when_to_apply TEXT NOT NULL,
@@ -319,6 +339,7 @@ class _Sqlite:
 
     def _migrate(self) -> None:
         """Add columns introduced after a database was first created."""
+        columns = {}
         for table, col, ddl in (
             ("boards", "summary", "summary TEXT"),
             ("boards", "summary_through", "summary_through INTEGER NOT NULL DEFAULT 0"),
@@ -326,6 +347,8 @@ class _Sqlite:
             ("boards", "compact_error", "compact_error TEXT"),
             ("messages", "reply_to", "reply_to INTEGER"),
             ("messages", "answered_by", "answered_by INTEGER"),
+            *(("messages", col.split()[0], col) for col in _DELIVERY_COLS),
+            *(("milestones", col.split()[0], col) for col in _TASK_COLS),
             ("claims", "locked", "locked INTEGER NOT NULL DEFAULT 0"),
             ("presence", "nickname", "nickname TEXT"),
             ("presence", "model", "model TEXT"),
@@ -333,13 +356,15 @@ class _Sqlite:
             ("presence", "waiting_at", "waiting_at REAL"),
             ("presence", "level", "level INTEGER"),
         ):
-            have = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
-            if col not in have:
+            if table not in columns:
+                columns[table] = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            if col not in columns[table]:
                 try:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
                 except sqlite3.OperationalError as e:  # another process added it first
                     if "duplicate column" not in str(e):
                         raise
+        self.conn.execute("CREATE INDEX IF NOT EXISTS messages_reply ON messages(reply_to)")
         self._rebuild_claims_if_stale()
 
     def _rebuild_claims_if_stale(self) -> None:
@@ -460,6 +485,8 @@ class Message:
     content: str
     created_at: float
     reply_to: int | None = None
+    delivery: str = "auto"
+    target: str | None = None
 
 
 def fmt_message(m: Message, context: str = "", name: str | None = None) -> str:
@@ -628,11 +655,12 @@ class Store:
 
     # ---- messages ---------------------------------------------------------
 
-    def post(self, key: str, author: str, content: str, kind: str = "note", reply_to: int | None = None) -> Message:
-        return self.post_to(self.board_for_key(key), author, content, kind, reply_to)
+    def post(self, key: str, author: str, content: str, kind: str = "note", reply_to: int | None = None, *,
+             delivery: str = "auto", target: str | None = None) -> Message:
+        return self.post_to(self.board_for_key(key), author, content, kind, reply_to, delivery=delivery, target=target)
 
     def post_to(self, board: Board | str, author: str, content: str, kind: str = "note",
-                reply_to: int | None = None) -> Message:
+                reply_to: int | None = None, *, delivery: str = "auto", target: str | None = None) -> Message:
         """Post to a board you already resolved (hooks know the board id, not the key)."""
         if isinstance(board, str):
             board = self.get_board(board)
@@ -643,6 +671,20 @@ class Store:
             kind = "note"
         if not content.strip():
             raise BoardError("empty message")
+        if delivery not in ("auto", "fyi", "update", "action"):
+            raise BoardError("delivery must be auto, fyi, update or action")
+        if kind == "approval" and delivery in ("fyi", "update"):
+            raise BoardError("approval requests need auto or action delivery")
+        if target is not None:
+            if delivery != "action" or not isinstance(target, str) or not target:
+                raise BoardError("target requires an action and a board member id")
+            if target not in (USER, board.created_by) and target not in self.labels(board.id):
+                raise BoardError("target is not on this board")
+        elif delivery == "action":
+            from .mentions import has_action_recipient
+
+            if not has_action_recipient(self, board.id, content):
+                raise BoardError("action needs a board recipient, e.g. @name or @all")
         from .post_markdown import has_structured_markdown, post_prose
         from .tidy import tidy
 
@@ -665,9 +707,9 @@ class Store:
             if not row or row["board_id"] != board.id:
                 raise BoardError(f"reply_to #{reply_to} is not on this board")
         row = self._one(
-            "INSERT INTO messages (board_id, author, kind, content, created_at, reply_to)"
-            " VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
-            (board.id, author, kind, content, time.time(), reply_to or None),
+            "INSERT INTO messages (board_id, author, kind, content, created_at, reply_to, delivery, target)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            (board.id, author, kind, content, time.time(), reply_to or None, delivery, target),
         )
         m = self.get_message(row["id"])
         m.conflicts = conflicts  # files named in a status that someone else holds
@@ -714,7 +756,10 @@ class Store:
         return text, conflicts
 
     def get_message(self, message_id: int) -> Message:
-        return _message(self._one("SELECT * FROM messages WHERE id=?", (message_id,)))
+        row = self._one("SELECT * FROM messages WHERE id=?", (message_id,))
+        if row is None:
+            raise BoardError(f"no message #{message_id}")
+        return _message(row)
 
     def max_message_id(self, board_id: str) -> int:
         return self._one("SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE board_id=?", (board_id,))["n"]
@@ -731,13 +776,30 @@ class Store:
     def open_items(self, board_id: str) -> list[Message]:
         """Questions and blockers nobody has replied to yet."""
         rows = self._all(
-            "SELECT * FROM messages m WHERE board_id=? AND ((kind IN ('question','blocker','promise')"
-            " AND m.answered_by IS NULL"
-            " AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id))"
-            " OR (kind = 'approval' AND m.answered_by IS NULL)) ORDER BY id",
+            "SELECT * FROM messages m WHERE board_id=? AND kind IN ('question','blocker','promise','approval')"
+            f" AND {_PENDING} ORDER BY id",
             (board_id,),
         )
         return [_message(r) for r in rows]
+
+    def recent_answers(self, board_id: str, limit: int = 12) -> list[Message]:
+        """Include the user's direct replies even after another agent has read them."""
+        rows = self._all("SELECT * FROM messages WHERE board_id=? AND"
+                         " (kind IN ('answer','decision') OR (author=? AND kind='note'))"
+                         " ORDER BY id DESC LIMIT ?", (board_id, USER, limit))
+        return [_message(row) for row in reversed(rows)]
+
+    def request_statuses(self, board_id: str, ids: set[int]) -> dict:
+        """Look up only requests in an inbox batch and those its answers refer to."""
+        found = {}
+        for batch in batched(ids, 500):
+            q = ",".join("?" * len(batch))
+            rows = self._all(
+                f"SELECT m.id, m.kind, m.author, ({_PENDING}) AS pending FROM messages m"
+                f" WHERE m.board_id=? AND m.id IN ({q}) AND m.kind IN ('question','blocker','approval')",
+                (board_id, *batch))
+            found.update((r["id"], r) for r in rows)
+        return found
 
     def approvers(self, board_id: str) -> list[str]:
         """Agent ids the user named to decide approvals for them; the role survives a rejoin."""
@@ -772,7 +834,7 @@ class Store:
         text = (f"@{name} {'APPROVED' if approved else 'DENIED'} #{approval_id}"
                 + ("" if by == USER else f" (approver for {self.user_name()})")
                 + (f": {' '.join(note.split())[:800]}" if note.strip() else ""))  # capped: the post can't fail
-        m = self.post_to(board_id, by, text, "decision", approval_id)
+        m = self.post_to(board_id, by, text, "decision", approval_id, delivery="action", target=asked["author"])
         self.db.execute("UPDATE messages SET answered_by = ? WHERE id = ?", (m.id, approval_id))
         return m
 
@@ -815,6 +877,12 @@ class Store:
     def all_messages(self, board_id: str) -> list[Message]:
         return [_message(r) for r in self._all("SELECT * FROM messages WHERE board_id=? ORDER BY id", (board_id,))]
 
+    def recent_messages(self, board_id: str, limit: int) -> tuple[list[Message], int]:
+        rows = self._all("SELECT * FROM messages WHERE board_id=? ORDER BY id DESC LIMIT ?", (board_id, limit))
+        total = len(rows) if len(rows) < limit else self._one(
+            "SELECT COUNT(*) AS n FROM messages WHERE board_id=?", (board_id,))["n"]
+        return [_message(r) for r in reversed(rows)], total
+
     def wait_for_messages(self, key: str, since_id: int, timeout: float, poll: float = 1.0) -> tuple[Board, list[Message]]:
         """Long-poll: return as soon as anything newer than since_id exists, or after timeout."""
         deadline = time.monotonic() + max(0.0, timeout)
@@ -829,6 +897,11 @@ class Store:
     def get_cursor(self, board_id: str, reader: str) -> int | None:
         row = self._one("SELECT last_id FROM cursors WHERE board_id=? AND reader=?", (board_id, reader))
         return row["last_id"] if row else None
+
+    def start_cursor(self, board_id: str, reader: str, last_id: int) -> None:
+        """A board preview can start a new reader. It must never acknowledge a returning reader's inbox."""
+        self.db.execute("INSERT INTO cursors (board_id, reader, last_id) VALUES (?, ?, ?)"
+                        " ON CONFLICT (board_id, reader) DO NOTHING", (board_id, reader, last_id))
 
     def set_cursor(self, board_id: str, reader: str, last_id: int, rewind: bool = False) -> None:
         """Advance a reader's cursor (never backwards unless rewind=True)."""
@@ -851,18 +924,29 @@ class Store:
                 )
 
     def unread(self, board_id: str, reader: str, limit: int | None = 500, *,
-               tagged_only: bool = False, include_wake_deliveries: bool = False) -> list[Message]:
+               include_wake_deliveries: bool = False,
+               active_only: bool = False, after_id: int = 0, wake_only: bool = False) -> list[Message]:
         """Others' messages after the cursor. Explicit rereads can include posts already queued as wakes."""
-        cursor = self.get_cursor(board_id, reader) or 0
+        cursor = max(self.get_cursor(board_id, reader) or 0, after_id)
         sql = "SELECT * FROM messages m WHERE m.board_id=? AND m.id>? AND m.author<>?"
         params = [board_id, cursor, reader]
         if not include_wake_deliveries:
             sql += (" AND NOT EXISTS (SELECT 1 FROM wake_deliveries w"
                     " WHERE w.board_id=m.board_id AND w.reader=? AND w.message_id=m.id)")
             params.append(reader)
-        if tagged_only:
-            sql += " AND m.content LIKE ?"
-            params.append("%@%")
+        if active_only or wake_only:
+            sql += " AND m.delivery != 'fyi' AND (m.target IS NULL OR (m.target=? AND m.delivery='action'))"
+            params.append(reader)
+        if wake_only:
+            # Discard passive traffic before loading message bodies on every idle poll. Bare
+            # nickname prefixes use ':' or ',' and answers may have no addressee in their text.
+            sql += (" AND (m.delivery='action' OR (m.delivery='auto' AND (m.kind='approval'"
+                    " OR (m.kind='answer' AND EXISTS (SELECT 1 FROM messages q WHERE q.id=m.reply_to"
+                    " AND q.author=? AND q.kind IN ('question','blocker')))"
+                    " OR ((m.author=? OR m.kind IN ('note','question','blocker'))"
+                    " AND (m.content LIKE ? OR m.content LIKE ? OR m.content LIKE ?)))))"
+                    f" AND (m.kind NOT IN ('question','blocker','approval') OR ({_PENDING}))")
+            params.extend((reader, USER, "%@%", "%:%", "%,%"))
         sql += " ORDER BY m.id"
         if limit is not None:
             sql += " LIMIT ?"
@@ -1141,38 +1225,72 @@ class Store:
     # The board's goal plus a checklist of milestones everyone works toward. The user sets them in the
     # viewer; agents check milestones off with the goal tool.
 
-    def milestones(self, board_id: str) -> list[dict]:
-        return [dict(r) for r in self._all(
-            "SELECT * FROM milestones WHERE board_id=? ORDER BY position, id", (board_id,))]
+    def _tasks(self, board_id: str):
+        from .tasks import Tasks
 
-    def add_milestone(self, board_id: str, text: str, by: str) -> dict:
-        text = " ".join(text.split())[:300]
-        if not text:
-            raise BoardError("empty milestone")
-        pos = (self._one("SELECT COALESCE(MAX(position), 0) AS p FROM milestones WHERE board_id=?", (board_id,))["p"]
-               or 0) + 1
-        row = self._one("INSERT INTO milestones (board_id, text, position, created_by, created_at)"
-                        " VALUES (?, ?, ?, ?, ?) RETURNING id", (board_id, text, pos, by, time.time()))
-        return self._milestone(board_id, row["id"])
+        return Tasks(self, board_id)
+
+    @contextmanager
+    def _edit_tasks(self, board_id: str):
+        # Lock before reading the dependency graph. SQLite's BEGIN IMMEDIATE already does this.
+        with self.db.tx():
+            lock = " FOR UPDATE" if self.db.kind == "postgres" else ""
+            row = self._one("SELECT status FROM boards WHERE id=?" + lock, (board_id,))
+            if not row:
+                raise BoardError(f"no board {board_id}")
+            if row["status"] != "open":
+                raise BoardError(f"board {board_id} is closed; it is read-only")
+            yield self._tasks(board_id)
+
+    def milestones(self, board_id: str) -> list[dict]:
+        return list(self._tasks(board_id).items.values())
 
     def _milestone(self, board_id: str, mid: int) -> dict:
-        row = self._one("SELECT * FROM milestones WHERE id=? AND board_id=?", (mid, board_id))
-        if not row:
+        return self._tasks(board_id).get(mid)
+
+    def milestone_history(self, board_id: str, mid: int) -> list[dict]:
+        if not self._one("SELECT id FROM milestones WHERE board_id=? AND id=?", (board_id, mid)):
             raise BoardError(f"no milestone {mid} on this board")
-        return dict(row)
+        return self.milestone_histories(board_id, mid).get(mid, [])
+
+    def milestone_histories(self, board_id: str, mid: int | None = None) -> dict[int, list[dict]]:
+        clause = " AND r.milestone_id=?" if mid is not None else ""
+        rows = self._all("SELECT r.* FROM milestone_reviews r JOIN milestones m ON m.id=r.milestone_id"
+                         f" WHERE m.board_id=?{clause} ORDER BY r.milestone_id, r.revision",
+                         (board_id, mid) if mid is not None else (board_id,))
+        histories = {}
+        for row in rows:
+            review = dict(row)
+            if review["approved"] is not None:
+                review["approved"] = bool(review["approved"])
+            histories.setdefault(review["milestone_id"], []).append(review)
+        return histories
+
+    def add_milestone(self, board_id: str, text: str, by: str, *, owner: str | None = None,
+                      reviewer: str | None = None, depends_on: list[int] | None = None) -> dict:
+        with self._edit_tasks(board_id) as tasks:
+            return tasks.add(text, by, owner, reviewer, depends_on)
+
+    def configure_milestone(self, board_id: str, mid: int, by: str, *, owner: str | None = None,
+                            reviewer: str | None = None, depends_on: list[int] | None = None) -> dict:
+        with self._edit_tasks(board_id) as tasks:
+            return tasks.configure(mid, by, owner, reviewer, depends_on)
+
+    def submit_milestone(self, board_id: str, mid: int, by: str, evidence: str) -> dict:
+        with self._edit_tasks(board_id) as tasks:
+            return tasks.submit(mid, by, evidence)
+
+    def review_milestone(self, board_id: str, mid: int, by: str, approve: bool, feedback: str, revision: int) -> dict:
+        with self._edit_tasks(board_id) as tasks:
+            return tasks.review(mid, by, approve, feedback, revision)
 
     def set_milestone_done(self, board_id: str, mid: int, by: str, done: bool = True) -> dict:
-        self._milestone(board_id, mid)
-        if done:
-            self.db.execute("UPDATE milestones SET done_by=?, done_at=? WHERE id=? AND done_at IS NULL",
-                            (by, time.time(), mid))
-        else:
-            self.db.execute("UPDATE milestones SET done_by=NULL, done_at=NULL WHERE id=?", (mid,))
-        return self._milestone(board_id, mid)
+        with self._edit_tasks(board_id) as tasks:
+            return tasks.set_done(mid, by, done)
 
     def delete_milestone(self, board_id: str, mid: int) -> None:
-        self._milestone(board_id, mid)
-        self.db.execute("DELETE FROM milestones WHERE id=?", (mid,))
+        with self._edit_tasks(board_id) as tasks:
+            tasks.delete(mid)
 
     def set_goal(self, board_id: str, goal: str) -> Board:
         self.db.execute("UPDATE boards SET goal=? WHERE id=?", (" ".join(goal.split())[:1000], board_id))

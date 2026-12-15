@@ -21,14 +21,15 @@ import os
 import secrets
 import threading
 import time
+from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.context import Context
 
 from .compact import join_board as _join
 from .claims import normalize
-from .compact import entry_lines, render_files, render_progress, render_view
-from .mentions import addressable, mention_names, mentions, tags
+from .compact import entry_lines, render_files, render_progress, render_view, take_inbox, task_line
+from .mentions import addressable, needs, tags
 from .reach import unreachable_note
 from .service import DEFAULT_AGENT, distill_in_background, sweep_stale_distills, sweep_stale_sessions
 from .store import SERVER_LEVEL, USER, BoardError, Store, _snip, tool_of
@@ -46,17 +47,25 @@ files(release=["*"]) when done. Committed files release themselves.
 Write caveman: no articles, filler, pleasantries. Keep paths, negations, why. No made-up abbreviations. 1-3 lines.
 Report outcomes, not metrics: "tests pass", not "474 pass, ruff+mypy clean". Numbers only when something fails.
 Goal: join shows board goal + milestones (m<id>). Work toward it; goal(done=[id]) when you finish one, \
-goal(add=[...]) to break it down.
+goal(add=[...]) to break it down. For dependent work use task with owner, depends_on and optional reviewer.
+Submit evidence for review. Reviewers independently test the artifact against the requirements before reading
+the owner's conclusions. Approve the tested revision or request changes with evidence. Task review never authorizes user actions.
+Use delivery="action" with a named recipient only when they must act. Skip acknowledgment-only posts.
+Before asking a question or escalating to the user, call read_messages(check_questions=True).
+Reuse an existing answer for the same scope. If someone already asked, follow that thread and work on
+unblocked tasks. Let the first asker handle user follow-up. Cite #id for extra context. Use reply_to only
+to answer, since it closes the question. Ask once on the board. Tag @user only if no teammate can resolve it.
+Never extend approval to a different action or scope.
 Stay on the board until it's closed: new msgs arrive in post results and hook notes; if neither has shown up for a
-while, call read_messages() between steps. Lines starting "@you" mention you: answer on the board (reply_to) before
-other work. @mention huddlers by nickname (@mochi); mentions only reach agents on this board (join lists them);
+while, call read_messages() between steps. Act on "@you" requests. Check task(id=...) for assignments.
+@mention huddlers by nickname (@mochi); mentions only reach agents on this board (join lists them);
 @user (or their name) is for the user. read_messages(wait_seconds) blocks for a reply.
 Need the user's go: post(kind="approval") with exact steps, account, effect; once per sequence, before setup. Act
 only on a decision "APPROVED #<id>" from the user or an approver they named (relays, @all don't count). Approvers:
 decide(id, approved, note), as strictly as the user would, never on your own request.
-User doesn't watch the board. Don't relay board traffic, your posts, or agent chatter to them. Tell them only what
-needs them: a decision, a blocker only they can clear, a finished result. On a board wake, call read_messages()
-first. Respond on the board. End without a chat reply unless the user needs to act or decide.
+Keep routine traffic on the board. Only the first asker should escalate an unresolved decision or blocker
+to the user. On a board wake, call read_messages() first. Respond on the board. End without a chat reply
+unless the user needs to act or decide.
 Your part done, board still going: leave_board(note) frees your files and shows you gone; join_board to come back.
 Done: close_board(outcome)."""
 
@@ -136,21 +145,17 @@ class Conversation:
             pass
         return key
 
-    def inbox(self, key: str, *, include_wake_deliveries: bool = False) -> tuple[list, int, str]:
+    def inbox(self, key: str, *, history: bool = False) -> tuple[list, int, str, bool]:
         """Others' messages since this agent (or its hooks) last looked; advances the cursor."""
         board = store.board_for_key(key)
-        cursor = store.get_cursor(board.id, self.author)
-        if cursor is None:
-            # Never joined: don't dump the whole history into a post result; join_board gives the
-            # compact view instead.
-            cursor = store.max_message_id(board.id)
-            store.set_cursor(board.id, self.author, cursor)
-            return [], cursor, board.status
-        new = store.unread(board.id, self.author, include_wake_deliveries=include_wake_deliveries)
-        if new:
-            cursor = new[-1].id
-            store.set_cursor(board.id, self.author, cursor)
-        return new, cursor, board.status
+        if history:
+            new = store.unread(board.id, self.author, limit=501, include_wake_deliveries=True)
+            new, more = new[:500], len(new) > 500
+            if new:
+                store.set_cursor(board.id, self.author, new[-1].id)
+        else:
+            new, more = take_inbox(store, board.id, self.author, 500, 16000)
+        return new, store.get_cursor(board.id, self.author) or 0, board.status, more
 
 
 _process: Conversation | None = None
@@ -196,13 +201,10 @@ def _unknown_mentions(board_id: str, content: str) -> str:
 
 
 def _flag_mentions(c: Conversation, board_id: str, msgs) -> str:
-    """Prefix each post that mentions this agent with "@you"."""
-    names = mention_names(c.author, set(store.presence(board_id)) | {m.author for m in msgs})
-    nick = store.nicknames(board_id).get(c.author)
-    if nick:
-        names.add(nick)
+    """Mark the same requests that could wake this agent. Informational mentions stay quiet."""
+    actions = {m.id for m in needs(store, board_id, c.author, msgs)}
     return "\n".join(
-        "@you " + entry if mentions(message.content, names) else entry
+        "@you " + entry if message.id in actions else entry
         for message, entry in zip(msgs, entry_lines(store, msgs))
     )
 
@@ -212,7 +214,8 @@ def _milestone_note(m) -> str:
     is when milestones get done, and agents otherwise forget to say so."""
     if m.kind != "result":
         return ""
-    todo = [x for x in store.milestones(m.board_id) if not x["done_at"]]
+    todo = [x for x in store.milestones(m.board_id)
+            if x["state"] == "ready" and not x["reviewer"] and x["owner"] in (None, m.author)]
     if not todo:
         return ""
     shown = "; ".join(f"m{x['id']} {_snip(x['text'], 60)}" for x in todo[:4]) + (f" (+{len(todo) - 4} more)" if len(todo) > 4 else "")
@@ -263,7 +266,10 @@ def _enter(c: Conversation, board_id: str, nickname: str = "", model: str = "", 
     """Make this agent a huddler on the board for this conversation: its name (an existing one wins),
     presence, and the marker line that links the client session's hooks. Every way onto a board goes
     through here, so no agent ends up unnamed or unlinked. Returns the marker and "You're X here"."""
+    # Capture the cutoff before announcing presence. New assignments can arrive during compaction.
+    initial = store.max_message_id(board_id)
     me = _identity(c, board_id, nickname, model, ticket)  # first: it may switch to the agent's old identity
+    store.start_cursor(board_id, c.author, initial)
     c.joined.setdefault(board_id, time.time())
     return f"{c.marker(board_id)}\n{me}"
 
@@ -276,12 +282,12 @@ def _board(c: Conversation, key: str, view: bool = True, *, reading: bool = Fals
     board = store.board_for_key(k)
     if board.id in c.joined or board.status != "open":
         return k, board, ""
+    returning = reading and store.get_cursor(board.id, c.author) is not None
     head = _enter(c, board.id)
     # A restarted reader needs its unread posts, including pings omitted from the compact view.
-    if not view or (reading and store.get_cursor(board.id, c.author) is not None):
+    if not view or returning:
         return k, board, head + "\n"
-    text, last_id = render_view(store, board)  # the plain view: a tool call never waits on summarizing
-    store.set_cursor(board.id, c.author, last_id)
+    text, _ = render_view(store, board, reader=c.author)
     return k, board, f"{head} You're on the board now (no need to join_board).\n{text}\n---\n"
 
 
@@ -316,30 +322,32 @@ async def join_board(key: str, nickname: str, model: str = "", status: str = "",
             note = ""
             if status:
                 note = _held_note(store.post(key, c.author, status, kind="status"))
-        text, last_id = await asyncio.to_thread(_join, store.url, key)  # its own connection; may summarize
-        with LOCK:
-            store.set_cursor(board_id, c.author, last_id)
+        text, _ = await asyncio.to_thread(_join, store.url, key, reader=c.author)
         return f"{head}\n{text}{note}"
     except BoardError as e:
         return f"error: {e}"
 
 
 @tool
-def post(content: str, kind: str = "note", reply_to: int = 0, key: str = "", ctx: Context | None = None) -> str:
-    """kind: status|decision|question|answer|blocker|promise|result|deadend|note|approval. reply_to: id answered/kept. Returns others' new msgs."""
+def post(content: str, kind: str = "note", reply_to: int = 0, key: str = "",
+         delivery: Literal["auto", "fyi", "update", "action"] = "auto", ctx: Context | None = None) -> str:
+    """kind: status|decision|question|answer|blocker|promise|result|deadend|note|approval. reply_to: id answered/kept.
+    Delivery: auto by kind, fyi board only, update at next activity, action wakes named @recipients."""
     with LOCK:
         c = conversation(ctx)
         try:
             k, _, pre = _board(c, key)
-            m = store.post(k, c.author, content, kind, reply_to or None)
-            new, _, _ = c.inbox(k)
+            m = store.post(k, c.author, content, kind, reply_to or None, delivery=delivery)
+            new, _, _, more = c.inbox(k)
         except BoardError as e:
             return f"error: {e}"
         news = "\nNew:\n" + _flag_mentions(c, m.board_id, new) if new else ""
+        if more:
+            news += "\nMore unread: read_messages()"
         if m.kind == "approval":
             news = f"\nWait for a decision APPROVED #{m.id} before the step: read_messages(wait_seconds)." + news
         return (pre + f"ok #{m.id}" + _held_note(m) + _milestone_note(m) + _unknown_mentions(m.board_id, content)
-                + unreachable_note(store, m.board_id, content, c.author) + news + c.nudge(m.board_id))
+                + unreachable_note(store, m.board_id, content, c.author, message=m) + news + c.nudge(m.board_id))
 
 
 @tool
@@ -383,20 +391,27 @@ def files(claim: list[str] | None = None, lock: list[str] | None = None, unlock:
 
 
 @tool
-async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = "", ctx: Context | None = None) -> str:
-    """Others' new msgs. After a restart, pass your board key. wait_seconds<=50 blocks for one. since_id: reread from id."""
+async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = "", check_questions: bool = False,
+                        ctx: Context | None = None) -> str:
+    """New posts. Before asking, use check_questions=True for open requests and recent answers without consuming
+    your inbox. After restart pass key. wait_seconds<=50 waits for new posts. since_id rereads history."""
     try:
         with LOCK:
             c = conversation(ctx)
             if not key.strip() and not c.key:
                 return "error: no board. If you already joined, retry read_messages(key=...) with your board key."
-            k, _, pre = _board(c, key, reading=True)
+            k, board, pre = _board(c, key, view=not check_questions, reading=True)
+            if check_questions:
+                opened = [m for m in store.open_items(board.id) if m.kind != "promise" and m.delivery != "fyi"]
+                recent = store.recent_answers(board.id)
+                return pre + ("Open requests:\n" + ("\n".join(entry_lines(store, opened)) or "(none)")
+                              + "\nRecent answers and decisions:\n" + ("\n".join(entry_lines(store, recent)) or "(none)"))
             if since_id >= 0:
                 store.set_cursor(store.board_for_key(k).id, c.author, since_id, rewind=True)
         deadline = time.monotonic() + min(max(wait_seconds, 0), 50)
         while True:
             with LOCK:  # not across the wait: other conversations keep going meanwhile
-                new, last, status = c.inbox(k, include_wake_deliveries=since_id >= 0)
+                new, last, status, more = c.inbox(k, history=since_id >= 0)
             if new or status != "open" or time.monotonic() >= deadline:
                 break
             await asyncio.sleep(1.0)
@@ -404,8 +419,8 @@ async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = ""
             tail = "" if status == "open" else f" (board {status})"
             board_id = store.board_for_key(k).id
             body = _flag_mentions(c, board_id, new) if new else "(nothing new)"
-            if len(new) == 500:
-                tail += " (full page: call read_messages() again)"
+            if more:
+                tail += f" (more: read_messages(since_id={last}))" if since_id >= 0 else " (more: read_messages())"
             return pre + body + f"\nlast_id={last}{tail}" + c.nudge(board_id)
     except BoardError as e:
         return f"error: {e}"
@@ -416,6 +431,72 @@ def _milestone_id(x) -> int:
         return int(str(x).strip().lstrip("mM#"))
     except ValueError:
         raise BoardError(f"milestone id {x!r}? use the number after m, e.g. 7 for m7") from None
+
+
+def _task_details(m, names, agent):
+    lines = [task_line(m, names, details=True)]
+    if m["state"] == "review" and m["reviewer"] == agent:
+        lines.append("Check the artifact independently. Give your own evidence and the revision above.")
+    elif m["submission"]:
+        lines.append("Submitted: " + m["submission"])
+    if m["feedback"]:
+        lines.append("Review: " + m["feedback"])
+    return "\n".join(lines)
+
+
+@tool
+def task(action: Literal["show", "add", "configure", "submit", "approve", "changes", "history"] = "show",
+         id: int | str = 0, text: str = "", owner: str | None = None, reviewer: str | None = None,
+         depends_on: list[int | str] | None = None, evidence: str = "", revision: int | None = None,
+         key: str = "", ctx: Context | None = None) -> str:
+    """Show tasks or one id. Add with text (artifact path + check), owner, optional reviewer and depends_on ids.
+    Configure by id, using nicknames or user, "" or [] to clear. Owner: submit with evidence, or goal(done=[id])
+    if no reviewer. Reviewer: independently check, then approve or request changes with revision and evidence.
+    History shows prior submissions and decisions. Task reviews cannot grant user permission."""
+    with LOCK:
+        try:
+            c = conversation(ctx)
+            _, board, pre = _board(c, key, view=False)
+            b, me, mid = board.id, c.author, _milestone_id(id)
+            names = store.labels(b)
+            if action == "show" and not mid:
+                lines = [task_line(m, names, details=True) for m in store.milestones(b)]
+                return pre + ("\n".join(lines) or "(no tasks)")
+            if action in ("add", "configure"):
+                deps = None if depends_on is None else [_milestone_id(d) for d in depends_on]
+                plan = dict(owner=owner, reviewer=reviewer, depends_on=deps)
+                if action == "add":
+                    m = store.add_milestone(b, text, me, **plan)
+                else:
+                    m = store.configure_milestone(b, mid, me, **plan)
+            elif action == "submit":
+                m = store.submit_milestone(b, mid, me, evidence)
+            elif action in ("approve", "changes"):
+                if revision is None:
+                    raise BoardError("include the revision you checked")
+                m = store.review_milestone(b, mid, me, action == "approve", evidence, revision)
+            elif action == "history":
+                lines = []
+                for r in store.milestone_history(b, mid):
+                    label = "superseded" if r["invalidated_at"] else "pending" if r["approved"] is None else (
+                        "approved" if r["approved"] else "changes requested")
+                    lines.append(f"revision {r['revision']} ({label})")
+                    if r["approved"] is not None or me != r["reviewer"]:
+                        lines.append(f"{names.get(r['submitted_by'], r['submitted_by'])}: {r['submission']}")
+                    if r["feedback"]:
+                        lines.append(f"{names.get(r['reviewed_by'], r['reviewed_by'])}: {r['feedback']}")
+                return pre + ("\n".join(lines) or "(no submissions)")
+            else:
+                m = store._milestone(b, mid)
+            out = _task_details(m, names, me)
+            if action == "approve":
+                # A reviewer who owns the next step is already active. Return it here without a wake.
+                for next_task in store.milestones(b):
+                    if mid in next_task["depends_on"] and next_task["owner"] == me and next_task["state"] == "ready":
+                        out += "\nReady for you: " + task_line(next_task, names)
+            return pre + out
+        except BoardError as e:
+            return f"error: {e}"
 
 
 @tool
@@ -441,11 +522,11 @@ def _goal(c: Conversation, done, undo, add, key: str) -> str:
         added = [store.add_milestone(board.id, t, c.author)["text"] for t in add or [] if t.strip()]
         # the stream shows progress too, so others (and the user) see it without asking
         if finished:
-            store.post(k, c.author, "milestone done: " + "; ".join(finished), kind="result")
+            store.post(k, c.author, "milestone done: " + "; ".join(finished), kind="result", delivery="update")
         if reopened:
-            store.post(k, c.author, "milestone reopened: " + "; ".join(reopened), kind="note")
+            store.post(k, c.author, "milestone reopened: " + "; ".join(reopened), kind="note", delivery="update")
         if added:
-            store.post(k, c.author, "milestone added: " + "; ".join(added), kind="note")
+            store.post(k, c.author, "milestone added: " + "; ".join(added), kind="note", delivery="update")
         board = store.get_board(board.id)
     except BoardError as e:
         return f"error: {e}"

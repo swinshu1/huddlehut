@@ -56,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     po = keyed("post", help="post a message")
     po.add_argument("content")
     po.add_argument("--kind", default="note", choices=MESSAGE_KINDS)
+    po.add_argument("--delivery", default="auto", choices=("auto", "fyi", "update", "action"))
     po.add_argument("--reply-to", type=int, default=None, help="id of the question/blocker this answers")
 
     w = keyed("wait", help="block until a new message arrives")
@@ -143,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"# {board.name}  [{board.project}]  status={board.status}")
             _print_msgs(msgs)
         elif a.cmd == "post":
-            m = store.post(a.key, a.agent, a.content, a.kind, a.reply_to)
+            m = store.post(a.key, a.agent, a.content, a.kind, a.reply_to, delivery=a.delivery)
             print(f"posted #{m.id}")
         elif a.cmd == "wait":
             board, msgs = store.wait_for_messages(a.key, a.since, a.timeout)

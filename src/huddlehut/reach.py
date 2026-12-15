@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import time
 
-from .mentions import mention_names, needs, tags
+from .mentions import mention_names, needs, tags, wake_recipients
 from .store import SERVER_LEVEL, USER
 
 WORKING_WITHIN = 120
@@ -28,7 +28,8 @@ def reach_of(store, board_id: str, agent: str, p: dict, now: float | None = None
     "current" (its board server runs the current feature level; else restarting its session updates it)}."""
     now = now or time.time()
     # what needs it and arrived after it last acted; a ping the wake service delivered still waits on an answer
-    fresh = [m for m in store.unread(board_id, agent, include_wake_deliveries=True) if m.created_at > p["seen_at"]]
+    fresh = [m for m in store.unread(board_id, agent, limit=None, include_wake_deliveries=True, wake_only=True)
+             if m.created_at > p["seen_at"]]
     waiting = needs(store, board_id, agent, fresh)  # only what came after it last acted: cheap, and what counts
     since = waiting[0].created_at if waiting else None
     linked = bool(p.get("cwd"))
@@ -56,11 +57,11 @@ def _age(seconds: float) -> str:
     return f"{m}m" if m < 120 else f"{m // 60}h"
 
 
-def unreachable_note(store, board_id: str, content: str, author: str) -> str:
-    """For a post that @-names agents a mention can't reach right now: one line each, so its author
-    doesn't wait on them. Posts to everyone don't count; they aren't waiting on anyone in particular."""
-    tagged = tags(content)
-    if not tagged:
+def unreachable_note(store, board_id: str, content: str, author: str, *, message=None) -> str:
+    """Warn when a directed request cannot reach its recipient."""
+    targeted_agent = message.target if message is not None and message.delivery == "action" else None
+    recipients = wake_recipients(message) if message is not None else tags(content)
+    if not recipients and targeted_agent is None:
         return ""
     presence = store.presence(board_id)
     nicks = store.nicknames(board_id)
@@ -69,7 +70,7 @@ def unreachable_note(store, board_id: str, content: str, author: str) -> str:
         if agent in (author, USER) or p["state"] == "left":
             continue
         names = mention_names(agent, set(presence)) | ({nicks[agent]} if nicks.get(agent) else set())
-        if not tagged & {n.lower() for n in names}:  # an explicit @, not a name in passing
+        if agent != targeted_agent and not recipients & {n.lower() for n in names}:
             continue
         r = reach_of(store, board_id, agent, p)
         name = nicks.get(agent) or agent

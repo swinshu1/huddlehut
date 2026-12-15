@@ -85,21 +85,20 @@ def test_codex_patches_claim_files(env, repo, monkeypatch, capsys):
     assert holders(store, board) == {(OTHER, "src/ui.py"), (OTHER, "src/new.py")}
 
 
-def test_edit_guard_blocks_first_edit_of_held_file(env, repo, monkeypatch, capsys):
+def test_edit_guard_warns_once_about_a_claim_without_blocking(env, repo, monkeypatch, capsys):
     store, board, key = env
     top = git(repo, "rev-parse", "--show-toplevel")
     store.touch(board.id, OTHER, str(repo), top, "main")
     store.claim(board.id, OTHER, ["src/api.py"], top)
     link(board, monkeypatch, capsys, repo)
     out = run("pre-tool", edit(repo / "src" / "api.py", repo), monkeypatch, capsys)
-    reason = out["hookSpecificOutput"]["permissionDecisionReason"]
-    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "src/api.py held by bbbb" in reason and "Edit again to proceed" in reason
-    assert run("pre-tool", edit(repo / "src" / "api.py", repo), monkeypatch, capsys) is None   # retry proceeds
+    context = out["hookSpecificOutput"]
+    assert "permissionDecision" not in context and "src/api.py held by bbbb" in context["additionalContext"]
+    assert run("pre-tool", edit(repo / "src" / "api.py", repo), monkeypatch, capsys) is None
     assert run("pre-tool", edit(repo / "src" / "ui.py", repo), monkeypatch, capsys) is None    # free file
 
     out = run("post-tool", edit(repo / "src" / "api.py", repo), monkeypatch, capsys)          # edited anyway
-    assert "you edited src/api.py held by bbbb" in out["hookSpecificOutput"]["additionalContext"]
+    assert not out or "you edited src/api.py held by bbbb" not in out["hookSpecificOutput"]["additionalContext"]
     assert (OTHER, "src/api.py") in holders(store, board)                                    # not stolen
 
 

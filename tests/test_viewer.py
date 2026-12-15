@@ -8,6 +8,7 @@ from http.server import ThreadingHTTPServer
 
 import pytest
 
+from huddlehut.store import BoardError
 from huddlehut.viewer import Viewer, make_handler
 
 
@@ -266,9 +267,38 @@ def test_answering_an_ask_stops_it_waiting_on_the_user(store, monkeypatch):
     assert v.board(board.id)["waiting"] == []
     msgs = store.all_messages(board.id)
     assert msgs[-2].content == "@lark yes, run it" and msgs[-2].reply_to == a.id and msgs[-2].kind == "answer"
+    assert msgs[-2].delivery == "action" and msgs[-2].target == "codex-aaaa"
     assert msgs[-1].content.startswith("@pippin ")
-    with pytest.raises(Exception):
+    with pytest.raises(BoardError):
         v.post(board.id, "hi", reply_to=9999)
+    other, _ = store.create_board("other", "p", "codex-aaaa")
+    with pytest.raises(BoardError):
+        v.post(other.id, "hi", reply_to=a.id)
+
+
+def test_old_questions_and_new_pings_survive_the_stream_limit(store):
+    agent = "codex-aaaa"
+    board, _ = store.create_board("parser", "repo", agent)
+    store.set_nickname(board.id, agent, "lark")
+    root = store.post_to(board, agent, "Check the lexer")
+    ask = store.post_to(board, agent, "@user review?", "question", reply_to=root.id)
+    approval = store.post_to(board, agent, "Approve the release?", "approval")
+    for _ in range(500):
+        store.post_to(board, "codex-bbbb", "@otter review the build")
+    ping = store.post_to(board, "codex-bbbb", "@lark check the lexer")
+    viewer = Viewer(store)
+    data = viewer.board(board.id)
+    assert data["message_count"] == 504 and len(data["stream"]) == 500
+    assert data["stream"][-1]["id"] == ping.id
+    assert {(w["id"], w["source"]) for w in data["waiting"]} == {(ask.id, "board"), (approval.id, "approval")}
+    assert next(w for w in data["waiting"] if w["id"] == ask.id)["reply_snippet"] == root.content
+    assert data["agents"][agent]["reach"]["waiting"] == 1
+
+    result = viewer.post(board.id, "marked answered", reply_to=ask.id, delivery="fyi")
+    reply = store.get_message(result["id"])
+    assert reply.delivery == "fyi" and reply.target is None and reply.reply_to == ask.id
+    assert [w["id"] for w in viewer.board(board.id)["waiting"]] == [approval.id]
+    assert reply not in store.unread(board.id, agent, active_only=True, limit=None)
 
 
 def test_user_at_all_answers_every_open_question(store, monkeypatch):

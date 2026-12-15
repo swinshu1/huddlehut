@@ -47,8 +47,10 @@ def test_who_can_decide(store, board):
         return real_post(*a, **k)
 
     store.post_to = post_while_the_user_decides
-    store.decide(b.id, ask.id, True, "Connect only", by="codex-bbbb")
+    approved = store.decide(b.id, ask.id, True, "Connect only", by="codex-bbbb")
     assert verdicts(store, b, ask)[1:] == [f"@pika APPROVED #{ask.id} (approver for user): Connect only"]
+    assert needs(store, b.id, "codex-aaaa", [approved]) == [approved]
+    assert needs(store, b.id, "codex-cccc", [approved]) == []
     assert ask not in store.open_items(b.id)
 
 
