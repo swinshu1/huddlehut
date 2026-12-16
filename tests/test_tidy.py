@@ -22,6 +22,7 @@ def test_success_noise_is_trimmed(raw, clean):
     "milestone check red (5 cases)",
     "312 pass but 1 flaky (test_ws)",
     "Pratt parser. Precedence simpler.",
+    "Results\n\n| Step | Status |\n|---|---|\n| Build | Done |\n\nNext step.",
 ])
 def test_failures_and_unrelated_text_untouched(raw):
     assert tidy(raw) == raw

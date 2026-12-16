@@ -64,14 +64,16 @@ def test_claude_and_codex_sessions_share_a_board(db_url):
             # and nothing is delivered twice, nor its own posts echoed
             assert (await _call(claude, "read_messages")).startswith("(nothing new)")
 
+            report = "@mochi tests ready\n\n| Module | Status |\n|---|---|\n| Lexer | **OK** |\n\nNext: parser."
+
             async def reply_later():
                 await anyio.sleep(1.5)
-                await _call(codex, "post", content="tests ready", kind="result")
+                await _call(codex, "post", content=report, kind="result")
 
             async with anyio.create_task_group() as tg:
                 tg.start_soon(reply_later)
                 waited = await _call(claude, "read_messages", wait_seconds=10)
-            assert "tests ready" in waited and "Pratt" not in waited
+            assert report in waited and "Pratt" not in waited
 
             inv = await _call(claude, "files", claim=["src/parser/"])
             assert inv == "Files:\nmochi: src/parser/*"

@@ -132,6 +132,26 @@ def test_markdown_stream_and_waiting_bodies_preserve_raw_content(served):
     assert "<code>make test</code>" in waiting["session"]["content_html"]
 
 
+def test_older_posts_with_joined_table_boundaries(served):
+    store, base = served
+    author = "codex-3f2a"
+    board, key = store.create_board("review", "parser", author)
+    table = "| Module | Result |\n|---|:---:|\n| Parser | **OK** |\n| Lexer | a\\|b |"
+    original = f"@mochi findings\n\n{table}\n\nNext: `build`."
+    joined = original.replace("\n\n", " ")
+    # Compare with a fresh post through the viewer. Older clients wrote both
+    # surrounding paragraphs on the same lines as the outer pipes.
+    for text in (original, joined, f"~~~text\n{joined}\n~~~", joined.replace("|---|", "|---|---|---|")):
+        store.post(key, author, text, "result")
+    fresh, old, code, invalid = get(f"{base}/api/boards/{board.id}")["stream"]
+    assert fresh["content"] == original and old["content"] == joined
+    assert old["content_html"] == fresh["content_html"]
+    assert "<th>Module</th>" in old["content_html"] and "<td>Lexer</td>" in old["content_html"]
+    assert "<p>Next: <code>build</code>.</p>" in old["content_html"]
+    assert joined in code["content_html"] and "<table>" not in code["content_html"]
+    assert "<table>" not in (invalid["content_html"] or "")
+
+
 def test_markdown_only_links_http_urls_and_keeps_raw_html_and_images_inert(served):
     store, base = served
     board, key = store.create_board("parser", "repo-x", "codex-3f2a")
@@ -338,6 +358,11 @@ def test_the_user_can_answer_or_clear_a_session_waiting_on_them(store, monkeypat
     last = store.all_messages(board.id)[-1]
     assert (last.author, last.kind, last.content) == ("user", "answer", "@pippin yes, once, then clean up")
     assert len(store.all_messages(board.id)) == 1
+    table = "| Scope | Action |\n|---|---|\n| Docs | Review |"
+    v.answer_session(board.id, "codex-aaaa", table)
+    reply = v.board(board.id)["stream"][-1]
+    assert reply["content"] == "@pippin\n\n" + table
+    assert "<th>Scope</th>" in reply["content_html"]
     with pytest.raises(Exception):
         v.answer_session(board.id, "codex-zzzz", "hi")
 

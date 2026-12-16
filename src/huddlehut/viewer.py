@@ -243,7 +243,8 @@ class Viewer:
     def answer_session(self, board_id: str, agent: str, content: str) -> dict:
         """The user answers a session that's waiting on them (it asked in its own chat). An answer is posted
         to it on the board as an @mention, which wakes it; either way its card clears."""
-        content = " ".join(content.split())
+        if not has_structured_markdown(content):
+            content = " ".join(content.split())
         with self.lock:
             b = self._open_board(board_id)
             if agent not in self.store.presence(b.id):
@@ -251,7 +252,7 @@ class Viewer:
             mid = None
             if content:
                 name = self.store.labels(b.id).get(agent) or agent
-                mid = self.store.post_to(b, USER, f"@{name} {content}", "answer", delivery="action", target=agent).id
+                mid = self.store.post_to(b, USER, _addressed(content, name), "answer", delivery="action", target=agent).id
             self.store.set_waiting(b.id, agent, None)
         if mid:
             wake_service.ensure()
