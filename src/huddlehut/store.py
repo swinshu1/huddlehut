@@ -35,19 +35,20 @@ def env(name: str) -> str | None:
     return v if v and not v.startswith("${") else None
 
 
+def setting(name: str) -> str | None:
+    try:
+        return json.loads(CONFIG_FILE.read_text()).get(name)
+    except (OSError, ValueError):
+        return None
+
+
 def database_url() -> str:
     """Env first (HUDDLEHUT_DATABASE_URL; HUDDLEHUT_DB for a SQLite path; the Claude Code plugin's
     database_url option), then ~/.huddlehut/config.json, then the local SQLite file."""
     for var in ("HUDDLEHUT_DATABASE_URL", "HUDDLEHUT_DB", "CLAUDE_PLUGIN_OPTION_DATABASE_URL"):
         if env(var):
             return env(var)
-    try:
-        url = json.loads(CONFIG_FILE.read_text()).get("database_url")
-        if url:
-            return url
-    except (OSError, ValueError):
-        pass
-    return str(DEFAULT_SQLITE)
+    return setting("database_url") or str(DEFAULT_SQLITE)
 
 
 def is_postgres(url: str) -> bool:

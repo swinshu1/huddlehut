@@ -116,12 +116,14 @@ def wake_recipients(message) -> set[str]:
     return _recipients(message.content, directed=message.kind == "note")
 
 
-def wake_requests(store, state, *, waiting=False) -> list:
+def wake_requests(store, state, *, waiting=False, after_id: int | None = None) -> list:
     """Codex and Claude must watch for the user's answer even when other work is on hold."""
     from .store import USER
 
     board, me = state["board"], state["me"]
-    msgs = store.unread(board, me, limit=None, wake_only=True, after_id=state.get("notified", 0))
+    if after_id is None:
+        after_id = state.get("notified", 0)
+    msgs = store.unread(board, me, limit=None, wake_only=True, after_id=after_id)
     if waiting:
         # A viewer broadcast can be implicit. Only a direct message, deliberate action or
         # answer can interrupt a session waiting for user input. Leave all other posts unread.

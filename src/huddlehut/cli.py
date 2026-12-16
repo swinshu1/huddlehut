@@ -13,7 +13,7 @@ import sys
 from .compact import compact, join_board
 from .distill import distill
 from .service import DEFAULT_AGENT, board_summary
-from .store import MESSAGE_KINDS, USER, BoardError, Store, fmt_messages
+from .store import MESSAGE_KINDS, USER, BoardError, Store, fmt_messages, setting
 
 
 def _print_msgs(msgs) -> None:
@@ -81,7 +81,9 @@ def main(argv: list[str] | None = None) -> int:
     d = sub.add_parser("distill", help="(re)run distillation for a closed board by id, e.g. after a failure")
     d.add_argument("board_id")
 
-    cf = sub.add_parser("config", help="show or set where boards are stored")
+    cf = sub.add_parser("config", help="configure board storage, display name and Codex wakes")
+    cf.add_argument("--codex-fallback", choices=("off", "queue"),
+                    help="queue a visible board reminder if another Codex app owns the thread (default: off)")
     cf.add_argument("--database-url", help="postgresql://... for a shared database; '' for local SQLite")
     cf.add_argument("--name", help="your name on the boards, shown instead of 'user' ('' resets it)")
 
@@ -105,6 +107,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if a.cmd == "config":
             print(install.set_database(a.database_url) if a.database_url is not None else install.describe())
+            if a.codex_fallback is not None:
+                install.set_setting("codex_fallback", a.codex_fallback)
+            print(f"Codex wake fallback: {setting('codex_fallback') or 'off'}")
             if a.name is not None:
                 try:
                     print(f"You're {Store().set_user_name(a.name)} on the boards.")

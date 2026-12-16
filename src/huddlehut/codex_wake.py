@@ -1,7 +1,7 @@
-"""Signal a linked Codex thread through the local app server, without queueing user input.
+"""Signal a linked Codex thread through the local app server.
 
 The tool result only says to check the board. The ordinary inbox delivers the posts.
-If this daemon cannot resume the thread, leave the posts pending for the next check.
+Only an explicit opt-in allows a short queue reminder for a thread owned by another app.
 """
 
 from __future__ import annotations
@@ -11,12 +11,19 @@ import os
 import shutil
 import subprocess
 import time
+import uuid
+from collections.abc import Callable
 
 from . import hook
 
 APP_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 TIMEOUT = float(os.environ.get("HUDDLEHUT_WAKE_TIMEOUT", "120"))
 GUARD = 30  # allow time for a new turn to start and throttle failed wake attempts
+QUEUE_NOTICE = "Huddle Hut · read_messages()"
+
+
+class ActiveWriterError(RuntimeError):
+    """Another Codex process owns the thread and can receive its queue."""
 
 
 def enabled() -> bool:
@@ -54,24 +61,48 @@ def _request(ws, request_id: int, method: str, params: dict) -> dict:
             continue
         if "error" in msg:
             # Server errors can include thread content. Keep it out of the wake log.
+            if method == "thread/resume" and "already has an active writer" in msg["error"].get("message", ""):
+                raise ActiveWriterError("thread owned by another Codex process")
             raise RuntimeError(f"{method} rejected ({msg['error'].get('code')})")
         return msg["result"]
 
 
-def _notify(path: str, sid: str) -> bool:
+def _notify(path: str, sid: str, still_due: Callable[[], bool]) -> str | None:
     from websockets.sync.client import unix_connect
+    from .store import setting
 
+    queue = setting("codex_fallback") == "queue"
     with unix_connect(path, open_timeout=min(TIMEOUT, 10), close_timeout=1, compression=None) as ws:
-        _request(ws, 1, "initialize", {"clientInfo": {"name": "huddlehut", "title": "Huddle Hut", "version": "0.1.0"}})
+        _request(ws, 1, "initialize", {
+            "clientInfo": {"name": "huddlehut", "title": "Huddle Hut", "version": "0.1.0"},
+            "capabilities": {"experimentalApi": queue},
+        })
         ws.send(json.dumps({"method": "initialized"}))
-        resumed = _request(ws, 2, "thread/resume", {"threadId": sid, "excludeTurns": True})
+        try:
+            resumed = _request(ws, 2, "thread/resume", {"threadId": sid, "excludeTurns": True})
+        except ActiveWriterError:
+            if not queue:
+                raise
+            # The owner picks up queued input. Codex does not deduplicate client IDs.
+            # Let an existing queued turn run first, then recheck unread work.
+            if _request(ws, 3, "thread/queue/list", {"threadId": sid})["data"]:
+                return None
+            if not still_due() or setting("codex_fallback") != "queue":
+                return None
+            submission = _request(ws, 4, "thread/queue/add", {
+                "threadId": sid, "clientUserMessageId": str(uuid.uuid4()),
+                "input": [{"type": "text", "text": QUEUE_NOTICE, "text_elements": []}],
+            })["queuedSubmission"]
+            return "queued" if submission.get("id") else None
         thread = resumed["thread"]
         if thread["id"] != sid or thread["status"]["type"] != "idle":
-            return False
+            return None
         turn = _request(ws, 3, "turn/start", {
             "threadId": sid, "input": [], "toolOutput": {"name": "huddlehut", "output": hook.WAKE_NOTICE},
         })["turn"]
-        return bool(turn.get("id")) and turn["status"] in ("inProgress", "completed")
+        if turn.get("id") and turn["status"] in ("inProgress", "completed"):
+            return "signalled"
+        return None
 
 
 def log(sid: str, line: str) -> None:
@@ -83,7 +114,7 @@ def log(sid: str, line: str) -> None:
         pass
 
 
-def wake(sid: str, state: dict, pings: list) -> None:
+def wake(sid: str, state: dict, pings: list, still_due: Callable[[], bool]) -> None:
     """One signal covers the pending mentions. Only an actual read advances the inbox."""
     if not enabled():
         return
@@ -91,15 +122,15 @@ def wake(sid: str, state: dict, pings: list) -> None:
     state["waking_until"] = time.time() + max(GUARD, 3 * TIMEOUT)
     hook.save(sid, state)
     codex = codex_bin()
-    sent = False
+    sent = None
     try:
         if codex:
-            sent = _notify(daemon_socket(codex), sid)
-            result = f"signalled {state['me']} through #{pings[-1].id}" if sent else "thread unavailable or busy"
+            sent = _notify(daemon_socket(codex), sid, still_due)
+            result = f"{sent} {state['me']} through #{pings[-1].id}" if sent else "thread unavailable or busy"
         else:
             result = "no codex binary; set HUDDLEHUT_CODEX_BIN"
     except Exception as exc:
-        detail = str(exc) if type(exc) is RuntimeError else type(exc).__name__
+        detail = str(exc) if type(exc) in (RuntimeError, ActiveWriterError) else type(exc).__name__
         result = f"wake deferred: {detail}"
 
     # A hook may have refreshed or removed this link while the daemon was responding.
@@ -108,6 +139,7 @@ def wake(sid: str, state: dict, pings: list) -> None:
         current["waking_until"] = time.time() + GUARD if sent else 0
         current["retry_after"] = 0 if sent else time.time() + GUARD
         if sent:
+            current["woken"] = pings[-1].id
             hook.new_notice(current, pings)
         hook.save(sid, current)
     log(sid, result)

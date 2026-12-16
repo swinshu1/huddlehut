@@ -655,8 +655,11 @@ def session_start(inp: dict, client: str) -> dict | None:
         return None
     # A compact view can omit a pending ping. Only an inbox read should consume it.
     cursor = store.get_cursor(board.id, state["me"]) or 0
-    if state.get("waking_until", 0) > time.time() or state.get("notified", 0) > cursor:
-        return None if source == "resume" else _context("SessionStart", WAKE_NOTICE)
+    waking = state.get("waking_until", 0) > time.time()
+    if waking and source == "resume":
+        return None  # The app server supplies the same notice when it starts the turn.
+    if waking or state.get("notified", 0) > cursor:
+        return _context("SessionStart", WAKE_NOTICE)
     text, _ = render_view(store, board, reader=state["me"])
     tail = "" if source == "compact" else "\nSession resumed: join_board(key) again before posting."
     return _context("SessionStart", f"[huddlehut] you are {state['me']} on this board:\n{text}{tail}")

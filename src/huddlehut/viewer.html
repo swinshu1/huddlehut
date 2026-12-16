@@ -350,7 +350,7 @@ function drafts(id = cur.board.id) {
   return boardDrafts.get(id);
 }
 const replyDrafts = {};  // post id -> your unsent answer or approval note
-let showAway = false;  // idle and departed agents stay out of the huddlers list unless asked for
+let showAway = false;
 let approversDraft = null;  // the approvers box while you edit it
 const open = new Set();
 
@@ -585,12 +585,14 @@ function board(d) {
   AG = Object.create(null);
   for (const m of d.stream) { AG[m.name.toLowerCase()] = m.author; AG[short(m.author)] = m.author; }
   for (const [id, a] of Object.entries(d.agents)) { AG[(a.name || short(id)).toLowerCase()] = id; AG[short(id)] = id; }
-  const order = a => a.state === "left" ? 2 : a.tag ? 1 : 0;   // active, then idle, then left
+  // Keep overdue requests visible when their recipient goes idle.
+  const order = a => a.state === "left" ? 3 : !a.tag ? 0 : a.reach?.status === "not responding" ? 1 : 2;
   const agents = Object.entries(d.agents).sort(([, x], [, y]) => order(x) - order(y) || y.seen_at - x.seen_at);
   const here = agents.filter(([, a]) => order(a) === 0).length;
-  const idle = agents.filter(([, a]) => order(a) === 1).length, gone = agents.length - here - idle;
+  const idle = agents.filter(([, a]) => order(a) === 2).length;
+  const gone = agents.filter(([, a]) => order(a) === 3).length;
   const away = [idle && `${idle} idle`, gone && `${gone} left`].filter(Boolean).join(", ");
-  const shown = showAway ? agents : agents.filter(([, a]) => order(a) === 0);  // huddlers = who's here now
+  const shown = showAway ? agents : agents.filter(([, a]) => order(a) < 2);
   const roster = shown.map(([id, a]) => {
     const files = a.files.map(f => f.path + (f.locked ? " (locked)" : "")).join("\n");
     const sub = [a.model, a.tag].filter(Boolean).join(", ");

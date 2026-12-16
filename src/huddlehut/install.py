@@ -15,19 +15,22 @@ HOOK = ROOT / "scripts" / "hook"
 CODEX_HOOKS = Path.home() / ".codex" / "hooks.json"
 
 
-def set_database(url: str | None) -> str:
-    """Save the database URL to ~/.huddlehut/config.json (0600) for clients that can't pass env,
-    such as Codex hooks. An empty URL means the local SQLite file."""
+def set_setting(name: str, value: str | None) -> None:
+    """Persist a local setting for clients that don't share an environment."""
     CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
     cfg = {}
     if CONFIG_FILE.exists():
         cfg = json.loads(CONFIG_FILE.read_text() or "{}")
-    if url:
-        cfg["database_url"] = url
+    if value:
+        cfg[name] = value
     else:
-        cfg.pop("database_url", None)
+        cfg.pop(name, None)
     CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
     os.chmod(CONFIG_FILE, 0o600)
+
+
+def set_database(url: str | None) -> str:
+    set_setting("database_url", url)
     return describe()
 
 

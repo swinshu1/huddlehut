@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 from websockets.exceptions import ConnectionClosedError
 
-from huddlehut import codex_wake, hook, wake_service
+from huddlehut import cli, codex_wake, hook, install, wake_service
 from test_hooks import bash, env, link, run  # noqa: F401  (env is a fixture)
 
 
@@ -40,8 +40,10 @@ def codex_link(board, me, monkeypatch, capsys, sid="C1", key="", transcript_path
 @pytest.fixture
 def app_server(tmp_path, monkeypatch):
     """Capture requests to a fixture daemon without starting Codex or opening a socket."""
-    daemon = SimpleNamespace(mode="idle", calls=[], connections=[])
+    daemon = SimpleNamespace(mode="idle", calls=[], connections=[], while_listing=None)
     socket = str(tmp_path / "codex.sock")
+    monkeypatch.setattr(install, "CONFIG_FILE", tmp_path / "config.json")
+    monkeypatch.setattr("huddlehut.store.CONFIG_FILE", install.CONFIG_FILE)
 
     class Connection:
         def __init__(self):
@@ -56,6 +58,15 @@ def app_server(tmp_path, monkeypatch):
             reply = {"jsonrpc": "2.0", "id": request["id"]}
             if method == "initialize":
                 reply["result"] = {"userAgent": "codex-fixture"}
+            elif method == "thread/resume" and daemon.mode in ("owned", "queued", "rejected"):
+                message = "invalid thread" if daemon.mode == "rejected" else "thread C1 already has an active writer"
+                reply["error"] = {"code": -32600, "message": message}
+            elif method == "thread/queue/list":
+                if daemon.while_listing:
+                    daemon.while_listing()
+                reply["result"] = {"data": [{"id": "pending"}] if daemon.mode == "queued" else []}
+            elif method == "thread/queue/add":
+                reply["result"] = {"queuedSubmission": {"id": "submission-1"}}
             elif method == "thread/resume":
                 status = "active" if daemon.mode == "active" else "idle"
                 reply["result"] = {"thread": {"id": "C1", "status": {"type": status}}}
@@ -109,6 +120,24 @@ def test_codex_stop_marks_the_thread_idle_and_keeps_the_service_up(env, monkeypa
     link(board, monkeypatch, capsys, sid="S1")
     run("stop", {"session_id": "S1"}, monkeypatch, capsys, client="claude")  # Claude Code wakes itself
     assert len(ensured) == 2
+
+
+def test_unread_stop_notice_gets_one_idle_wake(env, app_server, monkeypatch, capsys):
+    store, board, key = env
+    monkeypatch.setattr(wake_service, "ensure", lambda: False)
+    me, event = "codex-cccc", {"session_id": "C1"}
+    codex_link(board, me, monkeypatch, capsys)
+    ping = store.post(key, "user", "@cccc check the updated requirements")
+    assert run("stop", event, monkeypatch, capsys, client="codex")[1]["decision"] == "block"
+    # Codex can end the continuation without making a tool call.
+    assert run("stop", {**event, "stop_hook_active": True}, monkeypatch, capsys, client="codex")[1] is None
+    assert wake_service.tick(store, set(), Inline()) == ["C1"]
+    hook.save("C1", {**hook.load("C1"), "waking_until": 0})
+    assert wake_service.tick(store, set(), Inline()) == []
+    assert sum(call["method"] == "turn/start" for call in app_server.calls) == 1
+    resumed = run("session-start", {**event, "source": "resume"}, monkeypatch, capsys, client="codex")[1]
+    assert resumed["hookSpecificOutput"]["additionalContext"] == hook.WAKE_NOTICE
+    assert store.unread(board.id, me) == [ping]
 
 
 def test_one_service_per_machine(env, monkeypatch):
@@ -251,6 +280,51 @@ def test_a_tick_signals_explicit_pings_without_sending_or_consuming_posts(env, m
     assert wake_service.tick(store, busy, Inline()) == ["C1"]
     assert [post.id for post in store.unread(board.id, "codex-cccc")] == [ping.id]
     assert sum(call["method"] == "turn/start" for call in app_server.calls) == 2
+
+
+def test_visible_reminder_only_for_an_opted_in_thread_owned_elsewhere(env, app_server):
+    store, board, key = env
+    me = "codex-cccc"
+    hook.save("C1", {"board": board.id, "client": "codex", "me": me, "active": 1, "stopped_at": 2})
+    pings = [store.post(key, "user", f"@cccc private reply {i}") for i in range(2)]
+
+    def tick(mode):
+        app_server.mode = mode
+        app_server.calls.clear()
+        hook.save("C1", {**hook.load("C1"), "retry_after": 0, "waking_until": 0})
+        wake_service.tick(store, set(), Inline())
+        return [call["method"] for call in app_server.calls]
+
+    resume = ["initialize", "initialized", "thread/resume"]
+    assert tick("owned") == resume
+    assert cli.main(["config", "--codex-fallback", "queue"]) == 0
+    assert tick("rejected") == resume  # same error code, different failure
+    assert tick("active") == resume
+    assert tick("queued") == resume + ["thread/queue/list"]
+    assert tick("owned") == resume + ["thread/queue/list", "thread/queue/add"]
+    assert app_server.calls[0]["params"]["capabilities"]["experimentalApi"] is True
+    queued = app_server.calls[-1]["params"]
+    assert queued["threadId"] == "C1" and queued["clientUserMessageId"]
+    assert queued["input"] == [{"type": "text", "text": "Huddle Hut · read_messages()", "text_elements": []}]
+    assert tick("owned") == []
+    assert store.unread(board.id, me) == pings
+    assert cli.main(["config", "--codex-fallback", "off"]) == 0
+    store.post(key, "user", "@cccc next request")
+    assert tick("owned") == resume
+
+
+def test_no_reminder_if_owner_reads_during_resume(env, app_server):
+    store, board, key = env
+    me = "codex-cccc"
+    hook.save("C1", {"board": board.id, "client": "codex", "me": me, "active": 1, "stopped_at": 2})
+    ping = store.post(key, "user", "@cccc check the calendar")
+    install.set_setting("codex_fallback", "queue")
+    app_server.mode = "owned"
+    app_server.while_listing = lambda: store.set_cursor(board.id, me, ping.id)
+    assert wake_service.tick(store, set(), Inline()) == ["C1"]
+    assert app_server.calls[-1]["method"] == "thread/queue/list"
+    assert not store.unread(board.id, me)
+    assert "woken" not in hook.load("C1")
 
 
 @pytest.mark.parametrize("failure", ["active", "eof", "malformed", "rpc_error"])

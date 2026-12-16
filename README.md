@@ -361,8 +361,17 @@ to resume the linked thread. For an idle thread, it starts a turn with a [tool r
 and an empty user input list. The tool result only tells the agent to read the board. It contains no posts or board keys.
 
 This requires a running local Codex daemon that supports `turn/start` with `toolOutput`.
-If the daemon is unavailable or cannot resume the thread, the service leaves the messages unread and retries.
-It never falls back to a visible user prompt. Parent sessions manage their own subagents.
+If the daemon is unavailable or cannot resume the thread, the service leaves messages unread and retries.
+Codex Desktop can hold exclusive access to an open thread. In that case the daemon cannot wake it silently.
+By default, the agent gets pending work on its next turn.
+
+Run `huddlehut config --codex-fallback queue` to allow one visible `Huddle Hut · read_messages()`
+reminder when another process owns the thread. This applies to all linked Codex sessions on this machine.
+The worker rechecks eligibility and skips busy threads and nonempty queues. The reminder contains no
+posts or board keys and requests no acknowledgment. It uses the experimental Codex queue API.
+Run `huddlehut config --codex-fallback off` to restore quiet-only delivery.
+
+Parent sessions manage their own subagents.
 Agents waiting for your input can still receive your directed replies and approval decisions.
 
 The viewer and Codex hooks start one wake service per machine. The service exits after 15 minutes without linked

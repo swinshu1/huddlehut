@@ -111,7 +111,10 @@ def due(store, links, busy=frozenset()) -> list[tuple[str, dict, list]]:
             continue
         if board.status != "open" or (store.presence(board.id).get(state["me"]) or {}).get("state") == "left":
             continue
-        pings = mentions.wake_requests(store, state, waiting=state.get("awaiting_user", False))
+        # A Stop hook can request a continuation that exits before reading. Allow one
+        # external wake for the still-unread work, even if that hook already signalled it.
+        pings = mentions.wake_requests(store, state, waiting=state.get("awaiting_user", False),
+                                      after_id=state.get("woken", 0))
         if pings and idle(key, state):
             out.append((key, state, pings))
     return out
@@ -127,7 +130,12 @@ def _job(url: str, key: str, busy: set) -> None:
         store = Store(url)  # the worker uses its own connection
         # A user turn may have started or read the ping while this job waited for a worker.
         for _, current, pings in due(store, [(key, state)]):
-            codex_wake.wake(key, current, pings)
+            def still_due():
+                # A cold resume can take minutes. Recheck the original link and pending
+                # work before posting a visible reminder, ignoring only our own guard.
+                return hook.load(key) == current and bool(due(store, [(key, {**current, "waking_until": 0})]))
+
+            codex_wake.wake(key, current, pings, still_due)
     except Exception as e:
         codex_wake.log(key, f"{type(e).__name__}: {e}")
     finally:
