@@ -120,6 +120,28 @@ def test_closed_board_unlinks(env, monkeypatch, capsys):
     assert hook.load("S1") == {}
 
 
+def test_leave_unlinks_until_explicit_rejoin(env, monkeypatch, capsys):
+    store, board, key = env
+    me = "claude-code-aaaa"
+    store.set_nickname(board.id, me, "ash")
+    link(board, monkeypatch, capsys, me=me)
+    leave = {"session_id": "S1", "tool_name": "mcp__plugin_huddlehut_board__leave_board"}
+    run("post-tool", {**leave, "tool_response": "error: invalid board key"}, monkeypatch, capsys)
+    assert hook.load("S1")["board"] == board.id
+
+    store.end_session(board.id, me, by=me)
+    run("post-tool", {**leave, "tool_response": "Left."}, monkeypatch, capsys)
+    assert hook.load("S1") == {}
+    run("post-tool", bash(), monkeypatch, capsys)
+    assert store.presence(board.id)[me]["state"] == "left"
+
+    store.touch(board.id, me)
+    link(board, monkeypatch, capsys, me=me)
+    store.post(key, "codex-bbbb", "ready for review")
+    _, out, _ = run("post-tool", bash(), monkeypatch, capsys)
+    assert "ready for review" in out["hookSpecificOutput"]["additionalContext"]
+
+
 def test_stop_continues_only_for_things_that_need_me(env, monkeypatch, capsys):
     store, board, key = env
     link(board, monkeypatch, capsys)

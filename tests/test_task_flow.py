@@ -54,6 +54,106 @@ def test_review_and_handoff(served):
     anyio.run(run)
 
 
+def test_coordinator_replaces_departed_reviewer(served):
+    store, base = served
+    board, key = store.create_board("release", "parser", "user")
+    url = f"{base}/api/boards/{board.id}"
+    build = store.add_milestone(board.id, "Build", "user")["id"]
+    store.set_milestone_done(board.id, build, "user")
+
+    async def run():
+        async with stdio_client(_params(store.url, "codex")) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            owner, creator, lead = [codex_meta(f"T-{n}") for n in ("build", "review", "lead")]
+            for actor, nick in ((owner, "acorn"), (creator, "fig")):
+                await call(s, "join_board", actor, key=key, nickname=nick)
+            await call(s, "task", creator, action="add", text="Check build", owner="acorn", reviewer="fig",
+                       depends_on=[build])
+            mid = store.milestones(board.id)[-1]["id"]
+            send(url + "/milestones", {"text": "Ship", "owner": "acorn", "depends_on": [mid]})
+            submit = dict(action="submit", id=mid)
+            assert "revision 1" in await call(s, "task", owner, **submit, evidence="First build")
+            await call(s, "leave_board", creator)
+            assert "no board" in await call(s, "read_messages", creator)
+            await call(s, "join_board", lead, key=key, nickname="pebble")
+            configure = dict(action="configure", id=mid)
+            assert "error:" in await call(s, "task", lead, **configure, reviewer="pebble")
+
+            view = board_json(base, board.id)
+            assert view["coordinator"] is None
+            agent = next(a for a, info in view["agents"].items() if info["name"] == "pebble")
+            send(url + "/coordinator", {"agent": agent})
+            view = board_json(base, board.id)
+            assert view["coordinator"] == view["stream"][-1]["target"] == agent
+            assert view["stream"][-1]["delivery"] == "action"
+            assert "@you" in await call(s, "read_messages", lead)
+            guide = await call(s, "task", lead)
+            assert "You coordinate" in guide and "@fig (left)" in guide
+            assert "You coordinate" not in await call(s, "task", lead)
+            assert "You coordinate" not in await call(s, "task", owner)
+            assert "error:" in await call(s, "task", lead, **configure, reviewer="")
+            assert "error:" in await call(s, "task", lead, **configure, reviewer="pebble", depends_on=[])
+            assert "ready" in await call(s, "task", lead, **configure, reviewer="pebble")
+            assert "@you" in await call(s, "read_messages", owner)
+            assert "revision 2" in await call(s, "task", owner, **submit, evidence="Rebuilt")
+            assert "revision 3" in await call(s, "task", owner, **submit, revision=2, evidence="Fixed build")
+            approve = dict(action="approve", id=mid, evidence="Checked build")
+            assert "stale" in await call(s, "task", lead, **approve, revision=2)
+            assert store.milestones(board.id)[-1]["blocked_by"] == [mid]
+            assert "done" in await call(s, "task", lead, **approve, revision=3)
+            _, reviewed, release = board_json(base, board.id)["milestones"]
+            assert reviewed["id"] == mid and reviewed["depends_on"] == [build] and reviewed["reviewer"] == agent
+            assert reviewed["history"][0]["invalidated_at"] and reviewed["history"][2]["approved"]
+            assert release["depends_on"] == [mid] and release["state"] == "ready"
+
+    anyio.run(run)
+
+
+def test_coordinator_assigns_and_clears_agent_objectives(served):
+    store, base = served
+    board, key = store.create_board("release", "reports", "user", goal="Ship reports")
+
+    async def run():
+        async with stdio_client(_params(store.url, "codex")) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            lead, owner = codex_meta("T-lead"), codex_meta("T-owner")
+            for actor, nick in ((lead, "acorn"), (owner, "mochi")):
+                await call(s, "join_board", actor, key=key, nickname=nick)
+            ids = {name: agent for agent, name in store.nicknames(board.id).items()}
+            send(f"{base}/api/boards/{board.id}/coordinator", {"agent": ids["acorn"]})
+
+            def assigned():
+                return store.presence(board.id)[ids["mochi"]]
+
+            objective = "Recheck PDF export"
+            assert "error:" in await call(s, "goal", owner, agent="acorn", objective=objective)
+            await call(s, "goal", lead, agent="mochi", objective=objective)
+            first = assigned()["goal_notice"]
+            assert store.get_message(first).target == ids["mochi"]
+            assert "@you" in await call(s, "read_messages", owner)
+            assert not assigned()["goal_read_at"]
+            current = await call(s, "goal", owner, agent="me")
+            assert objective in current and current.index("get_goal") < current.index("create_goal")
+            assert "opened" in await call(s, "goal", lead, agent="mochi")
+            assert objective in await call(s, "join_board", owner, key=key, nickname="mochi")
+            assert "error:" in await call(s, "goal", lead, agent="mochi", objective="Check CSV")
+            assert assigned()["objective"] == objective
+            await call(s, "goal", owner, complete=first)
+            assert not assigned()["objective"] and not assigned()["goal_notice"]
+
+            await call(s, "goal", lead, agent="mochi", objective="Check CSV")
+            second = assigned()["goal_notice"]
+            assert "error:" in await call(s, "goal", owner, complete=first)
+            assert assigned()["objective"] == "Check CSV" and second != first and not assigned()["goal_read_at"]
+            await call(s, "leave_board", owner)
+            assert f"agent goal #{second}" in await call(s, "read_messages", lead)
+            await call(s, "goal", lead, agent="mochi", objective="", goal_id=second)
+            assert not assigned()["objective"] and not assigned()["goal_notice"]
+            assert board_json(base, board.id)["board"]["goal"] == "Ship reports"
+
+    anyio.run(run)
+
+
 def test_passive_posts_and_user_review(served):
     store, base = served
     board, key = store.create_board("parser", "qa", "user")

@@ -321,7 +321,7 @@ def test_old_questions_and_new_pings_survive_the_stream_limit(store):
     assert reply not in store.unread(board.id, agent, active_only=True, limit=None)
 
 
-def test_user_at_all_answers_every_open_question(store, monkeypatch):
+def test_broadcast_does_not_answer_any_open_question(store, monkeypatch):
     from huddlehut import wake_service
     monkeypatch.setattr(wake_service, "ensure", lambda: None)
     board, key = store.create_board("b", "p", "codex-aaaa")
@@ -334,11 +334,13 @@ def test_user_at_all_answers_every_open_question(store, monkeypatch):
     v.post(board.id, "status please")              # no typed @all: answers nothing
     assert {m.id for m in store.open_items(board.id)} == {q1.id, q2.id, bl.id}
 
+    v.post(board.id, "@all")
     v.post(board.id, "@all all confirmations are go")
-    assert {m.id for m in store.open_items(board.id)} == {bl.id}   # blockers close by the work
+    assert {m.id for m in store.open_items(board.id)} == {q1.id, q2.id, bl.id}
+    assert [w["id"] for w in v.board(board.id)["waiting"]] == [q1.id]
+    v.post(board.id, "yes", reply_to=q1.id)
+    assert {m.id for m in store.open_items(board.id)} == {q2.id, bl.id}
     assert v.board(board.id)["waiting"] == []
-    later = store.post(key, "codex-aaaa", "@user one more?", "question")
-    assert later.id in {m.id for m in store.open_items(board.id)}  # only questions asked before it
 
 
 def test_the_user_can_answer_or_clear_a_session_waiting_on_them(store, monkeypatch):
@@ -367,7 +369,8 @@ def test_the_user_can_answer_or_clear_a_session_waiting_on_them(store, monkeypat
         v.answer_session(board.id, "codex-zzzz", "hi")
 
 
-def test_writing_to_a_waiting_agent_clears_its_card(store, monkeypatch):
+def test_pings_reach_waiting_agents_and_preserve_their_cards(store, monkeypatch):
+    from huddlehut.mentions import wake_requests
     from huddlehut import wake_service
     monkeypatch.setattr(wake_service, "ensure", lambda: None)
     board, key = store.create_board("b", "p", "codex-aaaa")
@@ -375,9 +378,13 @@ def test_writing_to_a_waiting_agent_clears_its_card(store, monkeypatch):
         store.set_nickname(board.id, agent, nick)
         store.set_waiting(board.id, agent, "May I go ahead?")
     v = Viewer(store)
-    v.post(board.id, "@pippin yes")                                # names one: only its card clears
+    named = v.post(board.id, "@pippin")
+    everyone = v.post(board.id, "@all")
+    for agent in ("codex-aaaa", "codex-bbbb", "codex-cccc"):
+        wakes = wake_requests(store, {"me": agent, "board": board.id}, waiting=True)
+        assert [m.id for m in wakes] == ([named["id"]] if agent == "codex-aaaa" else []) + [everyone["id"]]
+    v.post(board.id, "quick status check")
+    v.post(board.id, "@all all confirmations are go")
+    assert len(v.board(board.id)["waiting"]) == 3
+    v.answer_session(board.id, "codex-aaaa", "yes")
     assert {w["author"] for w in v.board(board.id)["waiting"]} == {"codex-bbbb", "codex-cccc"}
-    v.post(board.id, "quick status check")                         # the viewer adds @all; not typed: nothing clears
-    assert len(v.board(board.id)["waiting"]) == 2
-    v.post(board.id, "@all all confirmations are go")              # typed @all answers everyone
-    assert v.board(board.id)["waiting"] == []

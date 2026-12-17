@@ -39,7 +39,7 @@ def test_claim_conflict_takeover_release(store):
     assert store.claim(board.id, ME, ["src/parser/*"], "/r") == []
     assert (ME, "src/parser/*") in holders(store, board)
 
-    store.release(board.id, ME, ["src/ui.py"])
+    store.release(board.id, ME, ["src/ui.py"], "/r")
     assert (ME, "src/ui.py") not in holders(store, board)
     store.release(board.id, ME, ["*"])
     assert not any(a == ME for a, _ in holders(store, board))
@@ -74,7 +74,7 @@ def test_editing_claims_files_automatically(env, repo, monkeypatch, capsys):
     run("post-tool", edit(repo / "src" / "api.py", repo), monkeypatch, capsys)
     assert holders(store, board) == {(ME, "src/api.py")}
     n = len(store.claims(board.id))
-    run("post-tool", edit(repo / "src" / "api.py", repo), monkeypatch, capsys)   # cached: no duplicate
+    run("post-tool", edit(repo / "src" / "api.py", repo), monkeypatch, capsys)   # renewed without duplication
     assert len(store.claims(board.id)) == n
 
 
@@ -108,10 +108,13 @@ def test_commit_releases_committed_files(env, repo, monkeypatch, capsys):
     for f in ("api.py", "ui.py"):
         (repo / "src" / f).write_text("changed\n")
         run("post-tool", edit(repo / "src" / f, repo), monkeypatch, capsys)
+    store.claim(board.id, ME, ["src/api.py"], "/another", lock=True)
     git(repo, "add", "src/api.py")
     git(repo, "commit", "-qm", "api done")
     run("post-tool", bash("git commit -m 'api done'", repo), monkeypatch, capsys)
-    assert holders(store, board) == {(ME, "src/ui.py")}          # uncommitted work stays claimed
+    assert {(c["toplevel"], c["path"]) for c in store.claims(board.id)} == {
+        (git(repo, "rev-parse", "--show-toplevel"), "src/ui.py"), ("/another", "src/api.py")
+    }
 
 
 def test_session_end_frees_all_files(env, repo, monkeypatch, capsys):

@@ -67,6 +67,59 @@ def test_join_keeps_multiline_open_items_and_the_items_after_them(store):
     assert "claude (left " in promise_line and "/promise: Check spans" in promise_line
 
 
+def test_long_running_board_gives_each_role_a_handoff_without_a_model(store):
+    board, key = store.create_board("Release", "project", "user", goal="Ship the parser")
+    for agent, name in (("lead", "ash"), ("coder", "bean"), ("review", "fig"), ("old", "fern")):
+        store.set_nickname(board.id, agent, name)
+    store.set_coordinator(board.id, "lead")
+    store.agent_goal(board.id, "lead", "bean", "Prepare Unicode release", None)
+    dep = store.add_milestone(board.id, "Export grammar", "user", owner="fig")
+    store.add_milestone(board.id, "Update parser", "user", owner="bean", reviewer="fig", depends_on=[dep["id"]])
+    store.add_milestone(board.id, "Publish documentation", "user", owner="fern")
+    store.add_milestone(board.id, "Unassigned cleanup", "user")
+    store.end_session(board.id, "old")
+    store.post(key, "user", "Use the stable ABI only", "decision")
+    store.post(key, "coder", "Can we update downstream callers?", "question")
+    store.post(key, "lead", "Correction: freeze binary size", "decision")
+    ask = store.post(key, "coder", "Send the preview only to the staging queue", "approval")
+    store.decide(board.id, ask.id, True, note="only after tests")
+    for i in range(45):
+        store.post(key, "other", f"Update {i} " + "x" * 650, "result")
+    cursor = store.max_message_id(board.id)
+    store.set_cursor(board.id, "coder", cursor)
+    ping = store.post(key, "review", "@bean run integration checks", delivery="action")
+
+    client = FakeClient()
+    text, last = C.join_board(store.url, key, client=client, reader="coder")
+    assert not client.calls and len(text) <= C.HANDOFF_CHARS
+    assert "Ship the parser" in text and "Prepare Unicode release" in text and "Coordinator: @ash" in text
+    assert "Update parser" in text and "Export grammar" in text and "reviewer @fig" in text
+    assert "Use the stable ABI only" in text and "freeze binary size" in text
+    assert "Can we update downstream callers?" in text
+    assert ask.content in text and f"APPROVED #{ask.id}" in text and "only after tests" in text
+    assert "Publish documentation" not in text and "Unassigned cleanup" not in text
+    assert last == ping.id and f"#{ping.id}" in text and store.get_cursor(board.id, "coder") == cursor
+    assert store.unread(board.id, "coder")[0].id == ping.id
+
+    lead, _ = C.render_view(store, board, reader="lead")
+    assert "Unassigned cleanup" in lead and "Publish documentation" in lead and "@fern (left)" in lead
+    assert "Prepare Unicode release" not in lead and "APPROVED" not in lead
+
+
+def test_handoff_links_overflow_and_keeps_the_review_independent(store):
+    board, key = store.create_board("Release", "x", "user")
+    store.set_nickname(board.id, "owner", "bean")
+    store.set_nickname(board.id, "reviewer", "fig")
+    task = store.add_milestone(board.id, "Test API", "user", owner="bean", reviewer="fig")
+    store.submit_milestone(board.id, task["id"], "owner", "Owner conclusion")
+    questions = [store.post(key, "reviewer", "Question " + str(i) + "x" * 900, "question") for i in range(9)]
+    store.post(key, "owner", "Owner conclusion", "result")
+    text, _ = C.render_view(store, board, reader="reviewer")
+    assert len(text) <= C.HANDOFF_CHARS and "Test API" in text and "revision 1" in text
+    assert "Owner conclusion" not in text and "read_messages(ids=[" in text
+    assert str(questions[0].id) in text.split("omitted.")[1]
+
+
 def test_kind_aliases_and_unknown_kinds_dont_error(store):
     _, key = store.create_board("x", "p", "a")
     assert store.post(key, "a", "hi", "plan").kind == "status"

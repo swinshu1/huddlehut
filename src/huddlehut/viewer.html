@@ -63,7 +63,34 @@ main { padding: 44px clamp(20px, 5vw, 64px) 96px; max-width: 820px; }
 .board-heading { display: flex; align-items: baseline; gap: 10px; }
 .board-heading .title { min-width: 0; overflow-wrap: anywhere; }
 .board-heading .edit { flex: none; }
+@media (max-width: 430px) {
+  .board-heading { clear: both; padding-top: 8px; }
+}
 .meta { color: var(--muted); margin-top: 2px; }
+#toggle-usage { color: var(--fg); min-height: 24px; }
+#toggle-usage::after { content: ""; display: inline-block; width: 5px; height: 5px; margin: 0 2px 3px 6px;
+  border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+#toggle-usage[aria-expanded="true"]::after { transform: rotate(225deg); margin-bottom: 1px; }
+#usage { clear: both; container-type: inline-size; font-size: 13px; }
+#usage table { width: 100%; border-collapse: collapse; text-align: right; font-variant-numeric: tabular-nums; }
+#usage th { text-align: left; font-weight: 500; overflow-wrap: anywhere; }
+#usage thead th:not(:first-child) { text-align: right; }
+#usage :is(th, td) { padding: 7px 0 7px 10px; vertical-align: top; }
+#usage th:first-child { padding-left: 0; }
+#usage :is(tbody, tfoot) tr { border-top: 1px solid var(--line); }
+#usage tfoot :is(th, td) { font-weight: 600; }
+#usage :is(thead, small, p), #usage td::before { color: color-mix(in srgb, var(--fg) 75%, var(--bg)); font-size: 12px; font-weight: 400; }
+#usage p { margin: 6px 0 0; max-width: none; }
+#usage .missing { color: var(--attn); }
+@container (max-width: 540px) {
+  #usage :is(table, tbody, tfoot) { display: block; }
+  #usage thead { position: absolute; clip-path: inset(50%); }
+  #usage tr { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); padding: 8px 0; }
+  #usage tbody tr:first-child { border: 0; padding-top: 0; }
+  #usage th { grid-column: 1 / -1; }
+  #usage :is(th, td) { text-align: left; padding: 3px 0; }
+  #usage td::before { display: block; content: attr(data-label); }
+}
 .goal { margin: 14px 0 0; max-width: 65ch; }
 
 .goalbox { margin-top: 20px; }
@@ -110,7 +137,7 @@ button.check:not(:disabled):hover { box-shadow: inset 0 0 0 1.5px var(--fg); }
 .ms-choices { max-height: 9em; overflow: auto; }
 .ms-choices label { display: flex; align-items: flex-start; gap: 6px; padding: 2px 0; }
 .ms-choices input { margin: 4px 0 0; accent-color: var(--fg); }
-.ms-panel .confirm-actions { flex-wrap: wrap; align-items: center; }
+.ms-panel .confirm-actions, .pair-panel .confirm-actions { flex-wrap: wrap; align-items: center; }
 .ms-panel .ms-hint { margin-top: 6px; }
 .ms-history { border-inline-start: 2px solid var(--line); padding-left: 10px; margin: 8px 0; }
 .ms-history p { white-space: pre-wrap; }
@@ -148,6 +175,10 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 .huddlers-label svg { width: 22px; height: 15px; color: var(--fg); flex: none; }
 .huddlers-label .count { font-weight: 400; color: var(--muted); }
 .roster { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: baseline; }
+.agent-goals { margin-top: 12px; font-size: 13px; }
+.agent-goal { display: flex; align-items: baseline; gap: 8px; margin-top: 5px; overflow-wrap: anywhere; }
+.agent-goal-text { flex: 1; min-width: 0; white-space: pre-wrap; }
+.agent-goal .edit { flex: none; }
 .confirm { margin-top: 16px; padding: 14px 16px; border-radius: 14px; background: var(--hover); }
 .confirm p { margin: 0; max-width: 60ch; }
 .confirm input { width: 100%; max-width: 460px; font: inherit; color: var(--fg); background: var(--bg); border: 0;
@@ -181,14 +212,16 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
   box-shadow: 0 0 0 1px var(--line); padding: 7px 14px; }
 .composer input:focus { outline: none; box-shadow: 0 0 0 1px var(--fg); }
 .composer input::placeholder { color: var(--muted); }
-.delivery { flex: none; border: 0; border-radius: 10px; padding: 2px 6px; background: var(--hover); color: var(--fg); font: inherit; font-size: 13px; }
+.delivery, .coordinator select { flex: none; border: 0; border-radius: 10px; padding: 2px 6px; background: var(--hover); color: var(--fg); font: inherit; font-size: 13px; }
 .delivery-hint { font-size: 12px; color: var(--muted); margin: 4px 0 0 14px; }
 .composer:not(:focus-within) + .delivery-hint.auto { display: none; }
 .composer + .err { margin-left: 14px !important; }
 .roster .sub { font-size: 12px; color: var(--muted); }
 .roster .reach { font-size: 12px; color: var(--attn); margin-left: 4px; cursor: help; }
 .roster .reach.old { color: var(--muted); }
-.approvers { margin-top: 10px; font-size: 12.5px; color: var(--muted); } .approvers .away { display: inline; }
+.coordinator, .approvers { margin-top: 10px; font-size: 12.5px; color: var(--muted); }
+.coordinator select { background: var(--bg); max-width: 100%; margin-right: 6px; }
+.approvers .away { display: inline; }
 .roster .away, .approvers .away { font: inherit; font-size: 12.5px; color: var(--muted); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline dotted; }
 .waiting { list-style: none; margin: 32px 0 0; padding: 0; }
 .waiting > li { display: grid; grid-template-columns: 5.5em minmax(0, 1fr) auto; gap: 14px; padding: 12px 14px;
@@ -412,17 +445,23 @@ function logList(ms) {  // newest first; a run of posts by one agent shows its p
 
 const memberName = (d, id) => id === "user" ? "you" : d.agents[id]?.name || short(id);
 const member = (d, id) => `<span class="mention" style="--hue:${hue(id)}">${esc(memberName(d, id))}</span>`;
+const departed = (d, id) => id && id !== "user" && d.agents[id]?.state !== "active";
+const activeMembers = d => Object.keys(d.agents).filter(id => id !== "user" && !departed(d, id));
 const msIds = ids => ids.map(id => "m" + id).join(", ");
-const canSubmit = m => m.owner === "user" && m.reviewer && ["ready", "changes"].includes(m.state);
+const canSubmit = m => m.owner === "user" && m.reviewer && ["ready", "changes", "review"].includes(m.state);
 const canReview = m => m.reviewer === "user" && m.state === "review";
+const needsAction = m => canReview(m) || (canSubmit(m) && m.state !== "review");
 const stateLabels = {blocked: "blocked", ready: "ready", review: "in review", changes: "changes requested", done: "done"};
 const msVersion = m => JSON.stringify([m.state, m.revision, m.owner, m.reviewer, m.depends_on]);
 
 function msSummary(d, m, required) {
   if (!required && !m.owner && !m.reviewer && !m.depends_on?.length && !m.revision) return "";
-  const parts = [`m${m.id}`, `<strong class="${canSubmit(m) || canReview(m) ? "next" : ""}">${stateLabels[m.state]}</strong>`];
-  if (m.owner) parts.push("owner " + member(d, m.owner));
-  if (m.reviewer) parts.push("reviewer " + member(d, m.reviewer));
+  const parts = [`m${m.id}`, `<strong class="${needsAction(m) ? "next" : ""}">${stateLabels[m.state]}</strong>`];
+  for (const role of ["owner", "reviewer"]) {
+    if (!m[role]) continue;
+    const label = role + " " + member(d, m[role]);
+    parts.push(!m.done && departed(d, m[role]) ? `<span class="attn">${label} (left)</span>` : label);
+  }
   if (m.blocked_by?.length) parts.push("waiting for " + msIds(m.blocked_by));
   else if (m.depends_on?.length) parts.push("after " + msIds(m.depends_on));
   if (m.revision) parts.push("rev " + m.revision);
@@ -444,7 +483,7 @@ function checkReason(d, m, children) {
 }
 
 function msFields(d, panel) {
-  const choices = ["user", ...Object.keys(d.agents).filter(id => id !== "user" && d.agents[id].state !== "left")];
+  const choices = ["user", ...activeMembers(d)];
   const field = (key, empty) => {
     const value = panel[key];
     const missing = value && !choices.includes(value);
@@ -489,7 +528,7 @@ function msError(d, m, panel) {
     if (!m && !drafts().text.trim()) return "Enter a milestone above.";
     if (panel.reviewer && !panel.owner) return "Choose an owner for independent review.";
     if (panel.reviewer && panel.reviewer === panel.owner) return "Choose a different reviewer.";
-    if ([panel.owner, panel.reviewer].some(id => id && id !== "user" && (!d.agents[id] || d.agents[id].state === "left"))) return "Choose someone who is still on the board.";
+    if ([panel.owner, panel.reviewer].some(id => departed(d, id))) return "Choose someone who is still on the board.";
     if (panel.depends_on.some(id => !d.milestones.some(x => x.id === id))) return "A prerequisite was removed. Reopen details to update the list.";
   } else if (!panel.note.trim()) {
     if (canReview(m)) return "Include feedback with your decision.";
@@ -510,8 +549,10 @@ function milestonePanel(d, m, panel) {
     actions = button("save", m ? "save" : "add milestone", true);
   } else if (live && (submit || review)) {
     if (review) body = '<p>Check the work independently. The owner’s evidence appears after your decision.</p>';
+    else if (m.state === "review") body = '<p>Submitting again restarts review. The previous revision stays in the history.</p>';
     body += `<label><span class="ms-label">${review ? "review feedback" : "evidence"}</span><textarea id="ms-note" rows="2" maxlength="1000" placeholder="${review ? "What did you verify?" : "What did you complete and how did you verify it?"}">${esc(panel.note)}</textarea></label>`;
-    actions = review ? button("approve", "approve", true) + button("changes", "request changes") : button("submit", "submit for review", true);
+    actions = review ? button("approve", "approve", true) + button("changes", "request changes")
+      : button("submit", m.state === "review" ? `replace revision ${m.revision}` : "submit for review", true);
   }
   const prereqs = !editing && m?.depends_on?.length ? d.milestones.filter(x => m.depends_on.includes(x.id)).map(x =>
     `<p class="ms-hint">${x.done ? "done" : "waiting for"} · m${x.id} · ${esc(x.text)}</p>`).join("") : "";
@@ -528,8 +569,10 @@ function milestoneRow(d, m) {
   const remove = children.length ? "required by " + msIds(children.map(x => x.id)) : "";
   const by = m.done && m.done_by ? `<span class="ms-by">${member(d, m.done_by)}</span>` : "";
   const x = live ? `<button class="end" data-del="${m.id}" title="${remove || "remove"}" aria-label="remove milestone: ${esc(m.text)}"${remove || working ? " disabled" : ""}>×</button>` : "";
-  const next = live && (canSubmit(m) || canReview(m));
-  const label = expanded ? "hide" : next ? canReview(m) ? "review" : "submit" : "details";
+  const next = live && needsAction(m);
+  let label = next ? (canReview(m) ? "review" : "submit") : "details";
+  if (live && canSubmit(m) && m.state === "review") label = "resubmit";
+  if (expanded) label = "hide";
   const details = (!m.done && live) || m.revision || m.depends_on?.length;
   return `<li class="${m.done ? "done" : ""}"><button class="check${m.done ? " on" : ""}" data-ms="${m.id}"${reason || working ? " disabled" : ""}
       title="${esc(reason || (m.done ? "reopen" : "mark done"))}" aria-pressed="${m.done}" aria-label="${m.done ? "done" : "not done"}: ${esc(m.text)}"></button>
@@ -576,7 +619,105 @@ function composer() {
       placeholder="message everyone, or @name to message one huddler" aria-label="message the huddlers">
       <select class="delivery" id="delivery" aria-label="message delivery" aria-describedby="delivery-hint">${modes}</select>
       <button class="btn primary" id="send"${working ? " disabled" : ""}>send</button></div>
-      <div id="delivery-hint" class="delivery-hint ${delivery}" role="status">${deliveryModes[delivery]}</div>`;
+      <div id="delivery-hint" class="delivery-hint ${delivery}" role="status"><span id="delivery-mode">${deliveryModes[delivery]}</span> Use a question’s answer button to resolve it.</div>`;
+}
+
+function coordinator(d) {
+  if (d.board.status !== "open") return "";
+  const options = activeMembers(d).map(id =>
+    `<option value="${esc(id)}"${id === d.coordinator ? " selected" : ""}>${esc(memberName(d, id))}</option>`);
+  return `<div class="coordinator"><label>coordinator <select id="coordinator" aria-describedby="coordinator-hint"${working ? " disabled" : ""}>
+    <option value="">None</option>${options.join("")}</select></label>
+    <span id="coordinator-hint">Can assign agent goals and replace departed owners and reviewers. Agents use native goals where supported and keep existing ones. Approval permissions stay separate.</span></div>`;
+}
+
+function agentGoals(agents, live) {
+  const goals = agents.filter(([, a]) => a.objective);
+  if (!goals.length) return "";
+  const hint = live ? '<div class="dim" id="goal-copy-hint">For manual setup, check that the session has no existing goal before copying /goal.</div>' : "";
+  return `<div class="agent-goals"><strong>agent goals</strong>${hint}${goals.map(([id, a]) =>
+    `<div class="agent-goal"><span>${who(id, a.name)} #${esc(a.goal_notice)} · ${a.state === "left" ? "left" : a.goal_read_at ? "opened" : "assigned"}</span>
+      <span class="agent-goal-text">${esc(a.objective)}</span>${live && a.goal_notice && a.state !== "left" ?
+        `<button class="edit" data-copy-goal="${esc(id)}" data-goal-id="${esc(a.goal_notice)}" aria-describedby="goal-copy-hint">copy /goal</button>` : ""}</div>`
+  ).join("")}</div>`;
+}
+
+async function copyGoal(button) {
+  const objective = button.closest(".agent-goal").querySelector(".agent-goal-text").textContent;
+  try {
+    await navigator.clipboard.writeText(`/goal Complete Huddle Hut goal #${button.dataset.goalId} — ${objective.trim().replace(/\s+/g, " ")}`);
+    button.textContent = "copied";
+  } catch {
+    button.textContent = "copy failed";
+  }
+  setTimeout(() => { button.textContent = "copy /goal"; }, 2000);
+}
+
+function pairingPanel(d, err, busy) {
+  if (pending?.type !== "pair" || d.board.status !== "open") return "";
+  return `<div class="confirm pair-panel" role="group" aria-label="Add agent">
+    <p>Ask the new session to call <code>join_board</code> with a nickname. Match its label below to add it to <strong>${esc(d.board.name)}</strong>. Labels expire in two minutes.</p>
+    ${pending.paired ? `<p role="status">Matched ${esc(pending.paired)}. Retry <code>join_board</code> in that session.</p>` : ""}
+    <div class="confirm-actions">${d.pairings.map(p =>
+      `<button class="btn" data-pair="${esc(p.code)}"${busy}>Add ${esc(p.nickname)} · ${esc(p.tool)} · <code>${esc(p.code)}</code></button>`
+    ).join("") || (pending.paired ? "" : '<span class="dim">Waiting for a session…</span>')}
+    <button class="edit" id="cancel">close</button></div>${err}</div>`;
+}
+
+function usageTable(d, sessions) {
+  if (!sessions.length) return '<span role="status">No local sessions linked to this board.</span>';
+  const columns = {input: "Input", cached: "Cached"};
+  if (sessions.some(s => s.writes)) columns.writes = "Writes";
+  columns.output = "Output";
+  columns.usd = "API est.";
+  const count = new Intl.NumberFormat("en-US"), money = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD"});
+  const price = n => n > 0 && n < .01 ? "&lt;$0.01" : money.format(n);
+  const row = (label, values) => `<tr><th scope="row">${label}</th>${Object.entries(columns).map(([key, name]) => {
+    const n = values[key];
+    return `<td data-label="${name}">${n == null ? "—" : key === "usd" ? price(n) : count.format(n)}</td>`;
+  }).join("")}</tr>`;
+  const rows = sessions.map(s => {
+    const warning = s.input == null ? "Counts unavailable" : s.incomplete ? "Partial counts" : s.usd == null ? "Rate unavailable" : "";
+    const details = [s.client, s.session, s.models.join(", ")].filter(Boolean).join(" · ");
+    return row(`${member(d, s.agent)} <small>${esc(details)}</small>${warning ? ` <small class="missing">${warning}</small>` : ""}`, s);
+  });
+  const partial = sessions.some(s => s.incomplete || s.input == null);
+  const totals = {};
+  for (const key in columns) {
+    const values = sessions.map(s => s[key]).filter(Number.isFinite);
+    if (key === "usd" && (partial || values.length !== sessions.length)) continue;
+    if (values.length) totals[key] = values.reduce((a, b) => a + b);
+  }
+  return `<table aria-label="Local session token usage"><thead><tr><th scope="col">Session</th>${Object.values(columns).map(name => `<th scope="col">${name}</th>`).join("")}</tr></thead>
+    <tbody>${rows.join("")}</tbody><tfoot>${row(partial ? "Partial total" : "Total", totals)}</tfoot></table>
+    <p>Token counts cover full local sessions, including work before joining. Input includes cache reads and writes.
+    USD estimates use standard short-context API rates. Subscription billing is separate.</p>`;
+}
+
+let usage = null;
+function showUsage() {
+  if (!cur || cur.board.id !== route().board) return;
+  $("#toggle-usage").setAttribute("aria-expanded", !!usage);
+  $("#usage").hidden = !usage;
+  $("#usage").innerHTML = usage?.html || "";
+}
+
+// Keep transcript scans off the main board refresh path. A new panel invalidates outstanding reads.
+async function refreshUsage() {
+  const panel = usage;
+  if (!panel || panel.busy || cur?.board.id !== panel.id || route().board !== panel.id) return;
+  panel.busy = true;
+  let html;
+  try {
+    const {sessions} = await get(`/api/boards/${panel.id}/usage`);
+    if (panel !== usage || cur?.board.id !== panel.id) return;
+    html = usageTable(cur, sessions);
+  } catch {
+    html = '<span role="status">Couldn’t load usage. Retrying automatically…</span>';
+  } finally {
+    panel.busy = false;
+  }
+  if (panel === usage && panel.html !== html) { panel.html = html; showUsage(); }
 }
 
 function board(d) {
@@ -643,10 +784,12 @@ function board(d) {
       <p>end <strong>${esc(pending.name)}</strong>'s session? its files are released and the board is told. if it's still running, it reappears when it next acts.</p>
       <div class="confirm-actions"><button class="btn primary" id="do-end"${busy}>end session</button><button class="btn" id="cancel">cancel</button></div>${err}</div>` : "";
   return `${view3d}${close}<div class="board-heading"><h1 class="title">${esc(b.name)}</h1>${rename}</div>
-    <div class="meta">${esc(b.project)}, ${b.status === "open" ? "open" : "closed"} since ${day(b.status === "open" ? b.created_at : b.closed_at || b.created_at)}</div>
-    ${renamePanel}${goalBox(d)}${outcome}${closePanel}
+    <div class="meta">${esc(b.project)}, ${b.status === "open" ? "open" : "closed"} since ${day(b.status === "open" ? b.created_at : b.closed_at || b.created_at)}${b.status === "open" && !pending ? ' · <button class="edit" id="add-agent">Add agent</button>' : ""}
+      ·&nbsp;<button class="edit" id="toggle-usage" aria-expanded="false" aria-controls="usage">Usage</button></div>
+    <div class="confirm" id="usage" role="region" aria-labelledby="toggle-usage" hidden></div>
+    ${pairingPanel(d, err, busy)}${renamePanel}${goalBox(d)}${outcome}${closePanel}
     ${agents.length ? `<div class="huddlers"><div class="huddlers-label">${logo}huddlers<span class="count">${here} here now</span>${pingAll}</div><div class="roster">${roster || '<span class="sub">nobody active right now</span>'}${
-      away ? `<button class="away" id="toggle-away" aria-expanded="${showAway}">${showAway ? "hide " + esc(away) : esc(away)}</button>` : ""}</div>${
+      away ? `<button class="away" id="toggle-away" aria-expanded="${showAway}">${showAway ? "hide " + esc(away) : esc(away)}</button>` : ""}</div>${agentGoals(agents, b.status === "open")}${coordinator(d)}${
       b.status !== "open" ? "" : approversDraft === null ? `<div class="approvers">approvers: ${[...d.approvers.map(n => "@" + esc(n)), "you"].join(", ")} <button class="away" id="edit-approvers">change</button></div>`
         : `<div class="approvers answer"><input id="approvers-input" value="${esc(approversDraft)}" placeholder="nicknames who may approve for you" aria-label="approvers"><button class="btn primary" id="save-approvers">save</button></div>`}</div>` : ""}${endPanel}
     ${waiting}${b.status === "open" ? composer() + sayErr : ""}
@@ -686,7 +829,7 @@ async function render(force = false) {
   let nextBoards, data, error;
   try {
     nextBoards = await get("/api/boards");
-    if (r.view === "board") data = await get(`/api/boards/${r.board}`);
+    if (r.view === "board") data = await get(`/api/boards/${r.board}${pending?.type === "pair" ? "?pair=1" : ""}`);
     if (r.view === "memory") data = await get(`/api/memory?q=${encodeURIComponent(r.q)}`);
   } catch (e) {
     error = e;
@@ -710,11 +853,12 @@ async function render(force = false) {
 
 function showMain(html) {
   const active = document.activeElement;
-  const focused = active?.matches("#main :is(input, textarea, select)") ? active.id : "";
+  const focused = active?.matches("#main :is(input, textarea, select, #toggle-usage)") ? active.id : "";
   const selection = focused && active.selectionStart != null ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
   const scroll = $(".ms-choices")?.scrollTop;
   last = html;
   $("#main").innerHTML = html;
+  if (usage) showUsage();
   const field = focused && document.getElementById(focused);
   if (field) { field.focus({preventScroll: true}); if (selection) field.setSelectionRange(...selection); }
   if (scroll && $(".ms-choices")) $(".ms-choices").scrollTop = scroll;
@@ -826,7 +970,7 @@ function saveMilestone(action) {
   const id = panel?.id, m = cur.milestones.find(m => m.id === id);
   if (panel && ((id && !m) || msError(cur, m, panel))) return;
   let body;
-  if (action === "submit" && canSubmit(m)) body = {evidence: panel.note.trim()};
+  if (action === "submit" && canSubmit(m)) body = {evidence: panel.note.trim(), revision: m.revision};
   else if ((action === "approve" || action === "changes") && canReview(m)) {
     body = {approve: action === "approve", feedback: panel.note.trim(), revision: m.revision};
   } else if (action === "add" || action === "save") {
@@ -855,6 +999,19 @@ async function ask(next) {
 }
 
 document.addEventListener("click", e => {
+  if (e.target.id === "toggle-usage" && cur && cur.board.id === route().board) {
+    usage = usage ? null : {id: cur.board.id, html: '<span role="status">Loading usage…</span>'};
+    showUsage();
+    if (usage) refreshUsage();
+    return;
+  }
+  if (e.target.id === "add-agent") { ask({type: "pair"}); return; }
+  const code = e.target.closest("[data-pair]")?.dataset.pair;
+  if (code && pending?.type === "pair") {
+    const panel = pending;
+    act(`/api/boards/${cur.board.id}/pair`, {code}, () => { panel.paired = code; });
+    return;
+  }
   if (e.target.id === "rename-board") { editBoardName(); return; }
   if (e.target.id === "cancel-rename") { cancelRename(); return; }
   if (e.target.id === "close-board") { ask({type: "close"}); return; }
@@ -864,6 +1021,7 @@ document.addEventListener("click", e => {
   if (e.target.closest("#edit-me")) { editMe(); return; }
   if (e.target.id === "send") { say(); return; }
   if (e.target.id === "toggle-away") { showAway = !showAway; render(true); return; }
+  if (e.target.dataset.copyGoal) { copyGoal(e.target); return; }
   if (e.target.id === "edit-approvers") { approversDraft = cur.approvers.join(", "); render(true); return; }
   if (e.target.id === "save-approvers") { saveApprovers(); return; }
   if (e.target.dataset.decide) { decide(e.target.dataset.id, e.target.dataset.decide === "1"); return; }
@@ -960,15 +1118,17 @@ document.addEventListener("input", e => {
 });
 document.addEventListener("change", e => {
   const field = e.target;
-  if (field.id === "delivery") {
+  if (field.id === "coordinator") {
+    act(`/api/boards/${cur.board.id}/coordinator`, {agent: field.value}, null, "say");
+  } else if (field.id === "delivery") {
     drafts().delivery = field.value;
-    $("#delivery-hint").textContent = deliveryModes[field.value];
+    $("#delivery-mode").textContent = deliveryModes[field.value];
     $("#delivery-hint").className = "delivery-hint " + field.value;
   } else if (field.dataset.role) {
     const panel = drafts().panel;
     panel[field.dataset.role] = field.value;
     for (const option of $("#ms-reviewer").options) option.disabled = !!option.value &&
-      (option.value === panel.owner || (option.value !== "user" && cur.agents[option.value]?.state === "left"));
+      (option.value === panel.owner || departed(cur, option.value));
     validateMilestone();
   } else if (field.dataset.dep) {
     drafts().panel.depends_on = Array.from(document.querySelectorAll("[data-dep]:checked"), el => Number(el.dataset.dep));
@@ -978,11 +1138,11 @@ document.addEventListener("change", e => {
 document.addEventListener("toggle", e => {
   if (e.target.id === "ms-history" && e.target.isConnected && drafts().panel) drafts().panel.history = e.target.open;
 }, true);
-window.addEventListener("hashchange", () => { routeVersion++; last = ""; pending = null; actionError = ""; boardNameDraft = null; render(true); scrollTo(0, 0); });
+window.addEventListener("hashchange", () => { routeVersion++; last = ""; usage = null; pending = null; actionError = ""; boardNameDraft = null; render(true); scrollTo(0, 0); });
 render(true);
 renderMe();
 get("/api/me").then(d => { me = d.name; if (meDraft === null) renderMe(); }).catch(() => {});
-setInterval(() => { if (!document.hidden) render(); }, 4000);
+setInterval(() => { if (!document.hidden) { render(); refreshUsage(); } }, 4000);
 </script>
 </body>
 </html>

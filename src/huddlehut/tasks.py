@@ -107,18 +107,36 @@ class Tasks:
             (self.board_id, text, pos, by, time.time(), owner, reviewer, json.dumps(deps)))
         return self._updated(row["id"], by)
 
+    def _check_handoff(self, task, by, owner, reviewer, deps):
+        members = self.store.presence(self.board_id)
+        if deps != task["depends_on"]:
+            raise BoardError("a handoff cannot change prerequisites")
+        for role, new in (("owner", owner), ("reviewer", reviewer)):
+            old = task[role]
+            if members.get(old, {}).get("state") == "left":
+                if members.get(new, {}).get("state") != "active":
+                    raise BoardError("replace all departed roles together with current members")
+            elif old != new:
+                raise BoardError("coordinators can only replace departed owners or reviewers")
+        if by == owner and reviewer != task["reviewer"]:
+            raise BoardError("ask the user to select an independent reviewer for your own work")
+
     def configure(self, mid, by, owner, reviewer, depends_on) -> dict:
         task = self.get(mid)
-        if by not in (USER, task["configured_by"] or task["created_by"]):
-            raise BoardError("only the user or original creator can configure it; user assignments are protected")
         if task["done_at"] is not None:
             raise BoardError("reopen this milestone before changing it")
+        controller = task["configured_by"] or task["created_by"]
+        delegated = by not in (USER, controller)
+        if delegated and by != self.store.coordinator(self.board_id):
+            raise BoardError("ask the user or current assigner to configure it. A coordinator can replace departed agents")
         plan = self._plan(task, owner, reviewer, depends_on)
         if plan == (task["owner"], task["reviewer"], task["depends_on"]):
             return task
+        if delegated:
+            self._check_handoff(task, by, *plan)
         self._invalidate(task)
         self.store.db.execute("UPDATE milestones SET owner=?, reviewer=?, depends_on=?, configured_by=? WHERE id=?",
-                              (plan[0], plan[1], json.dumps(plan[2]), by, mid))
+                              (plan[0], plan[1], json.dumps(plan[2]), controller if delegated else by, mid))
         return self._updated(mid, by)
 
     def _invalidate(self, task):
@@ -127,11 +145,17 @@ class Tasks:
             self.store.db.execute("UPDATE milestone_reviews SET invalidated_at=? WHERE milestone_id=? AND revision=?",
                                   (time.time(), task["id"], task["revision"]))
 
-    def submit(self, mid, by, evidence) -> dict:
+    def submit(self, mid, by, evidence, revision=None) -> dict:
         task = self.get(mid)
         if by != task["owner"] or not task["reviewer"]:
             raise BoardError("only the owner of a reviewed milestone can submit it")
-        if task["state"] not in ("ready", "changes"):
+        if revision is not None and (type(revision) is not int or revision != task["revision"]):
+            raise BoardError(f"stale revision: check task(id={mid}) before submitting")
+        if task["state"] == "review":
+            if revision is None:
+                raise BoardError(f"review pending: check task(id={mid}) and submit with its revision to replace it")
+            self._invalidate(task)
+        elif task["state"] not in ("ready", "changes"):
             raise BoardError(f"cannot submit a milestone in state {task['state']}")
         revision = task["revision"] + 1
         self.store.db.execute(

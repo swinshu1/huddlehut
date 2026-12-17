@@ -86,7 +86,9 @@ TICKET_TTL = 3600  # how long a wake ticket stays good
 # 3: approval requests and decide().
 # 4: quiet wake instructions and inbox reads after a server restart.
 # 5: targeted delivery, milestone dependencies and independent review.
-SERVER_LEVEL = 5
+# 6: coordinator handoffs, agent goals and replacement of pending submissions.
+# 7: viewer pairing, role-specific handoffs and cursor-safe message lookups.
+SERVER_LEVEL = 7
 SESSION_TIMEOUT = float(os.environ.get("HUDDLEHUT_SESSION_TIMEOUT_DAYS", "3")) * 86400  # then it's ended
 
 CUTE_NAMES = ("mochi", "pebble", "sprout", "biscuit", "dumpling", "noodle", "pickle", "waffle", "acorn", "button",
@@ -183,7 +185,12 @@ _WAKE_DELIVERIES = """CREATE TABLE IF NOT EXISTS wake_deliveries (
     board_id TEXT NOT NULL, reader TEXT NOT NULL, message_id BIGINT NOT NULL,
     PRIMARY KEY (board_id, reader, message_id))"""
 
+_PAIRINGS = """CREATE TABLE IF NOT EXISTS pairings (
+    client TEXT PRIMARY KEY, agent TEXT NOT NULL, nickname TEXT NOT NULL, code TEXT UNIQUE,
+    expires_at DOUBLE PRECISION NOT NULL, board_id TEXT REFERENCES boards(id))"""
+
 _DELIVERY_COLS = ("delivery TEXT NOT NULL DEFAULT 'auto'", "target TEXT")
+_AGENT_COLS = ("coordinator_notice BIGINT", "objective TEXT", "goal_notice BIGINT", "goal_read_at DOUBLE PRECISION")
 _TASK_COLS = ("owner TEXT", "reviewer TEXT", "configured_by TEXT", "depends_on TEXT NOT NULL DEFAULT '[]'",
               "revision INTEGER NOT NULL DEFAULT 0", "notice_id BIGINT")
 _REVIEWS = """CREATE TABLE IF NOT EXISTS milestone_reviews (
@@ -211,10 +218,11 @@ CREATE TABLE IF NOT EXISTS cursors (
     PRIMARY KEY (board_id, reader)
 );
 {_WAKE_DELIVERIES};
+{_PAIRINGS};
 CREATE TABLE IF NOT EXISTS presence (
     board_id TEXT NOT NULL, agent TEXT NOT NULL, seen_at REAL NOT NULL,
     state TEXT NOT NULL DEFAULT 'active', cwd TEXT, toplevel TEXT, branch TEXT, nickname TEXT, model TEXT,
-    waiting TEXT, waiting_at REAL, level INTEGER,
+    waiting TEXT, waiting_at REAL, level INTEGER, {", ".join(_AGENT_COLS)},
     PRIMARY KEY (board_id, agent)
 );
 CREATE TABLE IF NOT EXISTS claims (
@@ -271,6 +279,7 @@ POSTGRES_SCHEMA = [
         board_id TEXT NOT NULL, reader TEXT NOT NULL, last_id BIGINT NOT NULL DEFAULT 0,
         PRIMARY KEY (board_id, reader))""",
     _WAKE_DELIVERIES,
+    _PAIRINGS,
     """CREATE TABLE IF NOT EXISTS presence (
         board_id TEXT NOT NULL, agent TEXT NOT NULL, seen_at DOUBLE PRECISION NOT NULL,
         state TEXT NOT NULL DEFAULT 'active', cwd TEXT, toplevel TEXT, branch TEXT, nickname TEXT, model TEXT,
@@ -278,6 +287,7 @@ POSTGRES_SCHEMA = [
         PRIMARY KEY (board_id, agent))""",
     "ALTER TABLE presence ADD COLUMN IF NOT EXISTS waiting TEXT",
     "ALTER TABLE presence ADD COLUMN IF NOT EXISTS level INTEGER",
+    *(f"ALTER TABLE presence ADD COLUMN IF NOT EXISTS {col}" for col in _AGENT_COLS),
     "ALTER TABLE presence ADD COLUMN IF NOT EXISTS waiting_at DOUBLE PRECISION",
     "ALTER TABLE presence ADD COLUMN IF NOT EXISTS nickname TEXT",
     "ALTER TABLE presence ADD COLUMN IF NOT EXISTS model TEXT",
@@ -356,6 +366,7 @@ class _Sqlite:
             ("presence", "waiting", "waiting TEXT"),
             ("presence", "waiting_at", "waiting_at REAL"),
             ("presence", "level", "level INTEGER"),
+            *(("presence", col.split()[0], col) for col in _AGENT_COLS),
         ):
             if table not in columns:
                 columns[table] = {r["name"] for r in self.conn.execute(f"PRAGMA table_info({table})")}
@@ -450,6 +461,15 @@ class _Postgres:
 
 
 # ---- records ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Pairing:
+    """Internal session binding. Public board IDs and matching codes do not confer access."""
+    client: str
+    agent: str
+    board_id: str
+    nickname: str
 
 
 @dataclass
@@ -561,7 +581,14 @@ class Store:
             raise BoardError(f"no board {board_id}")
         return _board(row)
 
-    def board_for_key(self, key: str) -> Board:
+    def board_for_key(self, key: str | Pairing) -> Board:
+        if isinstance(key, Pairing):
+            row = self._one("SELECT b.* FROM boards b JOIN pairings p ON p.board_id=b.id"
+                            " JOIN identities i ON i.client=p.client AND i.agent=p.agent"
+                            " WHERE p.client=? AND p.agent=? AND b.id=?", (key.client, key.agent, key.board_id))
+            if not row:
+                raise BoardError("pairing ended. Call join_board with your nickname to reconnect")
+            return _board(row)
         row = self._one("SELECT * FROM boards WHERE key_hash = ?", (hash_key(key),))
         if not row:
             raise BoardError("invalid board key")
@@ -578,7 +605,7 @@ class Store:
             args.append(status)
         return [_board(r) for r in self._all(sql + " ORDER BY created_at DESC", args)]
 
-    def close_board(self, key: str, closed_by: str, outcome: str = "") -> Board:
+    def close_board(self, key: str | Pairing, closed_by: str, outcome: str = "") -> Board:
         return self.close_board_by_id(self.board_for_key(key).id, closed_by, outcome)
 
     def close_board_by_id(self, board_id: str, closed_by: str, outcome: str = "") -> Board:
@@ -592,10 +619,11 @@ class Store:
             (closed_by, time.time(), outcome.strip(), board.id),
         )
         self.db.execute("DELETE FROM claims WHERE board_id=?", (board.id,))
+        self.db.execute("DELETE FROM pairings WHERE board_id=?", (board.id,))
         self.db.execute("UPDATE presence SET waiting=NULL, waiting_at=NULL WHERE board_id=?", (board.id,))
         return self.get_board(board.id)
 
-    def reopen_board(self, key: str, reopened_by: str) -> Board:
+    def reopen_board(self, key: str | Pairing, reopened_by: str) -> Board:
         """Spin a closed board back up. Its history is kept; closing again re-distills it."""
         board = self.board_for_key(key)
         if board.status == "open":
@@ -656,7 +684,7 @@ class Store:
 
     # ---- messages ---------------------------------------------------------
 
-    def post(self, key: str, author: str, content: str, kind: str = "note", reply_to: int | None = None, *,
+    def post(self, key: str | Pairing, author: str, content: str, kind: str = "note", reply_to: int | None = None, *,
              delivery: str = "auto", target: str | None = None) -> Message:
         return self.post_to(self.board_for_key(key), author, content, kind, reply_to, delivery=delivery, target=target)
 
@@ -762,6 +790,16 @@ class Store:
             raise BoardError(f"no message #{message_id}")
         return _message(row)
 
+    def messages_by_id(self, board_id: str, ids) -> list[Message]:
+        """Look up board evidence in caller order, without touching the delivery cursor."""
+        ordered = dict.fromkeys(ids)
+        found = {}
+        for batch in batched(ordered, 500):
+            marks = ",".join("?" * len(batch))
+            rows = self._all(f"SELECT * FROM messages WHERE board_id=? AND id IN ({marks})", (board_id, *batch))
+            found.update((row["id"], _message(row)) for row in rows)
+        return [found[mid] for mid in ordered if mid in found]
+
     def max_message_id(self, board_id: str) -> int:
         return self._one("SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE board_id=?", (board_id,))["n"]
 
@@ -789,6 +827,19 @@ class Store:
                          " (kind IN ('answer','decision') OR (author=? AND kind='note'))"
                          " ORDER BY id DESC LIMIT ?", (board_id, USER, limit))
         return [_message(row) for row in reversed(rows)]
+
+    def handoff_messages(self, board_id: str, reader: str) -> list[Message]:
+        """Keep decisions, user guidance and replies available after a long run of routine updates."""
+        found = {}
+        for condition, args in (("m.author=?", (USER,)), ("m.kind='decision'", ()),
+                                ("EXISTS (SELECT 1 FROM messages q WHERE q.id=m.reply_to AND q.author=?)", (reader,))):
+            rows = self._all(
+                "SELECT m.* FROM messages m WHERE m.board_id=? AND m.delivery<>'fyi'"
+                " AND (m.target IS NULL OR (m.target=? AND m.delivery='action'))"
+                f" AND {condition} ORDER BY m.id DESC LIMIT 3", (board_id, reader, *args))
+            for row in rows:
+                found[row["id"]] = _message(row)
+        return sorted(found.values(), key=lambda m: m.id, reverse=True)
 
     def request_statuses(self, board_id: str, ids: set[int]) -> dict:
         """Look up only requests in an inbox batch and those its answers refer to."""
@@ -840,8 +891,7 @@ class Store:
         return m
 
     def answer_open_questions(self, board_id: str, answer_id: int) -> int:
-        """The user answered everyone (@all): every question still open before that answer counts as
-        answered by it. Blockers and promises stay open; they're closed by the work, not by a reply."""
+        """Explicit bulk resolution for callers supplying an answer. Pings never imply this action."""
         open_ids = [m.id for m in self.open_items(board_id) if m.kind == "question" and m.id < answer_id]
         for qid in open_ids:
             self.db.execute("UPDATE messages SET answered_by = ? WHERE id = ? AND board_id = ?", (answer_id, qid, board_id))
@@ -967,17 +1017,28 @@ class Store:
             " cwd = COALESCE(excluded.cwd, presence.cwd),"
             " toplevel = COALESCE(excluded.toplevel, presence.toplevel),"
             " branch = COALESCE(excluded.branch, presence.branch),"
-            " level = COALESCE(excluded.level, presence.level)",
+            " level = COALESCE(excluded.level, presence.level),"
+            " coordinator_notice = CASE WHEN presence.state='active' THEN presence.coordinator_notice END",
             (board_id, agent, time.time(), cwd, toplevel, branch, level),
         )
+        if toplevel:
+            # An MCP claim can precede the first hook that knows its checkout.
+            self.db.execute(
+                "UPDATE claims SET toplevel=? WHERE board_id=? AND agent=? AND toplevel=''"
+                " AND NOT EXISTS (SELECT 1 FROM claims scoped WHERE scoped.board_id=claims.board_id"
+                " AND scoped.path=claims.path AND scoped.toplevel=?)", (toplevel, board_id, agent, toplevel))
 
-    def mark_left(self, board_id: str, agent: str) -> None:
-        self.db.execute(
+    def mark_left(self, board_id: str, agent: str) -> bool:
+        """Return whether the session just left, so repeated end signals need no new handoff."""
+        self.db.execute("DELETE FROM pairings WHERE board_id=? AND agent=?", (board_id, agent))
+        if (lead := self._appointment(board_id)) and lead["agent"] == agent:
+            self._retire_appointment(board_id, lead)
+        return self._one(
             "INSERT INTO presence (board_id, agent, seen_at, state) VALUES (?, ?, ?, 'left')"
-            " ON CONFLICT (board_id, agent) DO UPDATE SET state = 'left', seen_at = excluded.seen_at",
+            " ON CONFLICT (board_id, agent) DO UPDATE SET state='left', seen_at=excluded.seen_at, coordinator_notice=NULL"
+            " WHERE presence.state<>'left' RETURNING agent",
             (board_id, agent, time.time()),
-        )
-
+        ) is not None
 
     def end_session(self, board_id: str, agent: str, by: str = "user", reason: str | None = None,
                     announce: bool = True) -> Message | None:
@@ -985,13 +1046,16 @@ class Store:
         its parent session for a finished subagent, the user, the stale-session sweep): mark it left,
         free its files, unpin it, and tell the board. Unkept promises are always flagged; announce=False
         skips the plain "its files are free" note. If it's still alive, it reappears when it next acts."""
-        board = self.get_board(board_id)
-        name = self.labels(board_id).get(agent) or short_id(agent)
-        self.mark_left(board_id, agent)
-        self.release(board_id, agent, ["*"])
-        self.set_waiting(board_id, agent, None)
-        if board.status != "open":
-            return None
+        with self._edit_board(board_id, require_open=False):
+            board = self.get_board(board_id)
+            name = self.labels(board_id).get(agent) or short_id(agent)
+            departed = self.mark_left(board_id, agent)
+            self.release(board_id, agent, ["*"])
+            self.set_waiting(board_id, agent, None)
+            if board.status != "open":
+                return None
+            if departed and (lead := self._appointment(board_id)):
+                self._notify_handoff(board_id, agent, name, lead)
         promises = [m for m in self.open_items(board_id) if m.kind == "promise" and m.author == agent]
         why = reason or f"was ended by the {by}"
         if promises:
@@ -1083,6 +1147,10 @@ class Store:
         for agent, p in self.presence(board_id).items():
             if p.get("nickname") != nickname.strip().lower() or tool_of(agent) != tool:
                 continue
+            # Taking a nickname transfers the identity globally, including appointments on other boards.
+            if self._one("SELECT 1 FROM presence WHERE agent=?"
+                         " AND (coordinator_notice IS NOT NULL OR goal_notice IS NOT NULL)", (agent,)):
+                return None
             if p["state"] == "left" or (p["seen_at"] < cutoff and self.owner_of(agent) in (None, client)):
                 return agent
         return None
@@ -1166,61 +1234,74 @@ class Store:
     # ---- file inventory (who is working on which files) --------------------
 
     def claims(self, board_id: str) -> list[dict]:
-        return [dict(r) for r in self._all("SELECT * FROM claims WHERE board_id=? ORDER BY agent, path", (board_id,))]
+        rows = self._all("SELECT * FROM claims WHERE board_id=? ORDER BY agent, path", (board_id,))
+        cutoff = time.time() - IDLE_AFTER
+        return [dict(r, locked=r["locked"] if r["since"] >= cutoff else 0) for r in rows]
 
-    def conflicts(self, board_id: str, agent: str, paths, toplevel: str | None = None) -> list[tuple[str, dict]]:
-        """(path, other agent's claim) for paths overlapping a claim held by another active agent in
-        the same checkout. Idle or departed agents' claims, and other worktrees, don't count.
-        A claim made without a known checkout ('') counts everywhere."""
-        from .claims import _overlap
+    def _overlaps(self, board_id, agent, paths, toplevel):
+        """Partition live conflicts from the caller's own claims and expired overlaps."""
+        from .claims import overlap
 
         live = self.live_agents(board_id, exclude=agent)
-        out = []
+        cutoff = time.time() - IDLE_AFTER
+        held, other = [], []
         for c in self.claims(board_id):
-            if c["agent"] == agent or c["agent"] not in live:
-                continue
             if toplevel and c["toplevel"] and c["toplevel"] != toplevel:
                 continue
-            out += [(p, c) for p in paths if _overlap(p, c["path"])]
-        return out
+            group = held if c["agent"] in live and c["since"] >= cutoff else other
+            group.extend((p, c) for p in paths if overlap(p, c["path"]))
+        return held, other
+
+    def conflicts(self, board_id: str, agent: str, paths, toplevel: str | None = None) -> list[tuple[str, dict]]:
+        """Active overlaps in this checkout. A claim without a known checkout counts everywhere."""
+        return self._overlaps(board_id, agent, paths, toplevel)[0]
 
     def claim(self, board_id: str, agent: str, paths, toplevel: str | None = None,
               lock: bool = False) -> list[tuple[str, dict]]:
         """Claim paths (files or globs) in a checkout. Paths another active agent holds there are not
         taken; those are returned as conflicts. Claims of idle or departed agents are taken over.
-        lock=True also blocks other agents' edits of these paths until unlocked or released."""
-        conflicts = self.conflicts(board_id, agent, paths, toplevel)
-        held = {p for p, _ in conflicts}
-        now = time.time()
-        for p in paths:
-            if p not in held:
+        lock=True blocks edits until release, unlock or inactivity on the covered paths."""
+        with self._edit_board(board_id):
+            conflicts, other = self._overlaps(board_id, agent, paths, toplevel)
+            free = set(paths) - {p for p, _ in conflicts}
+            now = time.time()
+            # An exact-path upsert cannot retire an overlapping glob. Renew live locks only.
+            overlaps = {(c["toplevel"], c["path"]): c for p, c in other if p in free}
+            for (top, path), c in overlaps.items():
+                if c["agent"] != agent:
+                    self.db.execute("DELETE FROM claims WHERE board_id=? AND toplevel=? AND path=?",
+                                    (board_id, top, path))
+                elif c["locked"] and top == (toplevel or "") and path not in free:
+                    self.db.execute("UPDATE claims SET since=? WHERE board_id=? AND toplevel=? AND path=?",
+                                    (now, board_id, top, path))
+            for p in free:
                 self.db.execute(
                     "INSERT INTO claims (board_id, toplevel, path, agent, since, locked) VALUES (?, ?, ?, ?, ?, ?)"
                     " ON CONFLICT (board_id, toplevel, path) DO UPDATE SET"
                     " locked = CASE WHEN excluded.locked = 1 THEN 1"
-                    " WHEN claims.agent = excluded.agent THEN claims.locked ELSE 0 END,"
+                    " WHEN claims.since >= ? THEN claims.locked ELSE 0 END,"
                     " agent = excluded.agent, since = excluded.since",
-                    (board_id, toplevel or "", p, agent, now, 1 if lock else 0),
+                    (board_id, toplevel or "", p, agent, now, int(lock), now - IDLE_AFTER),
                 )
-        return conflicts
+            return conflicts
 
-    def unlock(self, board_id: str, agent: str, paths=("*",)) -> int:
-        """Drop the lock but keep the claim; "*" unlocks all of this agent's files."""
-        if "*" in paths:
-            return self.db.execute("UPDATE claims SET locked=0 WHERE board_id=? AND agent=?", (board_id, agent)).rowcount
-        q = ",".join("?" * len(paths))
-        return self.db.execute(
-            f"UPDATE claims SET locked=0 WHERE board_id=? AND agent=? AND path IN ({q})", (board_id, agent, *paths)
-        ).rowcount
+    def _release(self, board_id, agent, paths, toplevel, *, unlock):
+        sql = ("UPDATE claims SET locked=0" if unlock else "DELETE FROM claims") + " WHERE board_id=? AND agent=?"
+        args = [board_id, agent]
+        if "*" not in paths:
+            if not paths:
+                return 0
+            sql += " AND toplevel=? AND path IN (" + ",".join("?" * len(paths)) + ")"
+            args.extend([toplevel or "", *paths])
+        return self.db.execute(sql, args).rowcount
 
-    def release(self, board_id: str, agent: str, paths=("*",)) -> int:
-        """Release this agent's claims; "*" releases all of them."""
-        if "*" in paths:
-            return self.db.execute("DELETE FROM claims WHERE board_id=? AND agent=?", (board_id, agent)).rowcount
-        q = ",".join("?" * len(paths))
-        return self.db.execute(
-            f"DELETE FROM claims WHERE board_id=? AND agent=? AND path IN ({q})", (board_id, agent, *paths)
-        ).rowcount
+    def unlock(self, board_id: str, agent: str, paths=("*",), toplevel: str | None = None) -> int:
+        """Keep claims but drop locks in this checkout. "*" applies across checkouts."""
+        return self._release(board_id, agent, paths, toplevel, unlock=True)
+
+    def release(self, board_id: str, agent: str, paths=("*",), toplevel: str | None = None) -> int:
+        """Release named claims in this checkout. "*" releases all of this agent's claims."""
+        return self._release(board_id, agent, paths, toplevel, unlock=False)
 
     # ---- collective goal ---------------------------------------------------
     # The board's goal plus a checklist of milestones everyone works toward. The user sets them in the
@@ -1232,16 +1313,116 @@ class Store:
         return Tasks(self, board_id)
 
     @contextmanager
-    def _edit_tasks(self, board_id: str):
-        # Lock before reading the dependency graph. SQLite's BEGIN IMMEDIATE already does this.
+    def _edit_board(self, board_id: str, *, require_open: bool = True):
+        # Serialize assignments, departures and dependency changes. SQLite already uses BEGIN IMMEDIATE.
         with self.db.tx():
             lock = " FOR UPDATE" if self.db.kind == "postgres" else ""
             row = self._one("SELECT status FROM boards WHERE id=?" + lock, (board_id,))
             if not row:
                 raise BoardError(f"no board {board_id}")
-            if row["status"] != "open":
+            if require_open and row["status"] != "open":
                 raise BoardError(f"board {board_id} is closed; it is read-only")
+            yield
+
+    @contextmanager
+    def _edit_tasks(self, board_id: str):
+        with self._edit_board(board_id):
             yield self._tasks(board_id)
+
+    def _appointment(self, board_id: str):
+        return self._one("SELECT agent, coordinator_notice FROM presence WHERE board_id=? AND state='active'"
+                         " AND coordinator_notice IS NOT NULL", (board_id,))
+
+    def coordinator(self, board_id: str) -> str | None:
+        row = self._appointment(board_id)
+        return row["agent"] if row else None
+
+    def _notify_handoff(self, board_id, agent, name, lead):
+        work = self._all("SELECT id FROM milestones WHERE board_id=? AND done_at IS NULL"
+                         " AND (owner=? OR reviewer=?) ORDER BY id LIMIT 10", (board_id, agent, agent))
+        items = [f"m{r['id']}" for r in work]
+        if goal := self.presence(board_id)[agent]["goal_notice"]:
+            items.append(f"agent goal #{goal}")
+        if items:
+            self.post_to(board_id, "huddlehut", f"{name} left. Check handoffs including {', '.join(items)}.",
+                         reply_to=lead["coordinator_notice"], delivery="action", target=lead["agent"])
+
+    def _retire_appointment(self, board_id: str, lead) -> None:
+        notice = lead["coordinator_notice"]
+        self.db.execute("UPDATE messages SET delivery='update' WHERE board_id=? AND target=? AND delivery='action'"
+                        " AND (id=? OR (author='huddlehut' AND reply_to=?))", (board_id, lead["agent"], notice, notice))
+
+    def set_coordinator(self, board_id: str, agent: str) -> None:
+        """Viewer only. The appointment belongs to a current session, never to its nickname."""
+        with self._edit_board(board_id):
+            current = self._appointment(board_id)
+            if (current["agent"] if current else None) == (agent or None):
+                return
+            if current:
+                self._retire_appointment(board_id, current)
+                self.db.execute("UPDATE presence SET coordinator_notice=NULL WHERE board_id=? AND agent=?",
+                                (board_id, current["agent"]))
+            if not agent:
+                self.post_to(board_id, USER, "Coordinator cleared.", "decision", delivery="update")
+                return
+            name = self.labels(board_id).get(agent)
+            if not name or agent == USER:
+                raise BoardError("choose a current board member as coordinator")
+            msg = self.post_to(board_id, USER, f"@{name} coordinates. Check task() for assignments and handoffs.",
+                               "decision", delivery="action", target=agent)
+            if not self._one("UPDATE presence SET coordinator_notice=? WHERE board_id=? AND agent=?"
+                             " AND state='active' RETURNING agent", (msg.id, board_id, agent)):
+                raise BoardError("choose a current board member as coordinator")
+
+    def agent_goal(self, board_id: str, by: str, agent: str, objective: str | None,
+                   goal_id: int | None, *, complete: bool = False) -> dict:
+        """One open objective per member. The targeted notice is its stable version."""
+        with self._edit_board(board_id):
+            who = agent.strip().removeprefix("@")
+            members = self.presence(board_id)
+            matches = [by] if who == "me" else [a for a, p in members.items()
+                                                if a == who or p["nickname"] == who.lower()]
+            if len(matches) != 1 or matches[0] not in members or matches[0] == USER:
+                raise BoardError("choose one unambiguous member of this board")
+            member = members[matches[0]]
+            target, current = member["agent"], member["goal_notice"]
+            if complete:
+                if target != by or objective is not None:
+                    raise BoardError("only the recipient can complete their own goal")
+            elif objective is None:
+                if goal_id is not None:
+                    raise BoardError("include an empty objective to withdraw an agent goal")
+                if by == target and current and not member["goal_read_at"]:
+                    self.db.execute("UPDATE presence SET goal_read_at=? WHERE board_id=? AND agent=?",
+                                    (time.time(), board_id, target))
+                return member
+            elif by != self.coordinator(board_id):
+                raise BoardError("only the designated coordinator can assign or withdraw agent goals")
+            if complete or objective == "":
+                if type(goal_id) is not int or goal_id != current:
+                    raise BoardError("stale goal ID. Check the current agent goal")
+                self.db.execute("UPDATE messages SET delivery='update' WHERE id=?", (current,))
+                self.db.execute("UPDATE presence SET objective=NULL, goal_notice=NULL, goal_read_at=NULL"
+                                " WHERE board_id=? AND agent=?",
+                                (board_id, target))
+                if complete:
+                    self.post_to(board_id, by, f"Completed agent goal #{current}.", "result", delivery="update")
+                elif member["state"] == "active":
+                    self.post_to(board_id, by, f"Withdrew board goal #{current}. Check for new instructions.",
+                                 "decision", delivery="action", target=target)
+                return {"agent": target, "goal_notice": None}
+            if current or goal_id is not None:
+                raise BoardError("an existing goal must be completed or withdrawn by ID before assigning another")
+            if member["state"] != "active" or target == by:
+                raise BoardError("choose another current agent")
+            if not objective.strip() or len(objective) > MAX_POST_CHARS:
+                raise BoardError(f"use a nonempty objective up to {MAX_POST_CHARS} characters")
+            name = member["nickname"] or short_id(target)
+            notice = self.post_to(board_id, by, f'@{name} new agent goal. Call goal(agent="me").',
+                                  "decision", delivery="action", target=target)
+            self.db.execute("UPDATE presence SET objective=?, goal_notice=? WHERE board_id=? AND agent=?",
+                            (objective.strip(), notice.id, board_id, target))
+            return {"agent": target, "objective": objective.strip(), "goal_notice": notice.id}
 
     def milestones(self, board_id: str) -> list[dict]:
         return list(self._tasks(board_id).items.values())
@@ -1277,9 +1458,9 @@ class Store:
         with self._edit_tasks(board_id) as tasks:
             return tasks.configure(mid, by, owner, reviewer, depends_on)
 
-    def submit_milestone(self, board_id: str, mid: int, by: str, evidence: str) -> dict:
+    def submit_milestone(self, board_id: str, mid: int, by: str, evidence: str, revision: int | None = None) -> dict:
         with self._edit_tasks(board_id) as tasks:
-            return tasks.submit(mid, by, evidence)
+            return tasks.submit(mid, by, evidence, revision)
 
     def review_milestone(self, board_id: str, mid: int, by: str, approve: bool, feedback: str, revision: int) -> dict:
         with self._edit_tasks(board_id) as tasks:

@@ -103,6 +103,39 @@ def _aliases(store, board_id: str, me: str, msgs) -> set[str]:
     return {name.lower() for name in names}
 
 
+def preview_ids(store, reader: str, msgs) -> set[int]:
+    """Only condense background traffic. A preview never determines whether to wake an agent."""
+    from .store import USER
+
+    candidates = [m for m in msgs if m.kind in ("status", "note", "result", "answer")
+                  and m.author not in (USER, reader, "huddlehut") and not m.target
+                  and m.delivery != "action" and len(m.content) > 140]
+    if not candidates:
+        return set()
+    board = candidates[0].board_id
+    members = store.presence(board)
+    if members.get(reader, {}).get("coordinator_notice") or sum(p["state"] == "active" for p in members.values()) < 3:
+        return set()
+    names = mention_names(reader, members) | set(EVERYONE_WORDS)
+    if nick := members.get(reader, {}).get("nickname"):
+        names.add(nick)
+    parents = {m.id: m for m in store.messages_by_id(board, (m.reply_to for m in candidates if m.reply_to))}
+    tasks = store.milestones(board)
+    mine = {t["id"] for t in tasks if reader in (t["owner"], t["reviewer"])}
+    relevant = mine | {d for t in tasks if t["id"] in mine for d in t["depends_on"]}
+    relevant.update(t["id"] for t in tasks if mine.intersection(t["depends_on"]))
+    previews = set()
+    for m in candidates:
+        parent = parents.get(m.reply_to)
+        if parent and parent.author in (reader, USER):
+            continue
+        text = m.content + ("\n" + parent.content if parent else "")
+        if _recipients(text) & names or relevant.intersection(map(int, re.findall(r"\bm(\d{1,18})\b", text, re.I))):
+            continue
+        previews.add(m.id)
+    return previews
+
+
 def wake_recipients(message) -> set[str]:
     """Free-text recipients of a post eligible to wake an agent."""
     from .store import USER

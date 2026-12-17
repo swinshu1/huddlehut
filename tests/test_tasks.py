@@ -66,6 +66,84 @@ def test_review_correction_and_release(store, board):
     ]
 
 
+def test_owner_replaces_pending_submission_once(store, board):
+    mid = store.add_milestone(board, "Check parser", USER, owner=OWNER, reviewer=REVIEWER)["id"]
+    store.submit_milestone(board, mid, OWNER, "Initial fixture")
+    original, = store.unread(board, REVIEWER, wake_only=True)
+    with pytest.raises(BoardError, match="review pending.*revision"):
+        store.submit_milestone(board, mid, OWNER, "Initial fixture")
+    with pytest.raises(BoardError, match="owner"):
+        store.submit_milestone(board, mid, REVIEWER, "Replace", revision=1)
+
+    store.submit_milestone(board, mid, OWNER, "Corrected fixture", revision=1)
+    with pytest.raises(BoardError, match="stale"):
+        store.submit_milestone(board, mid, OWNER, "Late retry", revision=1)
+    with pytest.raises(BoardError, match="stale"):
+        store.review_milestone(board, mid, REVIEWER, True, "Checked original", 1)
+    replacement, = store.unread(board, REVIEWER, wake_only=True)
+    assert "r2" in replacement.content and store.get_message(original.id).delivery == "update"
+
+    store.review_milestone(board, mid, REVIEWER, False, "Add Unicode", 2)
+    with pytest.raises(BoardError, match="stale"):
+        store.submit_milestone(board, mid, OWNER, "Late retry", revision=1)
+    assert store.submit_milestone(board, mid, OWNER, "Added Unicode")["revision"] == 3
+    first, second, third = store.milestone_history(board, mid)
+    assert first["invalidated_at"] and first["submission"] == "Initial fixture" and first["approved"] is None
+    assert second["submission"] == "Corrected fixture" and second["feedback"] == "Add Unicode"
+    assert third["submission"] == "Added Unicode"
+
+
+def test_handoff_is_scoped_to_one_appointment_and_departed_roles(store, board):
+    store.set_nickname(board, "backup", "birch")
+    mid = store.add_milestone(board, "Release", USER, owner=OWNER, reviewer=REVIEWER)["id"]
+    store.set_coordinator(board, NEXT)
+    with pytest.raises(BoardError, match="departed"):
+        store.configure_milestone(board, mid, NEXT, owner="birch")
+    store.end_session(board, OWNER)
+    store.end_session(board, OWNER)
+    store.end_session(board, REVIEWER)
+    notices = store.unread(board, NEXT, wake_only=True)
+    assert sum(f"m{mid}" in n.content for n in notices) == 2
+    assert [n.reply_to for n in notices[1:]] == [notices[0].id] * 2
+    unrelated = store.post_to(board, USER, "Check the release notes", reply_to=notices[0].id,
+                              delivery="action", target=NEXT)
+    with pytest.raises(BoardError, match="together"):
+        store.configure_milestone(board, mid, NEXT, reviewer=NEXT)
+    with pytest.raises(BoardError, match="independent"):
+        store.configure_milestone(board, mid, NEXT, owner=NEXT, reviewer="birch")
+    task = store.configure_milestone(board, mid, NEXT, owner="birch", reviewer=NEXT)
+    assert task["configured_by"] == USER and task["owner"] == "backup"
+    with pytest.raises(BoardError):
+        store.configure_milestone(board, mid, NEXT, reviewer="")
+    store.end_session(board, NEXT)
+    store.touch(board, NEXT)
+    assert store.coordinator(board) is None
+    assert store.unread(board, NEXT, wake_only=True) == [unrelated]
+    owner_action, = store.unread(board, "backup", wake_only=True)
+    store.set_coordinator(board, "backup")
+    store.end_session(board, NEXT)
+    store.set_coordinator(board, "backup")
+    assert len(store.unread(board, "backup", wake_only=True)) == 3
+    store.set_coordinator(board, "")
+    assert store.unread(board, "backup", wake_only=True) == [owner_action]
+    assert store.coordinator(board) is None
+
+
+def test_reusing_a_name_cannot_inherit_another_boards_goals_or_coordinator(store, board):
+    other, key = store.create_board("Another board", "release", USER)
+    for agent, name in ((OWNER, "mochi"), (NEXT, "pebble")):
+        store.set_nickname(other.id, agent, name)
+        store.end_session(board, agent)
+    store.set_coordinator(other.id, NEXT)
+    store.agent_goal(other.id, NEXT, "mochi", "Check release", None)
+    store.close_board(key, USER)
+    for name in ("pebble", "mochi"):
+        assert store.dormant_holder(board, name, "codex") is None
+    store.reopen_board(key, USER)
+    assert store.coordinator(other.id) == NEXT
+    assert store.presence(other.id)[OWNER]["objective"] == "Check release"
+
+
 def test_reassign_invalidates_review_and_keeps_user_requirements(store, board):
     mid = store.add_milestone(board, "Publish", OWNER, owner=OWNER)["id"]
     assert store.all_messages(board) == []  # self-assignment needs no wake

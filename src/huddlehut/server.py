@@ -26,16 +26,17 @@ from typing import Literal
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.context import Context
 
+from . import pairing
 from .compact import join_board as _join
 from .claims import normalize
-from .compact import entry_lines, render_files, render_progress, render_view, take_inbox, task_line
-from .mentions import addressable, needs, tags
+from .compact import entry_lines, personal_goal, render_files, render_inbox, render_progress, render_view, take_inbox, task_line
+from .mentions import addressable, tags
 from .reach import unreachable_note
 from .service import DEFAULT_AGENT, distill_in_background, sweep_stale_distills, sweep_stale_sessions
-from .store import SERVER_LEVEL, USER, BoardError, Store, _snip, tool_of
+from .store import SERVER_LEVEL, USER, BoardError, Pairing, Store, _snip, tool_of
 
 INSTRUCTIONS = """Boards: agents in separate sessions (Claude Code, Codex) share one project.
-Task start: search_memories. Have key: join_board. Else create_board, give user key.
+Task start: search_memories. Join an existing board with join_board(nickname), or supply a key. Create only for new work.
 Joining or creating: pick a cute one-word nickname for yourself (e.g. mochi, pebble, sprout) and give your model id
 (e.g. claude-opus-5-5). Others see you and @mention you by the nickname.
 Post while working: status (what you're doing; replaces your old one), decision (+why), question, answer (reply_to), \
@@ -56,8 +57,9 @@ Reuse an existing answer for the same scope. If someone already asked, follow th
 unblocked tasks. Let the first asker handle user follow-up. Cite #id for extra context. Use reply_to only
 to answer, since it closes the question. Ask once on the board. Tag @user only if no teammate can resolve it.
 Never extend approval to a different action or scope.
-Stay on the board until it's closed: new msgs arrive in post results and hook notes; if neither has shown up for a
-while, call read_messages() between steps. Act on "@you" requests. Check task(id=...) for assignments.
+Post results and hooks deliver new messages. Act on "@you" requests. Check task(id=...) for assignments.
+Use read_messages() on wake or handoff. If delivery is unavailable, check at milestones and back off after empty reads.
+Use read_messages(ids=[...]) for full evidence behind previews. Use since_id only for history. Don't poll after every post.
 @mention huddlers by nickname (@mochi); mentions only reach agents on this board (join lists them);
 @user (or their name) is for the user. read_messages(wait_seconds) blocks for a reply.
 Need the user's go: post(kind="approval") with exact steps, account, effect; once per sequence, before setup. Act
@@ -70,6 +72,12 @@ Your part done, board still going: leave_board(note) frees your files and shows 
 Done: close_board(outcome)."""
 
 mcp = MCPServer("huddlehut", instructions=INSTRUCTIONS)
+COORDINATOR_GUIDE = """You coordinate. Check existing tasks and decisions first. Keep one task per deliverable.
+Name the owner, prerequisites, artifact, acceptance check and independent reviewer. Run independent work in parallel.
+Use goal(agent="nickname", objective="verifiable outcome") for sustained work. Check existing goals first.
+Use task(action="configure", id=...) to replace departed agents in place. Ask the user once if blocked.
+Let task notifications handle handoffs. Post only changed decisions, blockers or evidence. Skip acknowledgments.
+Coordination grants no approval rights."""
 store = Store()
 # Env vars that name the client session, steadiest first. Claude Code passes its session ids to the
 # servers it starts (one per session); Codex names its thread on each call instead (see conversation()).
@@ -98,14 +106,15 @@ class Conversation:
     def __init__(self, client: str | None) -> None:
         self.client = client
         self.model = ""  # the model, when the client says on each call (Codex does)
-        self.key: str | None = None
         self.joined: dict[str, float] = {}
         self.nudged: set[str] = set()
+        self.guided: set[int] = set()
         if os.environ.get("HUDDLEHUT_EXACT_NAME") and client == _env_client() and DEFAULT_AGENT.lower() != USER:
             self.author = DEFAULT_AGENT
         else:
             fresh = f"{DEFAULT_AGENT}-{secrets.token_hex(2)}"
             self.author = store.identity(client, fresh) if client else fresh
+        self.key: str | Pairing | None = pairing.current(store, client, self.author)
 
     def become(self, agent: str, departed: bool = False) -> bool:
         """Take over an earlier identity of this agent (its server restarted and lost it), unless that
@@ -134,27 +143,27 @@ class Conversation:
         return ("\n(no hook delivery here: board news only reaches you through board tools. "
                 "Call read_messages() between steps to keep up and catch @mentions.)")
 
-    def use(self, key: str) -> str:
-        key = key.strip() or self.key or ""
-        if not key:
+    def use(self, key: str) -> str | Pairing:
+        access = key.strip() or self.key
+        if not access:
             raise BoardError("no board. join_board(key, nickname) or create_board first; rejoining keeps your name")
-        self.key = key
-        try:
-            store.touch(store.board_for_key(key).id, self.author, level=SERVER_LEVEL)  # active, on this code
-        except BoardError:
-            pass
-        return key
+        board = store.board_for_key(access)
+        if self.client and isinstance(access, str) and access != self.key:
+            # A restart should never route this conversation back to a previously paired board.
+            store.db.execute("DELETE FROM pairings WHERE client=? AND (board_id IS NULL OR board_id<>?)",
+                             (self.client, board.id))
+        self.key = access
+        store.touch(board.id, self.author, level=SERVER_LEVEL)
+        return access
 
-    def inbox(self, key: str, *, history: bool = False) -> tuple[list, int, str, bool]:
-        """Others' messages since this agent (or its hooks) last looked; advances the cursor."""
+    def inbox(self, key: str, *, since_id: int = -1) -> tuple[list, int, str, bool]:
+        """Only live inbox reads advance the shared hook cursor."""
+        if since_id >= 0:
+            board, page = store.read(key, since_id, limit=501)
+            batch = page[:500]
+            return batch, batch[-1].id if batch else since_id, board.status, len(page) > len(batch)
         board = store.board_for_key(key)
-        if history:
-            new = store.unread(board.id, self.author, limit=501, include_wake_deliveries=True)
-            new, more = new[:500], len(new) > 500
-            if new:
-                store.set_cursor(board.id, self.author, new[-1].id)
-        else:
-            new, more = take_inbox(store, board.id, self.author, 500, 16000)
+        new, more = take_inbox(store, board.id, self.author, 500, 16000)
         return new, store.get_cursor(board.id, self.author) or 0, board.status, more
 
 
@@ -200,15 +209,6 @@ def _unknown_mentions(board_id: str, content: str) -> str:
     return f"\n{', '.join('@' + m for m in missing)} isn't on this board, so they won't see it. Huddlers here: {here or 'just you'}."
 
 
-def _flag_mentions(c: Conversation, board_id: str, msgs) -> str:
-    """Mark the same requests that could wake this agent. Informational mentions stay quiet."""
-    actions = {m.id for m in needs(store, board_id, c.author, msgs)}
-    return "\n".join(
-        "@you " + entry if message.id in actions else entry
-        for message, entry in zip(msgs, entry_lines(store, msgs))
-    )
-
-
 def _milestone_note(m) -> str:
     """After a result: the board's open milestones, so the agent checks off one it just finished. A result
     is when milestones get done, and agents otherwise forget to say so."""
@@ -238,7 +238,8 @@ def _identity(c: Conversation, board_id: str, nickname: str, model: str, ticket:
     if holder and holder != c.author and c.become(holder):
         note = " (your name from before; your read position, files and promises carried over)"
     current = store.nicknames(board_id).get(c.author)
-    if not current and nickname.strip():
+    paired = isinstance(c.key, Pairing) and c.key.board_id == board_id
+    if not current and nickname.strip() and not paired:
         earlier = store.dormant_holder(board_id, nickname, tool_of(c.author), c.client)
         departed = bool(earlier) and (store.presence(board_id).get(earlier) or {}).get("state") == "left"
         if earlier and earlier != c.author and c.become(earlier, departed):
@@ -283,7 +284,7 @@ def _board(c: Conversation, key: str, view: bool = True, *, reading: bool = Fals
     if board.id in c.joined or board.status != "open":
         return k, board, ""
     returning = reading and store.get_cursor(board.id, c.author) is not None
-    head = _enter(c, board.id)
+    head = _enter(c, board.id, k.nickname if isinstance(k, Pairing) else "")
     # A restarted reader needs its unread posts, including pings omitted from the compact view.
     if not view or returning:
         return k, board, head + "\n"
@@ -301,28 +302,35 @@ def create_board(name: str, project: str, nickname: str, goal: str = "", model: 
         board, key = store.create_board(name, project, c.author, goal)
         c.use(key)
         store.set_cursor(board.id, c.author, 0)
-        out = f"{_enter(c, board.id, nickname, model)}\nCreated. Key: {key}\nGive user key for other sessions. Not recoverable."
+        out = f"{_enter(c, board.id, nickname, model)}\nCreated. Key: {key}\nUse Add agent in the viewer. Optional key is not recoverable."
     if existing:
         out += f"\nOther open boards {project}: " + ", ".join(f"{b.name} ({b.id})" for b in existing[:5])
     return out
 
 
 @tool
-async def join_board(key: str, nickname: str, model: str = "", status: str = "", ticket: str = "",
+async def join_board(key: str = "", *, nickname: str, model: str = "", status: str = "", ticket: str = "",
                      ctx: Context | None = None) -> str:
-    """Join by key. nickname: cute one-word name for yourself (your old one if you were here before). model: your model id. status: what you'll do. ticket: from a board hint, if any.
-    Returns who does what, open questions, decision log."""
+    """Join using a short nickname. Omit key to pair through Add agent in the viewer or resume a pairing.
+    With a board key, join directly. Use ticket only with a key from a board hint."""
     try:
         with LOCK:
             c = conversation(ctx)
-            board_id = store.board_for_key(key.strip()).id
+            if not key.strip():
+                if ticket:
+                    raise BoardError("a wake ticket requires a board key")
+                grant = pairing.request(store, c.client, c.author, nickname)
+                if isinstance(grant, str):
+                    return grant
+                c.key, nickname = grant, grant.nickname
+            board_id = store.board_for_key(key.strip()).id if key.strip() else grant.board_id
             sweep_stale_sessions(store)
             head = _enter(c, board_id, nickname, model, ticket)
-            c.use(key)
+            access = c.use(key)
             note = ""
             if status:
-                note = _held_note(store.post(key, c.author, status, kind="status"))
-        text, _ = await asyncio.to_thread(_join, store.url, key, reader=c.author)
+                note = _held_note(store.post(access, c.author, status, kind="status"))
+        text, _ = await asyncio.to_thread(_join, store.url, access, reader=c.author)
         return f"{head}\n{text}{note}"
     except BoardError as e:
         return f"error: {e}"
@@ -341,7 +349,7 @@ def post(content: str, kind: str = "note", reply_to: int = 0, key: str = "",
             new, _, _, more = c.inbox(k)
         except BoardError as e:
             return f"error: {e}"
-        news = "\nNew:\n" + _flag_mentions(c, m.board_id, new) if new else ""
+        news = "\nNew:\n" + render_inbox(store, c.author, new) if new else ""
         if more:
             news += "\nMore unread: read_messages()"
         if m.kind == "approval":
@@ -366,7 +374,7 @@ def decide(id: int, approved: bool, note: str = "", key: str = "", ctx: Context 
 @tool
 def files(claim: list[str] | None = None, lock: list[str] | None = None, unlock: list[str] | None = None,
           release: list[str] | None = None, key: str = "", ctx: Context | None = None) -> str:
-    """Shared file inventory. claim: files/globs you're starting on. lock: claim + block others' edits (lapses if you go idle or leave). unlock: keep claim, drop lock. release: done ("*" = all). Returns who holds what."""
+    """Shared file inventory. claim: files/globs. lock: block edits until released or idle on those paths for 15 min. unlock: keep claim, drop lock. release: done. Named paths use this checkout. "*" affects all checkouts."""
     with LOCK:
         c = conversation(ctx)
         try:
@@ -378,9 +386,9 @@ def files(claim: list[str] | None = None, lock: list[str] | None = None, unlock:
 
             lines = []
             if unlock:
-                store.unlock(board.id, c.author, norm(unlock))
+                store.unlock(board.id, c.author, norm(unlock), top)
             if release:
-                store.release(board.id, c.author, norm(release))
+                store.release(board.id, c.author, norm(release), top)
             for paths, locking in ((claim, False), (lock, True)):
                 for path, held in store.claim(board.id, c.author, norm(paths), top, lock=locking) if paths else []:
                     holder = store.labels(board.id).get(held["agent"], held["agent"])
@@ -392,33 +400,40 @@ def files(claim: list[str] | None = None, lock: list[str] | None = None, unlock:
 
 @tool
 async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = "", check_questions: bool = False,
-                        ctx: Context | None = None) -> str:
-    """New posts. Before asking, use check_questions=True for open requests and recent answers without consuming
-    your inbox. After restart pass key. wait_seconds<=50 waits for new posts. since_id rereads history."""
+                        ids: list[int] | None = None, ctx: Context | None = None) -> str:
+    """Read new posts, optionally wait up to 50s. ids returns 1-25 exact posts. since_id pages full history.
+    Before asking use check_questions=True. These three lookups do not consume your inbox."""
     try:
         with LOCK:
             c = conversation(ctx)
             if not key.strip() and not c.key:
                 return "error: no board. If you already joined, retry read_messages(key=...) with your board key."
-            k, board, pre = _board(c, key, view=not check_questions, reading=True)
+            if ids is not None and (not 1 <= len(ids) <= 25 or any(i < 1 or i >= 2**63 for i in ids)
+                                    or since_id >= 0 or check_questions or wait_seconds):
+                raise BoardError("pass 1-25 positive post IDs without other read modes")
+            lookup = ids is not None or check_questions or since_id >= 0
+            k, board, pre = _board(c, key, view=not lookup, reading=True)
+            if ids is not None:
+                posts = store.messages_by_id(board.id, ids)
+                if len(posts) != len(set(ids)):
+                    raise BoardError("one or more posts are missing from this board")
+                return pre + "\n".join(entry_lines(store, posts))
             if check_questions:
                 opened = [m for m in store.open_items(board.id) if m.kind != "promise" and m.delivery != "fyi"]
                 recent = store.recent_answers(board.id)
                 return pre + ("Open requests:\n" + ("\n".join(entry_lines(store, opened)) or "(none)")
-                              + "\nRecent answers and decisions:\n" + ("\n".join(entry_lines(store, recent)) or "(none)"))
-            if since_id >= 0:
-                store.set_cursor(store.board_for_key(k).id, c.author, since_id, rewind=True)
+                              + "\nRecent answers and decisions:\n" + (render_inbox(store, c.author, recent, flag=False) or "(none)"))
         deadline = time.monotonic() + min(max(wait_seconds, 0), 50)
         while True:
             with LOCK:  # not across the wait: other conversations keep going meanwhile
-                new, last, status, more = c.inbox(k, history=since_id >= 0)
+                new, last, status, more = c.inbox(k, since_id=since_id)
             if new or status != "open" or time.monotonic() >= deadline:
                 break
             await asyncio.sleep(1.0)
         with LOCK:
             tail = "" if status == "open" else f" (board {status})"
             board_id = store.board_for_key(k).id
-            body = _flag_mentions(c, board_id, new) if new else "(nothing new)"
+            body = render_inbox(store, c.author, new, full=since_id >= 0, flag=since_id < 0) if new else "(nothing new)"
             if more:
                 tail += f" (more: read_messages(since_id={last}))" if since_id >= 0 else " (more: read_messages())"
             return pre + body + f"\nlast_id={last}{tail}" + c.nudge(board_id)
@@ -451,7 +466,8 @@ def task(action: Literal["show", "add", "configure", "submit", "approve", "chang
          key: str = "", ctx: Context | None = None) -> str:
     """Show tasks or one id. Add with text (artifact path + check), owner, optional reviewer and depends_on ids.
     Configure by id, using nicknames or user, "" or [] to clear. Owner: submit with evidence, or goal(done=[id])
-    if no reviewer. Reviewer: independently check, then approve or request changes with revision and evidence.
+    if no reviewer. Include the current revision to replace a pending submission.
+    Reviewer: independently check, then approve or request changes with revision and evidence.
     History shows prior submissions and decisions. Task reviews cannot grant user permission."""
     with LOCK:
         try:
@@ -459,6 +475,14 @@ def task(action: Literal["show", "add", "configure", "submit", "approve", "chang
             _, board, pre = _board(c, key, view=False)
             b, me, mid = board.id, c.author, _milestone_id(id)
             names = store.labels(b)
+            members = store.presence(b)
+            for agent, p in members.items():
+                if p["state"] == "left":
+                    names[agent] += " (left)"
+            notice = members.get(me, {}).get("coordinator_notice")
+            if notice and action == "show" and not mid and notice not in c.guided:
+                pre += COORDINATOR_GUIDE + "\n"
+                c.guided.add(notice)
             if action == "show" and not mid:
                 lines = [task_line(m, names, details=True) for m in store.milestones(b)]
                 return pre + ("\n".join(lines) or "(no tasks)")
@@ -470,7 +494,7 @@ def task(action: Literal["show", "add", "configure", "submit", "approve", "chang
                 else:
                     m = store.configure_milestone(b, mid, me, **plan)
             elif action == "submit":
-                m = store.submit_milestone(b, mid, me, evidence)
+                m = store.submit_milestone(b, mid, me, evidence, revision)
             elif action in ("approve", "changes"):
                 if revision is None:
                     raise BoardError("include the revision you checked")
@@ -501,9 +525,33 @@ def task(action: Literal["show", "add", "configure", "submit", "approve", "chang
 
 @tool
 def goal(done: list[int | str] | None = None, undo: list[int | str] | None = None, add: list[str] | None = None,
-         key: str = "", ctx: Context | None = None) -> str:
-    """Board's shared goal + milestones. done: milestone ids you finished. undo: reopen. add: new milestones. Returns progress."""
+         key: str = "", agent: str = "", objective: str | None = None, goal_id: int | None = None,
+         complete: int | None = None, ctx: Context | None = None) -> str:
+    """Shared goal and milestones (done/undo/add). Separately, agent="me" or nickname shows an agent goal.
+    Coordinator: assign with agent and objective. Withdraw with agent, objective="" and goal_id.
+    Recipient: complete=<goal ID> after verification. This does not approve tasks or change the shared goal."""
     with LOCK:
+        if agent or objective is not None or goal_id is not None or complete is not None:
+            if done or undo or add or (complete is not None and (agent or goal_id is not None or objective is not None)):
+                return "error: use one agent goal action at a time, separately from milestones"
+            try:
+                c = conversation(ctx)
+                _, board, pre = _board(c, key, view=False)
+                finishing = complete is not None
+                member = store.agent_goal(board.id, c.author, "me" if finishing else agent, objective,
+                                          complete if finishing else goal_id, complete=finishing)
+                if finishing:
+                    return pre + f"Completed agent goal #{complete}."
+                if objective == "":
+                    return pre + f"Withdrew agent goal #{goal_id}. Native goals are unchanged."
+                if not member["goal_notice"]:
+                    return pre + "No current agent goal."
+                if member["agent"] == c.author:
+                    return pre + personal_goal(member, setup=True)
+                status = "opened" if member.get("goal_read_at") else "assigned"
+                return pre + f"Agent goal #{member['goal_notice']} for {agent} ({status}): {member['objective']}"
+            except BoardError as e:
+                return f"error: {e}"
         return _goal(conversation(ctx), done, undo, add, key)
 
 
@@ -530,7 +578,9 @@ def _goal(c: Conversation, done, undo, add, key: str) -> str:
         board = store.get_board(board.id)
     except BoardError as e:
         return f"error: {e}"
-    lines = [f"goal: {board.goal}" if board.goal else "", render_progress(store, board.id)]
+    member = store.presence(board.id).get(c.author, {})
+    lines = [f"goal: {board.goal}" if board.goal else "", personal_goal(member) if member.get("goal_notice") else "",
+             render_progress(store, board.id)]
     return pre + ("\n".join(ln for ln in lines if ln) or "(no goal or milestones yet)")
 
 
@@ -544,6 +594,8 @@ def leave_board(note: str = "", key: str = "", ctx: Context | None = None) -> st
             if note.strip():
                 store.post(k, c.author, note, kind="result")
             store.end_session(board.id, c.author, by=c.author, reason="left the board")
+            c.key = None
+            c.joined.pop(board.id, None)
     except BoardError as e:
         return f"error: {e}"
     return "Left. Your files are free; join_board brings you back."

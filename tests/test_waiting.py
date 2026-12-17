@@ -2,12 +2,15 @@
 
 import io
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
 from huddlehut import hook, wake_service
 from huddlehut.viewer import Viewer
+from test_codex_wake import Inline, app_server  # noqa: F401  (fixture)
 from test_coordination import ME, OTHER, env, link, repo, run  # noqa: F401  (fixtures)
 
 WAITING = "Still waiting on you. End the `/goal`, or say “rerun” when you want the measurement."
@@ -77,11 +80,93 @@ def test_viewer_answer_reaches_a_waiting_session_once(env, repo, monkeypatch, ca
         answer = viewer.post(board.id, "@ash yes, rerun")
     assert pending()
     assert store.unread(board.id, me)[-1].id == answer["id"]
-    assert not store.presence(board.id)[me]["waiting"]
+    # Answering a board thread or mentioning someone leaves their separate session ask alone.
+    assert bool(store.presence(board.id)[me]["waiting"]) == (source != "session")
     out = run("post-tool", {"session_id": "S1", "tool_name": "Bash", "cwd": str(repo),
                             "tool_input": {"command": "ls"}}, monkeypatch, capsys, client)
     assert out["hookSpecificOutput"]["additionalContext"].count("yes, rerun") == 1
     assert not pending() and not store.unread(board.id, me)
+    assert bool(store.presence(board.id)[me]["waiting"]) == (source != "session")
+
+
+@pytest.mark.parametrize("client", ["codex", "claude"])
+def test_ping_wake_preserves_the_ask_until_local_chat_resumes(env, repo, monkeypatch, capsys, client,
+                                                            one_poll, app_server):
+    store, board, key = env
+    monkeypatch.setattr(wake_service, "ensure", lambda: False)
+    me = "codex-aaaa" if client == "codex" else ME
+    store.set_nickname(board.id, me, "ash")
+    link(board, monkeypatch, capsys, repo, sid="C1", me=me)
+    event = {"session_id": "C1", "last_assistant_message": WAITING}
+    run("stop", event, monkeypatch, capsys, client)
+    Viewer(store).post(board.id, "@all")
+    if client == "codex":
+        assert wake_service.tick(store, set(), Inline()) == ["C1"]
+        assert app_server.calls[-1]["method"] == "turn/start"
+    else:
+        assert hook.wait(event, client) == 2
+    run("post-tool", {"session_id": "C1", "tool_name": "Bash", "cwd": str(repo),
+                      "tool_input": {"command": "ls"}}, monkeypatch, capsys, client)
+    assert not store.unread(board.id, me)
+    quiet = {**event, "last_assistant_message": "ok"}
+    assert run("stop", quiet, monkeypatch, capsys, client) is None
+    assert store.presence(board.id)[me]["waiting"] == WAITING
+
+    # A teammate still cannot interrupt. An ordinary local response can clear the card.
+    store.post(key, OTHER, "@ash review the plan")
+    if client == "codex":
+        assert hook.load("C1")["awaiting_user"]
+    else:
+        assert hook.wait(quiet, client) == 0
+    done = {**event, "last_assistant_message": "Done."}
+    assert run("stop", done, monkeypatch, capsys, client)["decision"] == "block"
+    assert store.presence(board.id)[me]["waiting"] is None
+
+
+def test_stop_continuation_keeps_the_card_until_its_answer(env, repo, monkeypatch, capsys):
+    store, board, _ = env
+    store.set_nickname(board.id, ME, "ash")
+    link(board, monkeypatch, capsys, repo)
+    viewer = Viewer(store)
+    viewer.post(board.id, "@ash")
+    event = {"session_id": "S1", "last_assistant_message": WAITING}
+    assert run("stop", event, monkeypatch, capsys, "codex")["decision"] == "block"
+    quiet = {"session_id": "S1", "stop_hook_active": True}
+    run("stop", quiet, monkeypatch, capsys, "codex")
+    assert hook.load("S1")["awaiting_user"] and store.presence(board.id)[ME]["waiting"] == WAITING
+    viewer.answer_session(board.id, ME, "Do it")
+    assert run("stop", {"session_id": "S1"}, monkeypatch, capsys, "codex")["decision"] == "block"
+    run("stop", quiet, monkeypatch, capsys, "codex")
+    assert not hook.load("S1")["awaiting_user"] and store.presence(board.id)[ME]["waiting"] is None
+
+
+def test_claude_wait_survives_concurrent_stop(env, monkeypatch, one_poll):
+    store, board, _ = env
+    store.set_nickname(board.id, ME, "ash")
+    store.set_waiting(board.id, ME, WAITING)
+    hook.save("S1", {"board": board.id, "me": ME, "board_turn": True})
+    quiet = {"session_id": "S1", "last_assistant_message": "ok"}
+    opened, grace = Event(), Event()
+    get_store, advance = hook._store, hook.time.sleep
+
+    # Claude starts both hooks together. Stop loads the link before the waiter starts.
+    def slow_open():
+        opened.set()
+        assert grace.wait(5)
+        return get_store()
+
+    def during_grace(seconds):
+        grace.set()
+        assert finish.result(timeout=5) is None
+        Viewer(store).post(board.id, "@ash")
+        advance(seconds)
+
+    monkeypatch.setattr(hook, "_store", slow_open)
+    monkeypatch.setattr(hook.time, "sleep", during_grace)
+    with ThreadPoolExecutor(1) as pool:
+        finish = pool.submit(hook.stop, quiet, "claude")
+        assert opened.wait(5)
+        assert hook.wait(quiet, "claude") == 2
 
 
 def test_waiting_on_user_is_recorded_then_cleared(env, repo, monkeypatch, capsys):
@@ -89,9 +174,9 @@ def test_waiting_on_user_is_recorded_then_cleared(env, repo, monkeypatch, capsys
     link(board, monkeypatch, capsys, repo)
     run("stop", {"session_id": "S1", "last_assistant_message": WAITING}, monkeypatch, capsys)
     assert store.presence(board.id)[ME]["waiting"] == WAITING
-    run("post-tool", {"session_id": "S1", "cwd": str(repo), "tool_name": "Bash",          # user answered,
-                      "tool_input": {"command": "ls"}, "tool_response": {}}, monkeypatch, capsys)  # it's working
-    assert store.presence(board.id)[ME]["waiting"] is None
+    run("post-tool", {"session_id": "S1", "cwd": str(repo), "tool_name": "Bash",
+                      "tool_input": {"command": "ls"}, "tool_response": {}}, monkeypatch, capsys)
+    assert store.presence(board.id)[ME]["waiting"] == WAITING
     run("stop", {"session_id": "S1", "last_assistant_message": "Should I commit?"}, monkeypatch, capsys)
     run("stop", {"session_id": "S1", "last_assistant_message": "Committed. tests pass."}, monkeypatch, capsys)
     assert store.presence(board.id)[ME]["waiting"] is None
