@@ -91,7 +91,7 @@ function label(n) {  // name over a quiet two-line status, drawn at 3x for crisp
   const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
   const sprite = new THREE.Sprite(new THREE.SpriteMaterial({map: t, transparent: true, depthWrite: false}));
   const k = .2; sprite.scale.set(c.width / s * k, c.height / s * k, 1);
-  sprite.center.set(.5, 1); sprite.position.y = -(n.user || n.approver ? 8.5 : 7.5);
+  sprite.center.set(.5, 1); sprite.position.y = -(n.user || n.coordinator ? 8.5 : 7.5);
   return sprite;
 }
 
@@ -153,7 +153,7 @@ function trident(r) {  // gold, held upright in front of the right wing
   return t;
 }
 
-function kit(r, a) {  // an approver's gold star badge and baton, facing you
+function kit(r, a) {  // a coordinator's gold star badge and baton, facing you
   const g = new THREE.Group();
   const star = new THREE.Shape();
   for (let i = 0; i < 10; i++) {
@@ -178,7 +178,7 @@ function kit(r, a) {  // an approver's gold star badge and baton, facing you
 }
 
 function nodeObject(n) {
-  const group = new THREE.Group(), r = n.user || n.approver ? 5 : 4, a = n.idle ? .35 : 1;  // you and approvers: 25% larger
+  const group = new THREE.Group(), r = n.user || n.coordinator ? 5 : 4, a = n.idle ? .35 : 1;
   const color = n.user ? new THREE.Color(dark.matches ? "#f2f2f7" : "#ffffff")
     : new THREE.Color(ink(n).replace(/,\s*[\d.]+\)$/, ")").replace("hsla", "hsl"));
   const halo = new THREE.Sprite(new THREE.SpriteMaterial({map: glow, color, transparent: true, opacity: .9 * a,
@@ -187,12 +187,12 @@ function nodeObject(n) {
   const ball = new THREE.Mesh(new THREE.SphereGeometry(r, 48, 32),
     new THREE.MeshStandardMaterial({color, roughness: .35, metalness: .05, transparent: true, opacity: a}));
   group.add(halo, ball, label(n));
-  if (n.approver) { n.kit = kit(r, a); n.kit.add(hat(r, a)); group.add(n.kit); }  // the whole outfit faces you
+  if (n.coordinator) { n.kit = kit(r, a); n.kit.add(hat(r, a)); group.add(n.kit); }  // the whole outfit faces you
   if (n.user) { n.wings = wings(r); n.wings.userData.r = r; group.add(n.wings); }
   return group;
 }
 
-const byId = new Map(), keyOf = n => [n.name, n.status, n.idle, n.approver].join("|");
+const byId = new Map(), keyOf = n => [n.name, n.status, n.idle, n.coordinator].join("|");
 const graph = ForceGraph3D({controlType: "orbit"})(document.getElementById("graph"))
   .backgroundColor("rgba(0,0,0,0)").showNavInfo(false)
   .nodeThreeObject(nodeObject).nodeLabel(card)
@@ -207,29 +207,30 @@ const graph = ForceGraph3D({controlType: "orbit"})(document.getElementById("grap
     if (picked === n.id) { picked = null; showPanel(); fitView(900); return; }  // second click: back out
     const d = 90 / Math.hypot(n.x, n.y, n.z || 1);
     graph.cameraPosition({x: n.x * (1 + d), y: n.y * (1 + d), z: n.z * (1 + d)}, n, 1100);
-    picked = n.id; showPanel();
+    picked = n.id; panelError = ""; showPanel();
   })
   .onBackgroundClick(() => { picked = null; showPanel(); fitView(900); })
   .warmupTicks(200).cooldownTicks(30);  // laid out before the first frame, so it opens settled
 
-let picked = null, panelError = "";
+let picked = null, panelError = "", boardOpen = false;
 const panel = document.getElementById("panel");
-function showPanel() {  // the clicked agent, and whether it may approve for you
+function showPanel() {
   const n = picked && byId.get(picked);
   panel.hidden = !n;
   if (!n) return;
-  panel.innerHTML = `<h2>${esc(n.name)}</h2>${n.status ? `<p>${esc(n.status)}</p>` : "<p></p>"}` + (n.user ? "" :
-    `<button id="toggle" class="${n.approver ? "on" : ""}" title="${n.approver ? "stop letting it approve for you" : "let it approve requests for you"}">${n.approver ? "can approve" : "make approver"}</button>`)
+  panel.innerHTML = `<h2>${esc(n.name)}</h2>${n.status ? `<p>${esc(n.status)}</p>` : ""}` + (n.user || !boardOpen ? "" :
+    `<p>Can approve other agents’ requests.</p>
+    <button id="toggle" class="${n.coordinator ? "on" : ""}">${n.coordinator ? "remove as coordinator" : "make coordinator"}</button>`)
     + (panelError ? `<p class="err">${esc(panelError)}</p>` : "");
 }
 panel.addEventListener("click", async e => {
   if (e.target.id !== "toggle") return;
-  const n = byId.get(picked), names = [...byId.values()].filter(x => x.approver && !x.user).map(x => x.name);
-  const next = n.approver ? names.filter(x => x !== n.name) : [...names, n.name];
+  const n = byId.get(picked);
   e.target.disabled = true; panelError = "";
-  const r = await fetch(`/api/boards/${board}/approvers`, {method: "POST",
-    headers: {"X-Huddlehut": "1", "Content-Type": "application/json"}, body: JSON.stringify({names: next})});
-  if (!r.ok) panelError = (await r.json().catch(() => ({}))).error || "couldn't change approvers";
+  const r = await fetch(`/api/boards/${board}/coordinators`, {method: "POST",
+    headers: {"X-Huddlehut": "1", "Content-Type": "application/json"},
+    body: JSON.stringify({agent: n.id, enabled: !n.coordinator})}).catch(() => null);
+  if (!r?.ok && picked === n.id) panelError = (await r?.json().catch(() => ({})))?.error || "couldn't change coordinators";
   await refresh(); showPanel();
 });
 const hl = new Set(), lit = l => hl.has(l);
@@ -247,7 +248,7 @@ function card(n) {  // who it is, what it's doing, and every ask in and out
     return `<li><span>${verb}</span> <b>${esc(who.name)}</b><br>${esc(l.ask)}</li>`;
   };
   const ls = links(n).sort((a, b) => b.open - a.open);
-  return `<div class="tip"><b>${esc(n.name)}</b>${n.approver ? " <span>· can approve</span>" : ""}${n.user ? " <span>· you</span>" : ""}`
+  return `<div class="tip"><b>${esc(n.name)}</b>${n.coordinator ? " <span>· coordinator</span>" : ""}${n.user ? " <span>· you</span>" : ""}`
     + (n.status ? `<div class="st">${esc(n.status)}</div>` : "")
     + (ls.length ? `<ul>${ls.slice(0, 6).map(row).join("")}</ul>` : "") + "</div>";
 }
@@ -292,7 +293,10 @@ async function refresh() {
   if (!r || !r.ok) return;  // viewer restarting or offline: keep the last picture
   const d = await r.json();
   document.title = `${d.board} · 3D`; document.getElementById("title").textContent = d.board;
-  let changed = first;
+  let changed = first || boardOpen !== (d.status === "open");
+  boardOpen = d.status === "open";
+  const visible = new Set(d.nodes.map(n => n.id));
+  for (const id of byId.keys()) if (!visible.has(id)) byId.delete(id);
   const nodes = d.nodes.map(n => {  // keep each node's object (and place) unless what it shows changed
     const old = byId.get(n.id);
     if (old && keyOf(old) === keyOf(n)) return old;

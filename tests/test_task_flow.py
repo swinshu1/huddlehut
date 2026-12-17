@@ -64,7 +64,7 @@ def test_coordinator_replaces_departed_reviewer(served):
     async def run():
         async with stdio_client(_params(store.url, "codex")) as (r, w), ClientSession(r, w) as s:
             await s.initialize()
-            owner, creator, lead = [codex_meta(f"T-{n}") for n in ("build", "review", "lead")]
+            owner, creator, lead, backup = [codex_meta(f"T-{n}") for n in ("build", "review", "lead", "backup")]
             for actor, nick in ((owner, "acorn"), (creator, "fig")):
                 await call(s, "join_board", actor, key=key, nickname=nick)
             await call(s, "task", creator, action="add", text="Check build", owner="acorn", reviewer="fig",
@@ -76,20 +76,22 @@ def test_coordinator_replaces_departed_reviewer(served):
             await call(s, "leave_board", creator)
             assert "no board" in await call(s, "read_messages", creator)
             await call(s, "join_board", lead, key=key, nickname="pebble")
+            await call(s, "join_board", backup, key=key, nickname="ash")
             configure = dict(action="configure", id=mid)
             assert "error:" in await call(s, "task", lead, **configure, reviewer="pebble")
 
             view = board_json(base, board.id)
-            assert view["coordinator"] is None
-            agent = next(a for a, info in view["agents"].items() if info["name"] == "pebble")
-            send(url + "/coordinator", {"agent": agent})
+            assert view["coordinators"] == [] and "coordinator" not in view and "approvers" not in view
+            ids = {info["name"]: a for a, info in view["agents"].items()}
+            agents = [ids["pebble"], ids["ash"]]
+            send(url + "/coordinators", {"agents": agents})
             view = board_json(base, board.id)
-            assert view["coordinator"] == view["stream"][-1]["target"] == agent
-            assert view["stream"][-1]["delivery"] == "action"
-            assert "@you" in await call(s, "read_messages", lead)
-            guide = await call(s, "task", lead)
-            assert "You coordinate" in guide and "@fig (left)" in guide
-            assert "You coordinate" not in await call(s, "task", lead)
+            assert set(view["coordinators"]) == set(agents)
+            for actor in (lead, backup):
+                assert "@you" in await call(s, "read_messages", actor)
+                guide = await call(s, "task", actor)
+                assert "You coordinate" in guide and "decide(" in guide and "@fig (left)" in guide
+                assert "You coordinate" not in await call(s, "task", actor)
             assert "You coordinate" not in await call(s, "task", owner)
             assert "error:" in await call(s, "task", lead, **configure, reviewer="")
             assert "error:" in await call(s, "task", lead, **configure, reviewer="pebble", depends_on=[])
@@ -99,10 +101,11 @@ def test_coordinator_replaces_departed_reviewer(served):
             assert "revision 3" in await call(s, "task", owner, **submit, revision=2, evidence="Fixed build")
             approve = dict(action="approve", id=mid, evidence="Checked build")
             assert "stale" in await call(s, "task", lead, **approve, revision=2)
+            assert "independent reviewer" in await call(s, "task", backup, **approve, revision=3)
             assert store.milestones(board.id)[-1]["blocked_by"] == [mid]
             assert "done" in await call(s, "task", lead, **approve, revision=3)
             _, reviewed, release = board_json(base, board.id)["milestones"]
-            assert reviewed["id"] == mid and reviewed["depends_on"] == [build] and reviewed["reviewer"] == agent
+            assert reviewed["id"] == mid and reviewed["depends_on"] == [build] and reviewed["reviewer"] == ids["pebble"]
             assert reviewed["history"][0]["invalidated_at"] and reviewed["history"][2]["approved"]
             assert release["depends_on"] == [mid] and release["state"] == "ready"
 
@@ -116,11 +119,12 @@ def test_coordinator_assigns_and_clears_agent_objectives(served):
     async def run():
         async with stdio_client(_params(store.url, "codex")) as (r, w), ClientSession(r, w) as s:
             await s.initialize()
-            lead, owner = codex_meta("T-lead"), codex_meta("T-owner")
-            for actor, nick in ((lead, "acorn"), (owner, "mochi")):
+            lead, backup, owner = codex_meta("T-lead"), codex_meta("T-backup"), codex_meta("T-owner")
+            for actor, nick in ((lead, "acorn"), (backup, "fig"), (owner, "mochi")):
                 await call(s, "join_board", actor, key=key, nickname=nick)
             ids = {name: agent for agent, name in store.nicknames(board.id).items()}
-            send(f"{base}/api/boards/{board.id}/coordinator", {"agent": ids["acorn"]})
+            url = f"{base}/api/boards/{board.id}/coordinators"
+            send(url, {"agents": [ids["acorn"], ids["fig"]]})
 
             def assigned():
                 return store.presence(board.id)[ids["mochi"]]
@@ -146,8 +150,11 @@ def test_coordinator_assigns_and_clears_agent_objectives(served):
             assert "error:" in await call(s, "goal", owner, complete=first)
             assert assigned()["objective"] == "Check CSV" and second != first and not assigned()["goal_read_at"]
             await call(s, "leave_board", owner)
-            assert f"agent goal #{second}" in await call(s, "read_messages", lead)
-            await call(s, "goal", lead, agent="mochi", objective="", goal_id=second)
+            for actor in (lead, backup):
+                assert f"agent goal #{second}" in await call(s, "read_messages", actor)
+            send(url, {"agents": [ids["fig"]]})
+            assert "error:" in await call(s, "goal", lead, agent="mochi", objective="", goal_id=second)
+            await call(s, "goal", backup, agent="mochi", objective="", goal_id=second)
             assert not assigned()["objective"] and not assigned()["goal_notice"]
             assert board_json(base, board.id)["board"]["goal"] == "Ship reports"
 

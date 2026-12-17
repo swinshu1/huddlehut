@@ -23,7 +23,7 @@ from .mentions import names_agents, tags
 from .post_markdown import has_structured_markdown, render_post
 from . import pairing, wake_service
 from .service import distill_in_background, sweep_stale_sessions
-from .usage import board_usage
+from .usage import board_usage, capture_links
 from .store import IDLE_AFTER, MAX_POST_CHARS, USER, BoardError, Message, Store, short_id, short_model
 
 
@@ -122,10 +122,13 @@ class Viewer:
                                for m in s.milestones(b.id)],
                 "message_count": total,
                 "pairings": pairing.pending(s) if pairing_requests and b.status == "open" else [],
-                "coordinator": s.coordinator(b.id),
-                "approvers": [names.get(a) or short_id(a) for a in s.approvers(b.id)],
+                "coordinators": s.coordinators(b.id),
                 "lessons": len(s.list_memories(board_id=b.id)),
             }
+
+    def invite(self, board_id: str) -> dict:
+        with self.lock:
+            return {"code": pairing.invite(self.store, board_id)}
 
     def pair(self, board_id: str, code: str) -> dict:
         if not isinstance(code, str):
@@ -183,21 +186,19 @@ class Viewer:
         wake_service.ensure()  # idle Codex agents get woken by it
         return {"ok": True, "id": m.id}
 
-    def approval(self, board_id: str, act, *args) -> dict:  # the user decides, or names approvers
+    def set_coordinators(self, board_id: str, body: dict) -> dict:
+        if not isinstance(body, dict) or body.keys() not in ({"agents"}, {"agents", "previous"}, {"agent", "enabled"}):
+            raise TypeError("expected a coordinator list or toggle")
         with self.lock:
-            self._open_board(board_id)
-            out = act(board_id, *args)
-        wake_service.ensure()
-        return {"ok": True, "result": out if isinstance(out, list) else out.id}
-
-    def set_coordinator(self, board_id: str, agent: str) -> dict:
-        if not isinstance(agent, str):
-            raise TypeError("agent must be a string")
-        with self.lock:
-            self._open_board(board_id)
-            self.store.set_coordinator(board_id, agent)
+            self.store.set_coordinators(board_id, **body)
         wake_service.ensure()
         return {"ok": True}
+
+    def decide(self, board_id: str, mid: int, approved: bool, note: str) -> dict:
+        with self.lock:
+            message = self.store.decide(board_id, mid, approved, note)
+        wake_service.ensure()
+        return {"ok": True, "result": message.id}
 
     def set_goal(self, board_id: str, goal: str) -> dict:
         goal = " ".join(goal.split())[:1000]
@@ -271,6 +272,7 @@ class Viewer:
             if agent not in self.store.presence(board_id) and agent not in self.store.labels(board_id):
                 raise BoardError(f"no agent {agent} on this board")
             self.store.end_session(board_id, agent)
+        capture_links(board_id, ending=agent)
         return {"ok": True}
 
     def me(self) -> dict:
@@ -338,15 +340,14 @@ def make_handler(viewer: Viewer):
                         self._json(viewer.answer_session(b, agent, str(body.get("content") or "")))
                     case ["api", "boards", b, "agents", agent, "end"]:
                         self._json(viewer.end_session(b, agent))
-                    case ["api", "boards", b, "coordinator"]:
-                        self._json(viewer.set_coordinator(b, body["agent"]))
+                    case ["api", "boards", b, "coordinators"]:
+                        self._json(viewer.set_coordinators(b, body))
+                    case ["api", "boards", b, "invite"]:
+                        self._json(viewer.invite(b))
                     case ["api", "boards", b, "pair"]:
                         self._json(viewer.pair(b, body["code"]))
-                    case ["api", "boards", b, "approvers"]:
-                        self._json(viewer.approval(b, viewer.store.set_approvers, [str(n) for n in body["names"]]))
-                    case ["api", "boards", b, "decide"] if isinstance(body.get("approved"), bool):  # never "false"
-                        self._json(viewer.approval(b, viewer.store.decide, int(body["id"]), body["approved"],
-                                                   str(body.get("note") or "")))
+                    case ["api", "boards", b, "decide"] if isinstance(body.get("approved"), bool):
+                        self._json(viewer.decide(b, int(body["id"]), body["approved"], str(body.get("note") or "")))
                     case ["api", "boards", b, "post"]:
                         self._json(viewer.post(b, str(body.get("content") or ""),
                                                int(body["reply_to"]) if body.get("reply_to") is not None else None,
@@ -390,7 +391,11 @@ def make_handler(viewer: Viewer):
                 elif url.path.startswith("/api/boards/") and url.path.endswith("/usage"):
                     with viewer.lock:
                         board = viewer.store.get_board(url.path.split("/")[3])
-                    self._json({"sessions": board_usage(board.id)})
+                        members = {r["agent"]: dict(r) for r in viewer.store._all(
+                            "SELECT p.agent, p.state, p.seen_at, CASE WHEN COUNT(i.client)=1 THEN MIN(i.client) END AS client"
+                            " FROM presence p LEFT JOIN identities i ON i.agent=p.agent"
+                            " WHERE p.board_id=? GROUP BY p.agent, p.state, p.seen_at", (board.id,))}
+                    self._json({"sessions": board_usage(board.id, members)})
                 elif url.path.startswith("/api/boards/"):
                     self._json(viewer.board(url.path.rsplit("/", 1)[-1], pairing_requests=q.get("pair") == "1"))
                 elif url.path == "/api/memory":

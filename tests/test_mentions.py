@@ -97,7 +97,7 @@ def test_only_directed_requests_and_actions_wake_their_recipient(store):
 def test_resolved_requests_do_not_interrupt_late_readers(store):
     board, key = store.create_board("b", "p", ME)
     store.set_nickname(board.id, ME, "mochi")
-    store.set_approvers(board.id, ["mochi"])
+    store.set_coordinators(board.id, [ME])
     question = store.post(key, OTHER, "@mochi which file?", "question")
     blocker = store.post(key, OTHER, "@mochi missing fixture", "blocker")
     approval = store.post(key, OTHER, "Ship release?", "approval")

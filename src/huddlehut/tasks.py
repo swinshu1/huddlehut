@@ -127,7 +127,7 @@ class Tasks:
             raise BoardError("reopen this milestone before changing it")
         controller = task["configured_by"] or task["created_by"]
         delegated = by not in (USER, controller)
-        if delegated and by != self.store.coordinator(self.board_id):
+        if delegated and by not in self.store.coordinators(self.board_id):
             raise BoardError("ask the user or current assigner to configure it. A coordinator can replace departed agents")
         plan = self._plan(task, owner, reviewer, depends_on)
         if plan == (task["owner"], task["reviewer"], task["depends_on"]):

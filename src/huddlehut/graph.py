@@ -87,13 +87,14 @@ def board_graph(store: Store, board_id: str, wording: bool = True) -> dict:
     names, seen = store.labels(board_id), store.presence(board_id)
     status = {m.author: m.content for m in store.current_statuses(board_id)}
     open_items = store.open_items(board_id)
+    coordinators = set(store.coordinators(board_id))
     here = {a for a, p in seen.items() if p["state"] != "left" and a != USER}
     by_name = {names.get(a, a).lower(): a for a in here} | {user.lower(): USER, "user": USER}
 
     def targets(m) -> set[str]:
-        found = {by_name[t] for t in re.findall(r"(?<![\w-])@([\w-]+)", m.content.lower()) if t in by_name}
         if m.kind == "approval":
-            found |= {USER} | set(store.approvers(board_id))
+            return ({USER} | coordinators) - {m.author}
+        found = {by_name[t] for t in re.findall(r"(?<![\w-])@([\w-]+)", m.content.lower()) if t in by_name}
         return found - {m.author}
 
     links: dict[tuple[str, str], dict] = {}
@@ -108,16 +109,17 @@ def board_graph(store: Store, board_id: str, wording: bool = True) -> dict:
             for t in targets(m):
                 links.setdefault((m.author, t), {"source": m.author, "target": t, "kind": m.kind, "open": False,
                                                  "ask": m.content, "id": m.id})
-    linked, approvers, wanted = {a for pair in links for a in pair}, set(store.approvers(board_id)), []
+    linked, wanted = {a for pair in links for a in pair}, []
     say = (lambda t, most: plain(t, most, wanted)) if wording and os.environ.get("HUDDLEHUT_PLAIN") != "0" \
         else (lambda t, most: short(t, most))
-    nodes = [{"id": USER, "name": user, "user": True, "status": "", "idle": False, "approver": False}] + [
+    nodes = [{"id": USER, "name": user, "user": True, "status": "", "idle": False, "coordinator": False}] + [
         {"id": a, "name": names.get(a, a), "status": say(status.get(a, ""), 10), "model": p.get("model") or "",
-         "idle": now - p["seen_at"] > IDLE_AFTER, "approver": a in approvers}
+         "idle": now - p["seen_at"] > IDLE_AFTER, "coordinator": a in coordinators}
         for a, p in seen.items() if a in here and (now - p["seen_at"] <= IDLE_AFTER or a in linked)]
     shown = {n["id"] for n in nodes}
     shown_links = [dict(lk, ask=say(lk["ask"], 14)) for lk in links.values()
                    if lk["source"] in shown and lk["target"] in shown]
     if wanted:  # never wait on the model: the next refresh shows the plain words
         threading.Thread(target=rewrite, args=(wanted,), daemon=True).start()
-    return {"board": store.get_board(board_id).name, "nodes": nodes, "links": shown_links}
+    board = store.get_board(board_id)
+    return {"board": board.name, "status": board.status, "nodes": nodes, "links": shown_links}

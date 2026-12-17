@@ -42,16 +42,16 @@ def test_lookups_preserve_live_delivery(store):
     anyio.run(run)
 
 
-def test_protected_updates_remain_whole_for_workers_and_coordinator(store):
+def test_protected_updates_remain_whole_for_workers_and_coordinators(store):
     b, key = store.create_board("Release", "parser", "user")
-    for who in ("lead", "build", "check", "ship", "other"):
+    for who in ("lead", "backup", "build", "check", "ship", "other"):
         store.set_nickname(b.id, who, who)
-    store.set_coordinator(b.id, "lead")
+    store.set_coordinators(b.id, ["lead", "backup"])
     mid = store.add_milestone(b.id, "Build", "lead", owner="build", reviewer="check")["id"]
     store.add_milestone(b.id, "Deploy", "lead", owner="ship", depends_on=[mid])
     detail = "Revised artifact. " * 15 + "Keep previous export."
     report = store.post(key, "build", f"m{mid} {detail}", "result")
-    for who in ("lead", "check", "ship"):
+    for who in ("lead", "backup", "check", "ship"):
         assert detail in render_inbox(store, who, [report])
     assert detail not in render_inbox(store, "other", [report])
     q = store.post(key, "other", "Which export?", "question")

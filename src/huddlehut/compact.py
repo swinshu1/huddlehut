@@ -230,7 +230,7 @@ def personal_goal(member: dict, *, setup: bool = False) -> str:
     return f"Your Huddle Hut goal #{notice}: {member['objective']}\n{instructions}"
 
 
-def _focused_tasks(tasks, reader, seen, names):
+def _focused_tasks(tasks, reader, seen, names, leads):
     todo = [t for t in tasks if t["state"] != "done"]
     if not todo:
         return ""
@@ -240,7 +240,7 @@ def _focused_tasks(tasks, reader, seen, names):
     labels = {a: n + (" (left)" if a in left else "") for a, n in names.items()}
     focus = dict(mine)
     focus.update((t["id"], t) for t in todo if t["id"] in deps)
-    if seen.get(reader, {}).get("coordinator_notice"):
+    if reader in leads:
         focus.update((t["id"], t) for t in todo
                      if not t["owner"] or t["owner"] in left or t["reviewer"] in left)
     lines = [f"{len(todo)} open tasks. Use task() for all, task(id=...) for evidence."]
@@ -253,19 +253,16 @@ def _focused_tasks(tasks, reader, seen, names):
     return "\n".join(lines)
 
 
-def _handoff(store, board_id, reader, parts, tasks, seen, names, opened, recent):
+def _handoff(store, board_id, reader, parts, tasks, seen, names, opened, recent, leads):
     """A bounded index into the board. Never advance a returning reader's inbox from a preview."""
     from .mentions import needs
 
     members = [a for a, p in seen.items() if p["state"] == "active"]
     members.sort(key=lambda a: -seen[a]["seen_at"])
-    lead = next((a for a in members if seen[a].get("coordinator_notice")), None)
-    if lead:
-        parts.append(f"Coordinator: @{names[lead]}")
     if members:
         extra = f" (+{len(members) - 10} others)" if len(members) > 10 else ""
         parts.append("Huddlers: " + ", ".join(names[a] for a in members[:10]) + extra)
-    if focus := _focused_tasks(tasks, reader, seen, names):
+    if focus := _focused_tasks(tasks, reader, seen, names, leads):
         parts.append(focus)
     if store.unread(board_id, reader, limit=1, active_only=True):
         urgent = needs(store, board_id, reader, store.unread(board_id, reader, limit=None, wake_only=True))
@@ -316,6 +313,9 @@ def render_view(store: Store, board: Board, *, reader: str | None = None) -> tup
 
     head = f"{board.name} [{board.project}]" + ("" if board.status == "open" else f" ({board.status})")
     parts = [head + (f" goal: {board.goal}" if board.goal else "")]
+    leads = store.coordinators(board.id)
+    if leads:
+        parts.append("Coordinators: " + ", ".join("@" + names.get(a, a) for a in leads))
     if reader and seen.get(reader, {}).get("goal_notice"):
         parts.append(personal_goal(seen[reader]))
     tasks = store.milestones(board.id)
@@ -323,7 +323,7 @@ def render_view(store: Store, board: Board, *, reader: str | None = None) -> tup
         recent, total = store.recent_messages(board.id, MAX_LOG)
         chars = _log_chars(recent) + sum(len(t["text"]) + 60 for t in tasks if t["state"] != "done")
         if total > MAX_LOG or chars > HANDOFF_CHARS:
-            _handoff(store, board.id, reader, parts, tasks, seen, names, open_items, recent)
+            _handoff(store, board.id, reader, parts, tasks, seen, names, open_items, recent, leads)
             parts.append(f"last_id={last_id}")
             return "\n".join(parts), last_id
 

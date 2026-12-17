@@ -114,7 +114,7 @@ def preview_ids(store, reader: str, msgs) -> set[int]:
         return set()
     board = candidates[0].board_id
     members = store.presence(board)
-    if members.get(reader, {}).get("coordinator_notice") or sum(p["state"] == "active" for p in members.values()) < 3:
+    if members.get(reader, {}).get("coordinator_notice") is not None or sum(p["state"] == "active" for p in members.values()) < 3:
         return set()
     names = mention_names(reader, members) | set(EVERYONE_WORDS)
     if nick := members.get(reader, {}).get("nickname"):
@@ -169,7 +169,7 @@ def wake_requests(store, state, *, waiting=False, after_id: int | None = None) -
 def needs(store, board_id: str, me: str, msgs) -> list:
     """Only deliberate requests for this agent can interrupt it or start an idle turn."""
     names = None
-    approver = None
+    coordinator = None
     ids = {m.id for m in msgs if m.kind in ("approval", "question", "blocker")}
     ids.update(m.reply_to for m in msgs if m.kind == "answer" and m.reply_to and m.delivery == "auto")
     requests = store.request_statuses(board_id, ids)
@@ -184,9 +184,9 @@ def needs(store, board_id: str, me: str, msgs) -> list:
                 urgent.append(message)
             continue
         if message.kind == "approval":
-            if approver is None:
-                approver = me in store.approvers(board_id)
-            if approver:
+            if coordinator is None:
+                coordinator = me in store.coordinators(board_id)
+            if coordinator:
                 urgent.append(message)
             continue
         if message.delivery == "auto" and message.kind == "answer" and message.reply_to:

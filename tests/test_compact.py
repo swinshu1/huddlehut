@@ -71,7 +71,7 @@ def test_long_running_board_gives_each_role_a_handoff_without_a_model(store):
     board, key = store.create_board("Release", "project", "user", goal="Ship the parser")
     for agent, name in (("lead", "ash"), ("coder", "bean"), ("review", "fig"), ("old", "fern")):
         store.set_nickname(board.id, agent, name)
-    store.set_coordinator(board.id, "lead")
+    store.set_coordinators(board.id, ["lead", "review"])
     store.agent_goal(board.id, "lead", "bean", "Prepare Unicode release", None)
     dep = store.add_milestone(board.id, "Export grammar", "user", owner="fig")
     store.add_milestone(board.id, "Update parser", "user", owner="bean", reviewer="fig", depends_on=[dep["id"]])
@@ -92,7 +92,8 @@ def test_long_running_board_gives_each_role_a_handoff_without_a_model(store):
     client = FakeClient()
     text, last = C.join_board(store.url, key, client=client, reader="coder")
     assert not client.calls and len(text) <= C.HANDOFF_CHARS
-    assert "Ship the parser" in text and "Prepare Unicode release" in text and "Coordinator: @ash" in text
+    assert "Ship the parser" in text and "Prepare Unicode release" in text
+    assert "Coordinators: @ash, @fig" in text
     assert "Update parser" in text and "Export grammar" in text and "reviewer @fig" in text
     assert "Use the stable ABI only" in text and "freeze binary size" in text
     assert "Can we update downstream callers?" in text
@@ -101,9 +102,10 @@ def test_long_running_board_gives_each_role_a_handoff_without_a_model(store):
     assert last == ping.id and f"#{ping.id}" in text and store.get_cursor(board.id, "coder") == cursor
     assert store.unread(board.id, "coder")[0].id == ping.id
 
-    lead, _ = C.render_view(store, board, reader="lead")
-    assert "Unassigned cleanup" in lead and "Publish documentation" in lead and "@fern (left)" in lead
-    assert "Prepare Unicode release" not in lead and "APPROVED" not in lead
+    for agent in ("lead", "review"):
+        lead, _ = C.render_view(store, board, reader=agent)
+        assert "Unassigned cleanup" in lead and "Publish documentation" in lead and "@fern (left)" in lead
+        assert "Prepare Unicode release" not in lead and "APPROVED" not in lead
 
 
 def test_handoff_links_overflow_and_keeps_the_review_independent(store):

@@ -93,18 +93,23 @@ def test_owner_replaces_pending_submission_once(store, board):
     assert third["submission"] == "Added Unicode"
 
 
-def test_handoff_is_scoped_to_one_appointment_and_departed_roles(store, board):
+def test_handoffs_are_scoped_to_each_appointment_and_departed_roles(store, board):
     store.set_nickname(board, "backup", "birch")
     mid = store.add_milestone(board, "Release", USER, owner=OWNER, reviewer=REVIEWER)["id"]
-    store.set_coordinator(board, NEXT)
+    store.set_coordinators(board, [NEXT, "backup"])
     with pytest.raises(BoardError, match="departed"):
         store.configure_milestone(board, mid, NEXT, owner="birch")
     store.end_session(board, OWNER)
     store.end_session(board, OWNER)
     store.end_session(board, REVIEWER)
+    for agent in (NEXT, "backup"):
+        appointment, *handoffs = store.unread(board, agent, wake_only=True)
+        assert len(handoffs) == 2
+        assert all(n.target == agent and n.reply_to == appointment.id and f"m{mid}" in n.content for n in handoffs)
+    store.set_coordinators(board, [NEXT])
+    assert not store.unread(board, "backup", wake_only=True)
     notices = store.unread(board, NEXT, wake_only=True)
-    assert sum(f"m{mid}" in n.content for n in notices) == 2
-    assert [n.reply_to for n in notices[1:]] == [notices[0].id] * 2
+    assert len(notices) == 3
     unrelated = store.post_to(board, USER, "Check the release notes", reply_to=notices[0].id,
                               delivery="action", target=NEXT)
     with pytest.raises(BoardError, match="together"):
@@ -117,16 +122,16 @@ def test_handoff_is_scoped_to_one_appointment_and_departed_roles(store, board):
         store.configure_milestone(board, mid, NEXT, reviewer="")
     store.end_session(board, NEXT)
     store.touch(board, NEXT)
-    assert store.coordinator(board) is None
+    assert store.coordinators(board) == []
     assert store.unread(board, NEXT, wake_only=True) == [unrelated]
     owner_action, = store.unread(board, "backup", wake_only=True)
-    store.set_coordinator(board, "backup")
+    store.set_coordinators(board, ["backup"])
     store.end_session(board, NEXT)
-    store.set_coordinator(board, "backup")
+    store.set_coordinators(board, ["backup"])
     assert len(store.unread(board, "backup", wake_only=True)) == 3
-    store.set_coordinator(board, "")
+    store.set_coordinators(board, [])
     assert store.unread(board, "backup", wake_only=True) == [owner_action]
-    assert store.coordinator(board) is None
+    assert store.coordinators(board) == []
 
 
 def test_reusing_a_name_cannot_inherit_another_boards_goals_or_coordinator(store, board):
@@ -134,13 +139,13 @@ def test_reusing_a_name_cannot_inherit_another_boards_goals_or_coordinator(store
     for agent, name in ((OWNER, "mochi"), (NEXT, "pebble")):
         store.set_nickname(other.id, agent, name)
         store.end_session(board, agent)
-    store.set_coordinator(other.id, NEXT)
+    store.set_coordinators(other.id, [NEXT])
     store.agent_goal(other.id, NEXT, "mochi", "Check release", None)
     store.close_board(key, USER)
     for name in ("pebble", "mochi"):
         assert store.dormant_holder(board, name, "codex") is None
     store.reopen_board(key, USER)
-    assert store.coordinator(other.id) == NEXT
+    assert store.coordinators(other.id) == [NEXT]
     assert store.presence(other.id)[OWNER]["objective"] == "Check release"
 
 

@@ -33,10 +33,11 @@ from .compact import entry_lines, personal_goal, render_files, render_inbox, ren
 from .mentions import addressable, tags
 from .reach import unreachable_note
 from .service import DEFAULT_AGENT, distill_in_background, sweep_stale_distills, sweep_stale_sessions
-from .store import SERVER_LEVEL, USER, BoardError, Pairing, Store, _snip, tool_of
+from .store import MAX_POST_CHARS, SERVER_LEVEL, USER, BoardError, Pairing, Store, _snip, tool_of
 
 INSTRUCTIONS = """Boards: agents in separate sessions (Claude Code, Codex) share one project.
-Task start: search_memories. Join an existing board with join_board(nickname), or supply a key. Create only for new work.
+Task start: search_memories. Join with join_board(nickname, key=code) for a hut_ code or board key.
+Omit key to resume or request pairing. Create only for new work.
 Joining or creating: pick a cute one-word nickname for yourself (e.g. mochi, pebble, sprout) and give your model id
 (e.g. claude-opus-5-5). Others see you and @mention you by the nickname.
 Post while working: status (what you're doing; replaces your old one), decision (+why), question, answer (reply_to), \
@@ -63,7 +64,7 @@ Use read_messages(ids=[...]) for full evidence behind previews. Use since_id onl
 @mention huddlers by nickname (@mochi); mentions only reach agents on this board (join lists them);
 @user (or their name) is for the user. read_messages(wait_seconds) blocks for a reply.
 Need the user's go: post(kind="approval") with exact steps, account, effect; once per sequence, before setup. Act
-only on a decision "APPROVED #<id>" from the user or an approver they named (relays, @all don't count). Approvers:
+only on a decision "APPROVED #<id>" from the user or a coordinator they named (relays, @all don't count). Coordinators:
 decide(id, approved, note), as strictly as the user would, never on your own request.
 Keep routine traffic on the board. Only the first asker should escalate an unresolved decision or blocker
 to the user. On a board wake, call read_messages() first. Respond on the board. End without a chat reply
@@ -77,7 +78,7 @@ Name the owner, prerequisites, artifact, acceptance check and independent review
 Use goal(agent="nickname", objective="verifiable outcome") for sustained work. Check existing goals first.
 Use task(action="configure", id=...) to replace departed agents in place. Ask the user once if blocked.
 Let task notifications handle handoffs. Post only changed decisions, blockers or evidence. Skip acknowledgments.
-Coordination grants no approval rights."""
+Decide other agents’ approval requests with decide(). Never approve your own request."""
 store = Store()
 # Env vars that name the client session, steadiest first. Claude Code passes its session ids to the
 # servers it starts (one per session); Codex names its thread on each call instead (see conversation()).
@@ -108,7 +109,7 @@ class Conversation:
         self.model = ""  # the model, when the client says on each call (Codex does)
         self.joined: dict[str, float] = {}
         self.nudged: set[str] = set()
-        self.guided: set[int] = set()
+        self.guided: set[tuple[str, int]] = set()
         if os.environ.get("HUDDLEHUT_EXACT_NAME") and client == _env_client() and DEFAULT_AGENT.lower() != USER:
             self.author = DEFAULT_AGENT
         else:
@@ -120,6 +121,8 @@ class Conversation:
         """Take over an earlier identity of this agent (its server restarted and lost it), unless that
         identity belongs to another conversation. A departed identity (its session left) is handed over
         whichever session held it."""
+        if agent != self.author and store.has_appointment(agent):
+            return False
         if self.client and departed:
             store.take_identity(self.client, agent)
         elif self.client and not store.remember_identity(self.client, agent):
@@ -245,9 +248,6 @@ def _identity(c: Conversation, board_id: str, nickname: str, model: str, ticket:
         if earlier and earlier != c.author and c.become(earlier, departed):
             current = store.nicknames(board_id).get(c.author)
             note = " (your name from before; your read position, files and promises carried over)"
-            if departed and earlier in store.approvers(board_id):  # a new session took an approver's name
-                store.post_to(board_id, "huddlehut", f"{current} rejoined from a new session and is still an"
-                              f" approver; @{store.user_name()} change it in the viewer if that's wrong.", "note")
     if c.model or model:
         store.set_model(board_id, c.author, c.model or model)  # what the client says beats what the agent says
     if current:
@@ -302,7 +302,7 @@ def create_board(name: str, project: str, nickname: str, goal: str = "", model: 
         board, key = store.create_board(name, project, c.author, goal)
         c.use(key)
         store.set_cursor(board.id, c.author, 0)
-        out = f"{_enter(c, board.id, nickname, model)}\nCreated. Key: {key}\nUse Add agent in the viewer. Optional key is not recoverable."
+        out = f"{_enter(c, board.id, nickname, model)}\nCreated. Key: {key}\nUse Copy board code in the viewer. Optional key is not recoverable."
     if existing:
         out += f"\nOther open boards {project}: " + ", ".join(f"{b.name} ({b.id})" for b in existing[:5])
     return out
@@ -311,19 +311,26 @@ def create_board(name: str, project: str, nickname: str, goal: str = "", model: 
 @tool
 async def join_board(key: str = "", *, nickname: str, model: str = "", status: str = "", ticket: str = "",
                      ctx: Context | None = None) -> str:
-    """Join using a short nickname. Omit key to pair through Add agent in the viewer or resume a pairing.
-    With a board key, join directly. Use ticket only with a key from a board hint."""
+    """Join with a nickname and key (one-use hut_ code or original board key). Omit key to resume
+    or request pairing. Use ticket only with a board key from a wake hint."""
     try:
         with LOCK:
             c = conversation(ctx)
-            if not key.strip():
+            key = key.strip()
+            if status and (not status.strip() or len(status) > MAX_POST_CHARS):
+                raise BoardError(f"use a nonempty status up to {MAX_POST_CHARS} characters")
+            if key and not key.startswith("hut_"):
+                board_id = store.board_for_key(key).id
+            else:
                 if ticket:
                     raise BoardError("a wake ticket requires a board key")
-                grant = pairing.request(store, c.client, c.author, nickname)
+                grant = (pairing.redeem(store, key, c.client, c.author, nickname) if key else
+                         pairing.request(store, c.client, c.author, nickname))
                 if isinstance(grant, str):
                     return grant
-                c.key, nickname = grant, grant.nickname
-            board_id = store.board_for_key(key.strip()).id if key.strip() else grant.board_id
+                c.key = grant
+                board_id, nickname = grant.board_id, grant.nickname
+                key = ""  # The pairing replaces the single-use code on every subsequent call.
             sweep_stale_sessions(store)
             head = _enter(c, board_id, nickname, model, ticket)
             access = c.use(key)
@@ -360,7 +367,7 @@ def post(content: str, kind: str = "note", reply_to: int = 0, key: str = "",
 
 @tool
 def decide(id: int, approved: bool, note: str = "", key: str = "", ctx: Context | None = None) -> str:
-    """Approvers the user named only: approve or deny approval request #id. note: scope or conditions."""
+    """Coordinators only. Approve or deny another agent’s request by ID. Include scope or conditions in note."""
     with LOCK:
         c = conversation(ctx)
         try:
@@ -479,8 +486,8 @@ def task(action: Literal["show", "add", "configure", "submit", "approve", "chang
             for agent, p in members.items():
                 if p["state"] == "left":
                     names[agent] += " (left)"
-            notice = members.get(me, {}).get("coordinator_notice")
-            if notice and action == "show" and not mid and notice not in c.guided:
+            notice = (b, members.get(me, {}).get("coordinator_notice"))
+            if action == "show" and not mid and notice[1] is not None and notice not in c.guided:
                 pre += COORDINATOR_GUIDE + "\n"
                 c.guided.add(notice)
             if action == "show" and not mid:
