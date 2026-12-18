@@ -94,6 +94,20 @@ def test_coordinator_assigns_and_reassigns_active_work(served):
             assert "@you" not in await call(s, "read_messages", actors["acorn"])
             assert "@you" in await call(s, "read_messages", actors["maple"])
 
+            # Each decision releases only its own request. The ready owner still has work.
+            for name, ask in (("maple", "Run staging build?"), ("maple", "Archive logs?"), ("fig", "Export report?")):
+                await call(s, "post", actors[name], content=ask, kind="approval")
+                store.set_working(board.id, ids[name], False)
+            build_ask, logs, report = store.open_items(board.id)
+            await check_availability(maple="waiting", fig="waiting")
+            send(url + "/decide", {"id": logs.id, "approved": False})
+            await check_availability(maple="waiting", fig="waiting")
+            assert "ok #" in await call(s, "decide", lead, id=build_ask.id, approved=True)
+            await check_availability(maple="busy", fig="waiting")
+            send(url + "/decide", {"id": report.id, "approved": True})
+            await check_availability(maple="busy", fig="free")
+            assert not board_json(base, board.id)["waiting"]
+
             submit = dict(action="submit", id=mid)
             assert "revision 1" in await call(s, "task", actors["maple"], **submit, evidence="First build")
             store.set_working(board.id, ids["maple"], False)

@@ -696,7 +696,7 @@ def stop(inp: dict, client: str) -> dict | None:
     if board_turn and _has_waiting_card(store, state):
         waiting = True
     elif not inp.get("stop_hook_active"):
-        store.set_waiting(state["board"], state["me"], last if waiting else None)
+        waiting = store.set_waiting(state["board"], state["me"], last if waiting else None)
     out = None if inp.get("stop_hook_active") else _continuation(store, sid, state, waiting)
     store.set_working(state["board"], state["me"], out is not None)
     if out is None and client == "codex":

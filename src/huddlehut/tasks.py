@@ -36,7 +36,7 @@ def _action(task: dict | None) -> tuple | None:
     return target, task["state"], task["revision"]
 
 
-def availability(store, board_id, members, tasks, reachable=None):
+def availability(store, board_id, members, tasks, pending, reachable=None):
     """Only the person with the next step is occupied by a milestone."""
     from .reach import STUCK_AFTER, reach_of
 
@@ -48,7 +48,7 @@ def availability(store, board_id, members, tasks, reachable=None):
             result[agent] = "left"
         elif now - p["seen_at"] > IDLE_AFTER:
             result[agent] = "idle"
-        elif p["waiting"]:
+        elif p["waiting"] or agent in pending:
             result[agent] = "waiting"
         elif p["working"] or p["objective"] or agent in assigned:
             result[agent] = "busy"

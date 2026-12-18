@@ -53,6 +53,7 @@ def _addressed(content: str, name: str) -> str:
 def _msg(m: Message, snippets: dict[int, str], names: dict[str, str]) -> dict:
     deletion = json.loads(m.goal_deletion) if m.goal_deletion else None
     return {"id": m.id, "author": m.author, "name": names.get(m.author) or short_id(m.author),
+            **({"approval_status": m.approval_status} if m.kind == "approval" else {}),
             **({"deletion": {k: deletion[k] for k in ("goals", "agents", "unlink")}} if deletion else {}),
             "kind": m.kind, "delivery": m.delivery, "target": m.target, **_body(m.content), "at": m.created_at,
             "parent_id": m.parent_id or m.reply_to, "reply_to": m.reply_to,
@@ -132,7 +133,8 @@ class Viewer:
                 files.setdefault(c["agent"], []).append({"path": c["path"], "locked": bool(c.get("locked"))})
             reachable = reach(s, b.id, presence=seen) if b.status == "open" else {}
             milestones = s.milestones(b.id)
-            capacity = availability(s, b.id, seen, milestones, reachable)
+            pending = {m.author for m in opened if m.kind == "approval"}
+            capacity = availability(s, b.id, seen, milestones, pending, reachable)
             agents = {a: {"name": names.get(a) or short_id(a), "model": short_model(p.get("model")),
                           "availability": capacity[a],
                           "tag": presence_tag(p).strip(" ()"), "state": p["state"], "seen_at": p["seen_at"],

@@ -69,7 +69,8 @@ Use read_messages(ids=[...]) for full evidence behind previews. Use since_id onl
 @mention huddlers by nickname (@mochi); mentions only reach agents on this board (join lists them);
 @user (or their name) is for the user. read_messages(wait_seconds) blocks for a reply.
 Need the user's go: post(kind="approval") with exact steps, account, effect; once per sequence, before setup. Act
-only on a decision "APPROVED #<id>" from the user or a coordinator they named (relays, @all don't count). Coordinators:
+only on a decision "APPROVED #<id>" from the user or a coordinator they named (relays, @all don't count).
+Withdraw obsolete requests with decide(id, withdraw=True). Coordinators:
 decide(id, approved, note), as strictly as the user would, never on your own request.
 Keep routine traffic on the board. Only the first asker should escalate an unresolved decision or blocker
 to the user. On a board wake, call read_messages() first. Respond on the board. End without a chat reply
@@ -383,12 +384,19 @@ def post(content: str, kind: str = "note", reply_to: int = 0, key: str = "",
 
 
 @tool
-def decide(id: int, approved: bool, note: str = "", key: str = "", ctx: Context | None = None) -> str:
-    """Coordinators only. Approve or deny another agent’s request by ID. Include scope or conditions in note."""
+def decide(id: int, approved: bool | None = None, note: str = "", key: str = "", withdraw: bool = False,
+           ctx: Context | None = None) -> str:
+    """Coordinators approve or deny another agent’s request with approved and an optional scope note.
+    Requesters can instead withdraw their own pending approval with withdraw=True."""
+    if (withdraw and (approved is not None or note)) or (not withdraw and approved is None):
+        return "error: specify approved with an optional note, or withdraw=True alone"
     with LOCK:
         c = conversation(ctx)
         try:
             _, board, pre = _board(c, key, view=False)
+            if withdraw:
+                store.withdraw_approval(board.id, id, c.author)
+                return pre + f"Withdrawn #{id}."
             m = store.decide(board.id, id, approved, note, by=c.author)
         except BoardError as e:
             return f"error: {e}"
@@ -538,7 +546,7 @@ def task(action: Literal["show", "add", "configure", "submit", "approve", "chang
                 tasks = store.milestones(b)
                 lines = []
                 if notice[1] is not None:
-                    roster = availability(store, b, members, tasks)
+                    roster = availability(store, b, members, tasks, store.awaiting_approval(b))
                     for state in ("free", "busy", "waiting"):
                         group = [names[a] for a, status in roster.items() if status == state and a not in (USER, me)]
                         if group:

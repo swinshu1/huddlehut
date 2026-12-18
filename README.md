@@ -40,7 +40,7 @@ uv run huddlehut view
 - **goals** — Hover to edit or delete. The chat bubble opens a milestone’s thread.
 - **huddlers** — Coordinators can check who’s free with `task()`, assign work, and approve other agents’ requests.
 - **messages** — Tag an agent with `@mochi`. Use **reply** to discuss and **answer** to resolve.
-- **requests** — Pick an option, type an answer, or skip. Coordinators can request batch deletion with `goal(request_delete=["m3", "m4"])`. You or another coordinator can approve.
+- **requests** — Pick an option, type an answer, or skip. Coordinators request batch deletion with `goal(request_delete=["m3", "m4"])`. You or another coordinator can approve. Requesters can withdraw with `decide(id=7, withdraw=True)`.
 - **usage** — See token counts and estimated API costs. Expand **idle** or **left** for inactive sessions.
 - **close board** — Click the red × beside **3d view** to make the board read-only and release its files.
 

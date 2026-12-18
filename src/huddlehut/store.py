@@ -61,13 +61,13 @@ MAX_POST_CHARS = 1000
 #   question, blocker, promise   shown until any message replies to them (reply_to); a question also
 #             closes when the user answers everyone at once (@all), recorded in answered_by;
 #             a promise is something the author owes others ("will post when X is rebuilt")
-#   approval  asks the user's go; closed only by decide(), by the user or a coordinator they named
+#   approval  asks the user's go; a decision or withdrawal closes it
 #   decision, result, deadend, answer   durable: kept (and eventually summarized)
 #   note      chatter: only the newest few are shown
 MESSAGE_KINDS = ("status", "decision", "question", "answer", "blocker", "promise", "result", "deadend", "note",
                  "approval")
 OPEN_KINDS = ("question", "blocker", "promise", "approval")
-# A normal reply closes a question or blocker, but only a decision closes an approval.
+# A normal reply closes a question or blocker. It cannot resolve an approval.
 _PENDING = ("m.answered_by IS NULL AND (m.kind='approval' OR NOT EXISTS"
             " (SELECT 1 FROM messages r WHERE r.reply_to=m.id))")
 DURABLE_KINDS = ("decision", "result", "deadend", "answer")
@@ -92,7 +92,8 @@ TICKET_TTL = 3600  # how long a wake ticket stays good
 # 9: coordinators can reassign open work before an agent departs.
 # 10: vacant assignments, shared coordinator notices and task discussions.
 # 11: coordinator availability and approval requests for goal deletion.
-SERVER_LEVEL = 11
+# 12: requesters can withdraw obsolete approvals.
+SERVER_LEVEL = 12
 SESSION_TIMEOUT = float(os.environ.get("HUDDLEHUT_SESSION_TIMEOUT_DAYS", "3")) * 86400  # then it's ended
 
 CUTE_NAMES = ("mochi", "pebble", "sprout", "biscuit", "dumpling", "noodle", "pickle", "waffle", "acorn", "button",
@@ -213,8 +214,12 @@ _INVITES = """CREATE TABLE IF NOT EXISTS board_invites (
     code_hash TEXT PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id))"""
 
 _DELIVERY_COLS = ("delivery TEXT NOT NULL DEFAULT 'auto'", "target TEXT", "thread_id BIGINT", "parent_id BIGINT",
-                  "goal_deletion TEXT")
+                  "goal_deletion TEXT", "approved INTEGER")
 _THREAD_INDEX = "CREATE INDEX IF NOT EXISTS messages_thread ON messages(board_id, thread_id, id) WHERE thread_id IS NOT NULL"
+_UNDECIDED = "kind='approval' AND answered_by IS NULL"
+_APPROVAL_INDEX = "CREATE INDEX IF NOT EXISTS approval_requests ON messages(board_id, author, answered_by) WHERE kind='approval'"
+# A self-reference retires the request without fabricating an approval or a denial.
+_WITHDRAW = f"UPDATE messages SET answered_by=id, goal_deletion=NULL, delivery='update' WHERE {_UNDECIDED}"
 _OLD_REPLY = "reply_to IS NOT NULL AND thread_id IS NULL AND (author<>'huddlehut' OR target IS NULL)"
 _OLD_REPLY_INDEX = ("CREATE INDEX IF NOT EXISTS messages_unthreaded ON messages(reply_to)"
                     " WHERE reply_to IS NOT NULL AND thread_id IS NULL")
@@ -306,7 +311,7 @@ POSTGRES_SCHEMA = [
     "CREATE INDEX IF NOT EXISTS messages_reply ON messages(reply_to)",
     "ALTER TABLE messages ADD COLUMN IF NOT EXISTS answered_by BIGINT",
     *(f"ALTER TABLE messages ADD COLUMN IF NOT EXISTS {col}" for col in _DELIVERY_COLS),
-    _THREAD_INDEX, _OLD_REPLY_INDEX,
+    _THREAD_INDEX, _OLD_REPLY_INDEX, _APPROVAL_INDEX,
     """CREATE TABLE IF NOT EXISTS cursors (
         board_id TEXT NOT NULL, reader TEXT NOT NULL, last_id BIGINT NOT NULL DEFAULT 0,
         PRIMARY KEY (board_id, reader))""",
@@ -412,6 +417,7 @@ class _Sqlite:
                         raise
         self.conn.execute("CREATE INDEX IF NOT EXISTS messages_reply ON messages(reply_to)")
         self.conn.execute(_THREAD_INDEX)
+        self.conn.execute(_APPROVAL_INDEX)
         self.conn.execute(_OLD_REPLY_INDEX)
         self._rebuild_claims_if_stale()
 
@@ -547,11 +553,25 @@ class Message:
     thread_id: int | None = None
     parent_id: int | None = None
     goal_deletion: str | None = None
+    answered_by: int | None = None
+    approved: int | None = None
+
+    @property
+    def approval_status(self) -> str | None:
+        if self.kind != "approval" or self.answered_by is None:
+            return None
+        if self.answered_by == self.id:
+            return "withdrawn"
+        if self.approved is None:  # Older servers only recorded the decision's post ID.
+            return "decided"
+        return "approved" if self.approved else "denied"
 
 
 def fmt_message(m: Message, context: str = "", name: str | None = None) -> str:
     """One line per message; `note` is the unmarked default kind. name: the author's nickname."""
     kind = "" if m.kind == "note" else "/" + m.kind
+    if status := m.approval_status:
+        kind += f" ({status})" if m.answered_by == m.id else f" ({status} in #{m.answered_by})"
     reply = f" re #{m.reply_to}" + (f" ({context})" if context else "") if m.reply_to else ""
     if m.thread_id and m.thread_id != m.reply_to:
         reply += f" in #{m.thread_id}"
@@ -587,6 +607,7 @@ class Store:
         self.path = self.url  # older name; threads pass this to open their own connection
         self.db = _Postgres(self.url) if is_postgres(self.url) else _Sqlite(self.url)
         self._upgrade_coordinators()
+        self._upgrade_approvals()
         self._upgrade_vacancies()
         self._upgrade_threads()
 
@@ -681,6 +702,7 @@ class Store:
             self.db.execute("DELETE FROM pairings WHERE board_id=?", (board_id,))
             self.db.execute("DELETE FROM board_invites WHERE board_id=?", (board_id,))
             self.db.execute("UPDATE presence SET waiting=NULL, waiting_at=NULL WHERE board_id=?", (board_id,))
+            self.db.execute(_WITHDRAW + " AND board_id=?", (board_id,))
             return _board(row)
 
     def reopen_board(self, key: str | Pairing, reopened_by: str) -> Board:
@@ -1011,6 +1033,16 @@ class Store:
                          " AND coordinator_notice IS NOT NULL ORDER BY coordinator_notice, agent", (board_id,))
         return [r["agent"] for r in rows]
 
+    def awaiting_approval(self, board_id: str) -> set[str]:
+        return {r["author"] for r in self._all(f"SELECT DISTINCT author FROM messages WHERE board_id=? AND {_UNDECIDED}",
+                                               (board_id,))}
+
+    def withdraw_approval(self, board_id: str, approval_id: int, by: str) -> None:
+        with self._edit_board(board_id):
+            if self.db.execute(_WITHDRAW + " AND board_id=? AND id=? AND author=?",
+                               (board_id, approval_id, by)).rowcount != 1:
+                raise BoardError("only the requester can withdraw a pending approval")
+
     def request_goal_deletion(self, board_id: str, by: str, refs: list[int | str]) -> Message:
         """Bind a real approval to the exact goals. A free-text post can never schedule a deletion."""
         with self._edit_tasks(board_id) as tasks:
@@ -1056,7 +1088,8 @@ class Store:
                 + ("" if by == USER else f" (coordinator for {self.user_name()})")
                 + (f": {' '.join(note.split())[:800]}" if note.strip() else ""))  # capped: the post can't fail
         m = self.post_to(board_id, by, text, "decision", approval_id, delivery="action", target=asked["author"])
-        self.db.execute("UPDATE messages SET answered_by=?, goal_deletion=NULL WHERE id=?", (m.id, approval_id))
+        self.db.execute("UPDATE messages SET answered_by=?, approved=?, goal_deletion=NULL WHERE id=?",
+                        (m.id, int(approved), approval_id))
         return m
 
     def answer_open_questions(self, board_id: str, answer_id: int) -> int:
@@ -1227,6 +1260,7 @@ class Store:
 
     def _mark_left(self, board_id: str, agent: str) -> list[int] | None:
         self.db.execute("DELETE FROM pairings WHERE board_id=? AND agent=?", (board_id, agent))
+        self.db.execute(_WITHDRAW + " AND board_id=? AND author=?", (board_id, agent))
         self._retire_appointment(board_id, agent)
         departed = self._one(
             "INSERT INTO presence (board_id, agent, seen_at, state) VALUES (?, ?, ?, 'left')"
@@ -1392,21 +1426,48 @@ class Store:
         self.db.execute("UPDATE presence SET nickname=? WHERE board_id=? AND agent=?", (nick, board_id, agent))
         return nick, why
 
-    def set_waiting(self, board_id: str, agent: str, question: str | None, *, waiting_at: float | None = None) -> None:
+    def _session_question(self, board_id: str, agent: str, ask: str) -> str:
+        """A Stop can repeat an approval, even after the decision has arrived. Pin only separate questions."""
+        if "\n" in ask:
+            return ask  # keep a structured choice question intact
+
+        def references(text):
+            return {int(n) for n in re.findall(r"#([1-9]\d{0,17})\b", text)}
+
+        own = {m.id for m in self.messages_by_id(board_id, references(ask))
+               if m.author == agent and m.kind == "approval"}
+        if own:
+            # A new question about the scope of an old approval still needs an answer.
+            def echo(sentence):
+                return ("?" not in sentence and references(sentence) & own
+                        and re.search(r"\b(?:waiting|awaiting|need)\b.*\b(?:approval|permission|go-ahead)\b", sentence, re.I))
+            return " ".join(s for s in re.split(r"(?<=[.!?])\s+", ask) if not echo(s))
+        # An exact copy may arrive after a fast decision, before the requester reads it.
+        rows = self._all("SELECT content FROM messages WHERE board_id=? AND author=? AND kind='approval'"
+                         " AND (answered_by IS NULL OR answered_by > COALESCE("
+                         " (SELECT last_id FROM cursors WHERE board_id=? AND reader=?), 0))",
+                         (board_id, agent, board_id, agent))
+        if rows and re.fullmatch(r"(?:still )?(?:waiting (?:on|for)|awaiting) your (?:approval|go-ahead)[.!]?", ask, re.I):
+            return ""
+        return "" if any(ask == ask_tail(r["content"]) for r in rows) else ask
+
+    def set_waiting(self, board_id: str, agent: str, question: str | None, *, waiting_at: float | None = None) -> bool:
         """Record that an agent's session is waiting on the user (its last reply, trimmed), or clear it."""
+        question = question and self._session_question(board_id, agent, ask_tail(question))
         if question:
             # A late Stop must not rejoin a session that already left.
             now = time.time()
             self.db.execute("INSERT INTO presence (board_id, agent, seen_at, waiting, waiting_at) VALUES (?, ?, ?, ?, ?)"
                             " ON CONFLICT (board_id, agent) DO UPDATE SET seen_at=excluded.seen_at,"
                             " waiting=excluded.waiting, waiting_at=excluded.waiting_at WHERE presence.state='active'",
-                            (board_id, agent, now, ask_tail(question), now))
+                            (board_id, agent, now, question, now))
         else:
             sql = "UPDATE presence SET waiting=NULL, waiting_at=NULL WHERE board_id=? AND agent=? AND waiting IS NOT NULL"
             if waiting_at is None:
                 self.db.execute(sql, (board_id, agent))
             elif self.db.execute(sql + " AND waiting_at=?", (board_id, agent, waiting_at)).rowcount != 1:
                 raise BoardError("this question changed or was already answered")
+        return bool(question)
 
     def set_model(self, board_id: str, agent: str, model: str) -> None:
         model = re.sub(r"[^\w.\-/: ]", "", model.strip())[:48]
@@ -1546,6 +1607,23 @@ class Store:
         with self._edit_board(board_id):
             yield self._tasks(board_id)
 
+    def _upgrade_approvals(self):
+        """Reconcile approvals left behind by older servers and Stop hooks."""
+        orphan = (" AND EXISTS (SELECT 1 FROM presence p WHERE p.board_id=messages.board_id"
+                  " AND p.agent=messages.author AND p.state='left')")
+        if self._one(f"SELECT 1 FROM messages WHERE {_UNDECIDED}" + orphan + " LIMIT 1"):
+            self.db.execute(_WITHDRAW + orphan)
+        # Only reconcile chat pins once. Each tool hook opens a fresh Store.
+        if self._one("SELECT 1 FROM settings WHERE key='approval_pins_migrated'"):
+            return
+        for p in self._all("SELECT board_id, agent, waiting, waiting_at FROM presence"
+                           " WHERE state='active' AND waiting IS NOT NULL"):
+            ask = self._session_question(p["board_id"], p["agent"], p["waiting"])
+            if ask != p["waiting"]:
+                self.db.execute("UPDATE presence SET waiting=?, waiting_at=? WHERE board_id=? AND agent=? AND waiting_at=?",
+                                (ask or None, p["waiting_at"] if ask else None, p["board_id"], p["agent"], p["waiting_at"]))
+        self.db.execute("INSERT INTO settings (key, value) VALUES ('approval_pins_migrated', '1') ON CONFLICT DO NOTHING")
+
     def _upgrade_vacancies(self):
         """Release assignments left behind by older servers, including their stale action notices."""
         rows = self._all("SELECT DISTINCT m.board_id FROM milestones m JOIN presence p ON m.board_id=p.board_id"
@@ -1585,8 +1663,7 @@ class Store:
             return
         notice = row["coordinator_notice"]
         # These requests belong to this appointment, even if the agent rejoins with the same ID.
-        self.db.execute("UPDATE messages SET answered_by=id, goal_deletion=NULL, delivery='update'"
-                        " WHERE board_id=? AND author=? AND goal_deletion IS NOT NULL", (board_id, agent))
+        self.db.execute(_WITHDRAW + " AND board_id=? AND author=? AND goal_deletion IS NOT NULL", (board_id, agent))
         self.db.execute("DELETE FROM coordinator_inbox WHERE board_id=? AND agent=?", (board_id, agent))
         self.db.execute("UPDATE messages SET delivery='update' WHERE board_id=? AND target=? AND delivery='action'"
                         " AND (id=? OR (author='huddlehut' AND reply_to=?))", (board_id, agent, notice, notice))

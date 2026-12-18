@@ -624,7 +624,7 @@ function side(route) {
 const replyCount = n => `${n} ${n === 1 ? "reply" : "replies"}`;
 const postText = m => `<div class="text${m.content_html ? " markdown" : ""}">${postBody(m)}</div>`;
 const stamp = m => `${who(m.author, m.name)}<time title="post #${m.id}">${clock(m.at)}</time>
-  ${m.open ? '<span class="dot" title="open request"></span>' : ""}${POST_LABEL[m.kind] || ""}`;
+  ${m.open ? '<span class="dot" title="open request in thread"></span>' : ""}${m.approval_status || POST_LABEL[m.kind] || ""}`;
 
 function logList(d) {
   const list = [...d.stream].reverse();

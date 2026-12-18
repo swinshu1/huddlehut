@@ -98,6 +98,36 @@ def test_coordinator_reappointment_does_not_restore_a_deletion_request(store, bo
     assert store.request_goal_deletion(b.id, lead, [mid]).id != request.id
 
 
+def test_upgrade_removes_only_the_matching_approval_pin(store, board):
+    b, _, ask = board
+    store.db.execute("DELETE FROM settings WHERE key='approval_pins_migrated'")
+    store.db.execute("UPDATE presence SET waiting=?, waiting_at=1 WHERE board_id=? AND agent=?",
+                     (f"Waiting for your approval on #{ask.id}.", b.id, ask.author))
+    store.set_waiting(b.id, "codex-bbbb", f"Should I review #{ask.id}?")
+    store.decide(b.id, ask.id, False)
+    view = Viewer(Store(store.url)).board(b.id)
+    assert [w["author"] for w in view["waiting"]] == ["codex-bbbb"]
+    assert view["stream"][0]["approval_status"] == "denied"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_departure_retires_only_the_requesters_pending_approvals(store, board, legacy):
+    b, key, ask = board
+    other = store.post(key, "codex-bbbb", "Export report?", "approval")
+    decided = store.post(key, ask.author, "Run checks?", "approval")
+    verdict = store.decide(b.id, decided.id, True)
+    if legacy:  # Older clients marked the session left without retiring its requests.
+        store.db.execute("UPDATE presence SET state='left' WHERE board_id=? AND agent=?", (b.id, ask.author))
+        store = Store(store.url)
+    else:
+        store.end_session(b.id, ask.author)
+    assert store.open_items(b.id) == [other] and not verdicts(store, b, ask)
+    assert store.get_message(ask.id).approval_status == "withdrawn"
+    assert store.get_message(decided.id).answered_by == verdict.id
+    with pytest.raises(BoardError, match="already decided"):
+        store.decide(b.id, ask.id, True)
+
+
 def test_only_one_concurrent_decision_wins(store, board):
     b, _, ask = board
     store.set_coordinators(b.id, ["codex-bbbb", "codex-cccc"])
@@ -177,6 +207,12 @@ def test_active_coordinator_restarts_but_nickname_reuse_does_not_grant_approval(
             await s.initialize()
             assert f"you={me}]" in await _call(s, "join_board", key=key, nickname="button3")
             assert "never their own" in await _call(s, "decide", id=1, approved=True)
+            assert "requester" in await _call(s, "decide", id=ask.id, withdraw=True)
+            assert "error:" in await _call(s, "decide", id=1, approved=True, withdraw=True)
+            assert "Withdrawn #1" in await _call(s, "decide", id=1, withdraw=True)
+            assert st.open_items(b.id) == [ask] and not verdicts(st, b, st.get_message(1))
+            with pytest.raises(BoardError, match="already decided"):
+                st.decide(b.id, 1, True)
             assert (await _call(s, "decide", id=ask.id, approved=True)).startswith("ok #")
         st.end_session(b.id, me)
         assert st.coordinators(b.id) == []
