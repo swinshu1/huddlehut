@@ -258,9 +258,6 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 }
 .usage-tags > span { font-size: 11px; padding-inline: 6px; }
 .dim { color: var(--muted); }
-.clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-.more { color: var(--muted); font-size: 13px; margin-top: 2px; }
-.more:hover { color: var(--fg); }
 .path { font: 13px/1.5 ui-monospace, "SF Mono", Menlo, monospace; }
 .lock { font-size: 12px; color: var(--muted); margin-left: 6px; }
 .attn::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--attn); margin-right: 8px; vertical-align: 2px; }
@@ -320,14 +317,41 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 .coordinators .roster { margin-top: 6px; }
 .coordinators label { display: flex; gap: 5px; align-items: center; min-height: 26px; cursor: pointer; }
 .coordinators input { margin: 0; accent-color: var(--fg); }
-.waiting { list-style: none; margin: 32px 0 0; padding: 0; }
-.waiting > li { display: grid; grid-template-columns: minmax(6.5em, max-content) minmax(0, 1fr) auto; gap: 14px; padding: 12px 14px;
-  margin-bottom: 8px; border-radius: 12px; background: color-mix(in srgb, var(--attn) 10%, transparent); }
-.waiting .label { font-size: 12.5px; color: var(--attn); padding: 0; margin: 0 0 2px; }  /* not the sidebar .label */
-.waiting .who { align-self: start; justify-self: start; }
-.waiting time { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
-.waiting .answer { display: flex; gap: 8px; margin-top: 8px; }
-.waiting .answer input { flex: 1; min-width: 0; }
+.waiting { margin-top: 24px; container-type: inline-size; --sub: color-mix(in srgb, var(--fg) 65%, var(--bg)); }
+.request-head, .request-foot, .request-nav, .request-field { display: flex; align-items: center; gap: 8px; }
+.request-head { margin: 0 0 10px 4px; font-size: 12.5px; color: var(--muted); }
+.request-head .who { min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+@container (max-width: 340px) { .request-head time { display: none; } }
+.request-head button { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; color: light-dark(#975500, #ffb647); }
+.request-head button::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: currentColor;
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 3px currentColor; margin-inline: 3px; }
+.request-head button span, .recommend { font-weight: 550; padding: 2px 8px; border-radius: var(--button-radius);
+  background: color-mix(in srgb, currentColor 11%, transparent); }
+.request-head button:hover span { background: color-mix(in srgb, currentColor 18%, transparent); }
+.request-card { padding: 6px; border-radius: 17px; line-height: 1.45; background: light-dark(#fafafa, #2e2e30);
+  border: 1px solid color-mix(in srgb, var(--fg) 12%, transparent); }
+.request-card .text { margin: 7px 10px 12px; }
+.choice, .request-field { padding: 9px 10px; border-radius: 12px; }
+.choice { display: flex; align-items: flex-start; gap: 11px; width: 100%; text-align: left; overflow-wrap: anywhere; }
+.choice:is(:hover, :focus-visible), .request-field:focus-within,
+.request-card:not(:has(.choice:hover, :focus-within)) .choice:has(.recommend) { background: color-mix(in srgb, var(--fg) 9%, transparent); }
+.choice-key { flex: none; display: grid; place-items: center; width: 28px; height: 28px; font-size: 13px; border-radius: 8px;
+  background: color-mix(in srgb, var(--fg) 7%, transparent); color: var(--sub); }
+.choice-copy { align-self: center; min-width: 0; }
+.choice-detail { display: block; font-size: 13.5px; margin-top: 2px; color: var(--sub); }
+.recommend { display: inline-block; margin-left: 7px; vertical-align: 1px; font-size: 11.5px; color: light-dark(#1761aa, #77b7ff); }
+.request-field { gap: 11px; cursor: text; }
+.request-field input { min-width: 0; flex: 1; color: inherit; font: inherit; border: 0; background: transparent; padding: 3px 0; }
+.request-field input:focus { outline: none; }
+.request-field input::placeholder { color: var(--sub); }
+.request-field input:placeholder-shown + button { visibility: hidden; }
+.request-foot { margin: 4px 4px 0; gap: 2px; font-size: 13px; color: var(--sub); flex-wrap: wrap; }
+.request-nav { margin-right: auto; gap: 2px; }
+.request-foot button { padding: 5px 7px; border-radius: var(--button-radius); }
+.request-foot button:hover { background: color-mix(in srgb, var(--fg) 7%, transparent); }
+.request-foot [data-request="skip"] { color: var(--fg); }
+.request-nav .chevron { display: block; width: 16px; height: 16px; transform: rotate(90deg); }
+.request-nav button:last-child .chevron { transform: rotate(-90deg); }
 .stream { margin-top: 24px; }
 .topic-head, .post-head, .thread-link, .comment-action, .branch-toggle { display: flex; align-items: center; gap: 7px; }
 .topic-head { flex-wrap: wrap; gap: 8px; font-size: 13px; margin-bottom: 6px; }
@@ -434,7 +458,7 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 @media (max-width: 760px) {
   .app { grid-template-columns: minmax(0, 1fr); }
   .side { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 16px 12px; }
-  .rows > li, .waiting > li { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .rows > li { grid-template-columns: minmax(0, 1fr); gap: 0; }
 }
 </style>
 </head>
@@ -543,7 +567,7 @@ let me = "user", meDraft = null, meError = "";  // your name, shown instead of "
 // Keep edits local to the board, including during a poll or navigation.
 const boardDrafts = new Map();
 function drafts(id = cur.board.id) {
-  if (!boardDrafts.has(id)) boardDrafts.set(id, {goal: null, text: "", panel: null, messages: {}, coordinators: null});
+  if (!boardDrafts.has(id)) boardDrafts.set(id, {goal: null, text: "", panel: null, messages: {}, replies: {}, coordinators: null});
   return boardDrafts.get(id);
 }
 function messageDraft() {
@@ -551,16 +575,7 @@ function messageDraft() {
   const key = replying || (topic?.task ? "m" + topic.task : topic?.id || "board");
   return drafts().messages[key] ??= {say: "", delivery: "auto"};
 }
-const replyDrafts = {};  // post id -> your unsent answer or approval note
 let showAway = false;
-const open = new Set();
-
-function long(post, key) {
-  const cls = post.content_html ? "text markdown" : "text";
-  const body = postBody(post);
-  if (post.content.length < 240 || open.has(key)) return `<div class="${cls}">${body}</div>`;
-  return `<div class="${cls} clamp">${body}</div><button class="more" data-open="${esc(key)}">more</button>`;
-}
 
 function renderMe() {  // drawn on its own, so the 4-second refresh never wipes a name being typed
   $("#me").innerHTML = meDraft === null
@@ -1007,6 +1022,88 @@ async function refreshUsage() {
   if (panel === usage && panel.html !== html) { panel.html = html; showUsage(); }
 }
 
+// Use the request identity, not its position. A poll may insert a new question while you're typing.
+const requestKey = w => w.id ? String(w.id) : `s:${w.author}:${w.at}`;
+
+function requestCard(items, busy) {
+  const error = actionError && errAt === "request" ? `<div class="err" role="alert">${esc(actionError)}</div>` : "";
+  if (!items.length) return error;
+  const state = drafts(), n = items.length;
+  if (state.skipped && state.skipped !== requestKey(items[0])) {
+    state.request = requestKey(items[0]);
+    state.skipped = null;
+  }
+  const pos = Math.max(0, items.findIndex(w => requestKey(w) === state.request));
+  const w = items[pos], key = requestKey(w), approval = w.source === "approval";
+  state.request = key;
+  const hidden = !!state.skipped;
+  const title = approval ? "needs your approval" : "needs your input";
+  const prompt = w.prompt || w;
+  const choices = approval ? [{label: "approve"}, {label: "deny"}] : w.choices || [];
+  const letter = i => `<span class="choice-key" aria-hidden="true">${String.fromCharCode(65 + i)}</span>`;
+  const options = choices.map((c, i) => {
+    const action = approval ? c.label : i;
+    return `<button class="choice" id="option-${esc(key)}-${i}" data-request="${action}"${busy}>${letter(i)}
+      <span class="choice-copy">${esc(c.label)}${c.recommended ? '<span class="recommend">recommended</span>' : ""}
+      ${c.detail ? `<span class="choice-detail">${esc(c.detail)}</span>` : ""}</span></button>`;
+  }).join("");
+  const hint = approval ? "add a note (optional)" : choices.length ? "something else" : "answer " + w.name;
+  return `<section class="waiting" aria-label="pending requests">
+    <div class="request-head">
+      <button id="request-toggle" data-request="toggle" aria-expanded="${!hidden}" aria-controls="request-card">
+        <span>${title}${hidden && n > 1 ? " · " + n : ""}</span></button>
+      ${who(w.author, w.name)}<time>${w.at ? clock(w.at) : ""}</time>
+    </div>
+    <div class="request-card" id="request-card"${hidden ? " hidden" : ""}>
+      <div class="text${prompt.content_html ? " markdown" : ""}" aria-live="polite">${postBody(prompt)}</div>
+      ${options}
+      <div class="request-field">${w.choices ? letter(choices.length) : ""}
+        <input id="reply-${esc(key)}" data-reply-input="${esc(key)}" value="${esc(state.replies[key])}" autocomplete="off"
+          maxlength="${approval ? 800 : w.source === "board" ? 1000 : 900}" placeholder="${esc(hint)}" aria-label="${esc(hint)}"${busy}>
+        ${approval ? "" : `<button class="btn primary" data-request="answer"${busy}>answer</button>`}
+      </div>
+      <div class="request-foot">
+        <div class="request-nav">${n > 1 ? `<button id="request-prev" data-request="prev" aria-label="previous request">${chevron}</button>
+          ${pos + 1} of ${n}<button id="request-next" data-request="next" aria-label="next request">${chevron}</button>` : ""}</div>
+        ${approval ? "" : `<button data-request="done" title="already answered elsewhere"${busy}>mark answered</button>`}
+        <button id="request-skip" data-request="skip" title="leave this request open">skip</button>
+      </div>
+    </div>${error}</section>`;
+}
+
+function handleRequest(action) {
+  if (working || !cur || cur.board.id !== route().board) return;
+  const state = drafts(), key = state.request, items = cur.waiting;
+  const pos = items.findIndex(w => requestKey(w) === key);
+  if (pos < 0) return;
+  if (["prev", "next", "skip", "toggle"].includes(action)) {
+    if (errAt === "request") actionError = "";
+    const n = items.length;
+    if (action === "toggle" || (action === "skip" && pos === n - 1)) {
+      state.skipped = state.skipped ? null : requestKey(items[0]);
+    } else {
+      state.request = requestKey(items[(pos + (action === "prev" ? -1 : 1) + n) % n]);
+    }
+    showMain(board(cur));
+    if ($("#request-card").hidden) $("#request-toggle").focus({preventScroll: true});
+    return;
+  }
+  const w = items[pos], draft = state.replies[key] || "", api = `/api/boards/${cur.board.id}`;
+  const submit = (path, body) => act(api + path, body, () => { delete state.replies[key]; }, "request");
+  if (w.source === "approval") {
+    if (action === "approve" || action === "deny")
+      submit("/decide", {id: w.id, approved: action === "approve", note: draft});
+    return;
+  }
+  const done = action === "done";
+  const content = done ? "" : action === "answer" ? draft : w.choices?.[action]?.label;
+  if (!done && !content?.trim()) return;
+  if (w.source === "session")
+    submit(`/agents/${encodeURIComponent(w.author)}/answer`, {content, waiting_at: w.at});
+  else
+    submit("/post", {content: done ? "marked answered" : content, reply_to: w.id, delivery: done ? "fyi" : "auto"});
+}
+
 function board(d) {
   const b = d.board;
   cur = d;
@@ -1038,15 +1135,6 @@ function board(d) {
     return `<span class="agent" title="${esc(id + (files ? "\nfiles:\n" + files : ""))}">${pill}${sub ? `<span class="sub">${esc(sub)}</span>` : ""}${warn}${old}${end}</span>`;
   }).join("");
   const logo = document.querySelector(".brand svg").outerHTML;
-  const waiting = d.waiting.length ? `<ul class="waiting">${d.waiting.map(w => `<li>${who(w.author, w.name)}
-      <div><div class="label">${w.source === "session" ? "waiting on you" : w.source === "approval" ? "needs your approval" : "asks you"}</div>${long(w, "w" + w.author + (w.id || ""))}${
-        w.source === "approval" && b.status === "open" ? `<div class="answer"><input id="reply-${w.id}" data-reply-input="${w.id}" data-approval="1" value="${esc(replyDrafts[w.id] || "")}" maxlength="900" autocomplete="off"
-          placeholder="note for ${esc(w.name)} (optional)" aria-label="note for ${esc(w.name)}"><button class="btn primary" data-decide="1" data-id="${w.id}">approve</button><button class="btn" data-decide="0" data-id="${w.id}">deny</button></div>` :
-        w.source === "session" && b.status === "open" ? `<div class="answer"><input id="reply-s-${esc(w.author)}" data-reply-input="s:${esc(w.author)}" value="${esc(replyDrafts["s:" + w.author] || "")}" maxlength="900" autocomplete="off"
-          placeholder="answer ${esc(w.name)}" aria-label="answer ${esc(w.name)}"><button class="btn primary" data-sanswer="${esc(w.author)}"${working ? " disabled" : ""}>answer</button><button class="btn" data-sdone="${esc(w.author)}" title="already answered elsewhere or no longer needed: stop showing it"${working ? " disabled" : ""}>mark answered</button></div>` :
-        w.source === "board" && w.id && b.status === "open" ? `<div class="answer"><input id="reply-${w.id}" data-reply-input="${w.id}" value="${esc(replyDrafts[w.id] || "")}" maxlength="1000" autocomplete="off"
-          placeholder="answer ${esc(w.name)}" aria-label="answer ${esc(w.name)}"><button class="btn primary" data-reply="${w.id}"${working ? " disabled" : ""}>answer</button><button class="btn" data-done="${w.id}" title="already answered elsewhere or no longer needed: stop showing it"${working ? " disabled" : ""}>mark answered</button></div>` : ""}</div>
-      <time>${w.at ? clock(w.at) : ""}</time></li>`).join("")}</ul>` : "";
   const older = !d.topic && d.older ? `<p class="dim">${d.older} earlier posts outside this view.</p>` : "";
   const lessons = d.lessons ? `<p class="dim"><a href="#/memory">${d.lessons} lesson${d.lessons === 1 ? "" : "s"} saved from this board</a></p>` : "";
   const outcome = b.status !== "open" && b.outcome ? `<p class="goal dim">outcome: ${esc(b.outcome)}</p>` : "";
@@ -1096,7 +1184,7 @@ function board(d) {
       <div class="roster" id="roster">${roster || '<span class="sub">nobody active right now</span>'}</div>
       ${coordinators(d)}</div>` : ""}${endPanel}
     <div popover id="update-agent">this agent is running an older version of huddle hut. restart its session to update. for codex, quit and reopen the app.</div>
-    ${waiting}${d.topic ? "" : compose}
+    ${requestCard(d.waiting, busy)}${d.topic ? "" : compose}
     <div class="stream">${stream}${d.topic ? "" : older + lessons}</div>`;
 }
 
@@ -1162,7 +1250,7 @@ async function render(force = false) {
 
 function showMain(html) {
   const active = document.activeElement;
-  const focused = active?.matches("#main :is(input, textarea, select, .board-head button, .roster-actions button, .goal-summary, #edit-goal, #usage summary, #usage button, .coordinators button)") ? active.id : "";
+  const focused = active?.matches("#main :is(input, textarea, select, .board-head button, .waiting button, .roster-actions button, .goal-summary, #edit-goal, #usage summary, #usage button, .coordinators button)") ? active.id : "";
   const selection = focused && active.selectionStart != null ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
   const scroll = $(".ms-choices")?.scrollTop;
   last = html;
@@ -1239,9 +1327,6 @@ async function saveBoardName() {
   }, "rename");
   if (route().board === id && version === routeVersion) $(boardNameDraft === null ? "#rename-board" : "#board-name")?.focus();
 }
-const answer = (id, content, delivery = "auto") => content.trim() && act(`/api/boards/${route().board}/post`,
-  {content, reply_to: Number(id), delivery}, () => { delete replyDrafts[id]; }, "say");
-const decide = (id, approved) => act(`/api/boards/${route().board}/decide`, {id: Number(id), approved, note: replyDrafts[id] || ""}, () => { delete replyDrafts[id]; }, "say");
 function editCoordinators(edit) {
   if (working || cur.board.id !== route().board) return;
   drafts().coordinators = edit ? {previous: cur.coordinators, selected: new Set(cur.coordinators)} : null;
@@ -1256,8 +1341,6 @@ async function saveCoordinators() {
   await act(`/api/boards/${id}/coordinators`, {agents, previous}, () => { draft.coordinators = null; }, "coordinators");
   if (route().board === id) $(draft.coordinators ? "#save-coordinators" : "#edit-coordinators")?.focus();
 }
-const answerSession = (agent, content) => act(`/api/boards/${route().board}/agents/${encodeURIComponent(agent)}/answer`,
-  {content}, () => { delete replyDrafts["s:" + agent]; }, "say");
 function say() {
   const draft = messageDraft(), {say: content, delivery} = draft;
   if (!content.trim()) return;
@@ -1394,15 +1477,9 @@ document.addEventListener("click", e => {
   if (e.target.id === "edit-coordinators") { editCoordinators(true); return; }
   if (e.target.id === "cancel-coordinators") { editCoordinators(false); return; }
   if (e.target.id === "save-coordinators") { saveCoordinators(); return; }
-  if (e.target.dataset.decide) { decide(e.target.dataset.id, e.target.dataset.decide === "1"); return; }
-  const sa = e.target.closest("[data-sanswer]");
-  if (sa) { const draft = (replyDrafts["s:" + sa.dataset.sanswer] || "").trim(); if (draft) answerSession(sa.dataset.sanswer, draft); return; }
-  const sd = e.target.closest("[data-sdone]");
-  if (sd) { answerSession(sd.dataset.sdone, ""); return; }
-  const rp = e.target.closest("[data-reply]");
-  if (rp) { answer(rp.dataset.reply, replyDrafts[rp.dataset.reply] || ""); return; }
-  const dn = e.target.closest("[data-done]");
-  if (dn) { answer(dn.dataset.done, "marked answered", "fyi"); return; }
+  const request = e.target.closest("[data-request]");
+  if (request) { handleRequest(request.dataset.request); return; }
+  if (e.target.closest(".request-field")) { $(".request-field input").focus(); return; }
   const pg = e.target.closest("[data-ping]");
   if (pg) { pingTo(pg.dataset.ping); return; }
   if (e.target.id === "edit-goal") { editGoal(); return; }
@@ -1429,8 +1506,6 @@ document.addEventListener("click", e => {
   if (x) { ask({type: "end", agent: x.dataset.end, name: x.dataset.name}); return; }
   const r = e.target.closest("[data-ref]");
   if (r) { e.preventDefault(); goRef(r.dataset.ref); return; }
-  const m = e.target.closest("[data-open]");
-  if (m) { open.add(m.dataset.open); render(true); }
 });
 document.addEventListener("submit", e => {
   if (e.target.id !== "rename-board-form") return;
@@ -1440,9 +1515,7 @@ document.addEventListener("submit", e => {
 document.addEventListener("keydown", e => {
   if (e.key === "Escape" && e.target.closest("#rename-board-form")) { cancelRename(); return; }
   if (e.target.dataset && e.target.dataset.replyInput) {
-    const k = e.target.dataset.replyInput;
-    if (e.key === "Enter" && k.startsWith("s:")) { if (e.target.value.trim()) answerSession(k.slice(2), e.target.value.trim()); }
-    else if (e.key === "Enter" && !e.target.dataset.approval) answer(k, e.target.value);  // approvals take a click
+    if (e.key === "Enter" && !e.isComposing) handleRequest("answer");
     return;
   }
   if (e.target.closest(".coordinators")) {
@@ -1484,7 +1557,7 @@ document.addEventListener("input", e => {
   if (e.target.id === "goal-input") { drafts().goal = e.target.value; return; }
   if (e.target.id === "me-input") { meDraft = e.target.value; return; }
   if (e.target.id === "say") { messageDraft().say = e.target.value; return; }
-  if (e.target.dataset && e.target.dataset.replyInput) { replyDrafts[e.target.dataset.replyInput] = e.target.value; return; }
+  if (e.target.dataset && e.target.dataset.replyInput) { drafts().replies[e.target.dataset.replyInput] = e.target.value; return; }
   if (e.target.id === "ms-input") { drafts().text = e.target.value; validateMilestone(); return; }
   if (e.target.id === "ms-note") { drafts().panel.note = e.target.value; validateMilestone(); return; }
   if (e.target.id !== "q") return;

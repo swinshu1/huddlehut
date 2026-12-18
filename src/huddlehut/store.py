@@ -112,9 +112,20 @@ ASKS_USER = re.compile(
 )
 
 
+def choice_ask(reply: str, limit: int = 500) -> bool:
+    """Keep only short, standalone choice questions. Avoid loading Markdown on routine stops."""
+    if len(reply) > limit or "?" not in reply or reply.count("\n") < 2:
+        return False
+    from .post_markdown import question_choices
+
+    return bool(question_choices(reply, session=True))
+
+
 def ask_tail(reply: str, limit: int = 500) -> str:
     """The part of a reply that asks the user something: its last paragraph (with the one before it
     when the last is very short), trimmed at a sentence boundary rather than mid-word."""
+    if choice_ask(reply, limit):
+        return reply.strip()
     paras = [p.strip() for p in re.split(r"\n\s*\n", reply.strip()) if p.strip()]
     tail = paras[-1] if paras else reply.strip()
     if len(tail) < 80 and len(paras) > 1 and len(paras[-2]) <= 240:  # short ask: add a short lead-in
@@ -1346,15 +1357,18 @@ class Store:
         self.db.execute("UPDATE presence SET nickname=? WHERE board_id=? AND agent=?", (nick, board_id, agent))
         return nick, why
 
-    def set_waiting(self, board_id: str, agent: str, question: str | None) -> None:
+    def set_waiting(self, board_id: str, agent: str, question: str | None, *, waiting_at: float | None = None) -> None:
         """Record that an agent's session is waiting on the user (its last reply, trimmed), or clear it."""
         if question:
             self.touch(board_id, agent)
             self.db.execute("UPDATE presence SET waiting=?, waiting_at=? WHERE board_id=? AND agent=?",
                             (ask_tail(question), time.time(), board_id, agent))
         else:
-            self.db.execute("UPDATE presence SET waiting=NULL, waiting_at=NULL WHERE board_id=? AND agent=?"
-                            " AND waiting IS NOT NULL", (board_id, agent))
+            sql = "UPDATE presence SET waiting=NULL, waiting_at=NULL WHERE board_id=? AND agent=? AND waiting IS NOT NULL"
+            if waiting_at is None:
+                self.db.execute(sql, (board_id, agent))
+            elif self.db.execute(sql + " AND waiting_at=?", (board_id, agent, waiting_at)).rowcount != 1:
+                raise BoardError("this question changed or was already answered")
 
     def set_model(self, board_id: str, agent: str, model: str) -> None:
         model = re.sub(r"[^\w.\-/: ]", "", model.strip())[:48]

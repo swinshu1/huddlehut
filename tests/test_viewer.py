@@ -136,6 +136,47 @@ def test_markdown_stream_and_waiting_bodies_preserve_raw_content(served):
     assert "<code>make test</code>" in waiting["session"]["content_html"]
 
 
+def test_choice_card_answers_only_its_question_and_leaves_the_post_and_approval_intact(store):
+    author = "codex-3f2a"
+    board, key = store.create_board("profile", "repo", author)
+    store.set_nickname(board.id, author, "mochi")
+    prompt = "@user After [these checks](javascript:alert(1)), how many **runs**?"
+    ask = prompt + "\n\n- **3 runs** (Recommended) — confirm consistency\n- **1 run**"
+    question = store.post(key, author, ask, "question")
+    approval = store.post(key, author, ask, "approval")
+    numbered = store.post(key, author, "@user Which target?\n1. **Region: EU** (recommended) — local\n"
+                                       "2. **Release — staging only** — fast", "question")
+    bullets = store.post(key, author, "@user Which format?\n- PDF\n- Markdown", "question")
+    viewer = Viewer(store)
+    data = viewer.board(board.id, threads=True)
+    cards = {w["id"]: w for w in data["waiting"]}
+    card = cards[question.id]
+    assert card["content"] == ask and "<ul>" in card["content_html"]
+    assert card["prompt"]["content"] == prompt and "<strong>runs</strong>" in card["prompt"]["content_html"]
+    assert "href=" not in card["prompt"]["content_html"]
+    assert card["choices"] == [{"label": "3 runs", "detail": "confirm consistency", "recommended": True},
+                               {"label": "1 run", "detail": "", "recommended": False}]
+    assert cards[numbered.id]["choices"][0] == {"label": "Region: EU", "detail": "local", "recommended": True}
+    assert cards[numbered.id]["choices"][1]["label"] == "Release — staging only"
+    assert [o["label"] for o in cards[bullets.id]["choices"]] == ["PDF", "Markdown"]
+    assert "choices" not in cards[approval.id] and all("choices" not in m for m in data["stream"])
+    viewer.post(board.id, card["choices"][0]["label"], reply_to=question.id)
+    answer = store.all_messages(board.id)[-1]
+    assert (answer.content, answer.target, answer.reply_to) == ("@mochi 3 runs", author, question.id)
+    assert {w["id"] for w in viewer.board(board.id)["waiting"]} == {approval.id, numbered.id, bullets.id}
+
+
+def test_ambiguous_lists_stay_markdown(store):
+    board, key = store.create_board("review", "repo", "codex-3f2a")
+    for body in ("Steps:\n1. Build\n2. Run", "Ready?\n- [ ] Build\n- [x] Test", "Ready?\n- Build\n-",
+                 "Ready?\n```\n1. A\n2. B\n```", "Ready?\n1. `a`\n2. b", "Which?\n1. A\n2. A",
+                 "Which?\n1. [A](https://example.org)\n2. B", "Which?\n1. A\n2. B\n\nMore context.",
+                 "Which?\n1. A\n   - nested\n2. B", "Which?\n1. A (recommended)\n2. B (recommended)"):
+        store.post(key, "codex-3f2a", "@user " + body, "question")
+    for card in Viewer(store).board(board.id)["waiting"]:
+        assert "choices" not in card and "prompt" not in card, card["content"]
+
+
 def test_older_posts_with_joined_table_boundaries(served):
     store, base = served
     author = "codex-3f2a"

@@ -294,9 +294,9 @@ def awaiting_user(last_reply: str | None) -> bool:
     if not last_reply:
         return False
     tail = re.sub(r"[\s*_`>)\].]+$", "", last_reply.strip()[-400:])
-    from .store import ASKS_USER
+    from .store import ASKS_USER, choice_ask
 
-    return tail.endswith("?") or bool(ASKS_USER.search(tail))
+    return tail.endswith("?") or bool(ASKS_USER.search(tail)) or choice_ask(last_reply)
 
 
 def _store():

@@ -182,6 +182,29 @@ def test_waiting_on_user_is_recorded_then_cleared(env, repo, monkeypatch, capsys
     assert store.presence(board.id)[ME]["waiting"] is None
 
 
+def test_stop_pins_a_standalone_choice_question_with_its_options(env, repo, monkeypatch, capsys):
+    from huddlehut.store import BoardError
+
+    store, board, _ = env
+    link(board, monkeypatch, capsys, repo)
+    ask = "How many runs?\n\n- **Three** (recommended) — compare results\n- **One**"
+    run("stop", {"session_id": "S1", "last_assistant_message": ask}, monkeypatch, capsys)
+    viewer = Viewer(store)
+    card, = viewer.board(board.id)["waiting"]
+    assert card["source"] == "session" and card["content"] == ask
+    assert card["prompt"] == {"content": "How many runs?"}
+    with pytest.raises(BoardError, match="question changed"):
+        viewer.answer_session(board.id, ME, "old reply", waiting_at=card["at"] - 1)
+    with pytest.raises(BoardError, match="chars, max"):
+        viewer.answer_session(board.id, ME, "x" * 1000, waiting_at=card["at"])
+    assert not store.all_messages(board.id) and viewer.board(board.id)["waiting"] == [card]
+    viewer.answer_session(board.id, ME, card["choices"][1]["label"], waiting_at=card["at"])
+    assert store.all_messages(board.id)[-1].content.endswith(" One")
+    assert not viewer.board(board.id)["waiting"]
+    assert not hook.awaiting_user("Ready?\n1. Build\n2. Test")
+    assert not hook.awaiting_user("Ready?\n1. Build **release**\n2. Test **release**")
+
+
 def test_pin_keeps_the_ask_not_a_mid_word_tail():
     from huddlehut.store import ask_tail
     reply = "Ran the hard tier. " * 40 + "\n\nStill waiting on you. Say rerun when you want the measurement."
