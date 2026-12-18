@@ -339,14 +339,10 @@ class Viewer:
 def make_handler(viewer: Viewer):
     # Read once at startup so the page and this server always come from the same version. (Reading it
     # per request let a newer page call actions an older running server didn't have.)
-    page_bytes = resources.files("huddlehut").joinpath("viewer.html").read_bytes()
-    graph_bytes = resources.files("huddlehut").joinpath("graph.html").read_bytes()
-
-    def graph_page() -> bytes:
-        return graph_bytes
-
-    def page() -> bytes:
-        return page_bytes
+    package = resources.files("huddlehut")
+    page = package.joinpath("viewer.html").read_bytes().replace(
+        b"<!-- portraits -->", package.joinpath("avatars.svg").read_bytes())
+    graph_page = package.joinpath("graph.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args) -> None:  # keep the terminal quiet
@@ -423,13 +419,13 @@ def make_handler(viewer: Viewer):
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             try:
                 if url.path in ("/", "/index.html"):
-                    self._send(200, page(), "text/html; charset=utf-8")
+                    self._send(200, page, "text/html; charset=utf-8")
                 elif url.path == "/api/boards":
                     self._json(viewer.boards())
                 elif url.path == "/api/me":
                     self._json(viewer.me())
                 elif url.path in ("/3d", "/3d.html"):
-                    self._send(200, graph_page(), "text/html; charset=utf-8")
+                    self._send(200, graph_page, "text/html; charset=utf-8")
                 elif url.path.startswith("/api/boards/") and url.path.endswith("/graph"):
                     with viewer.lock:
                         self._json(board_graph(viewer.store, url.path.split("/")[3]))

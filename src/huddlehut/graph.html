@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Huddle Hut 3D</title>
+<title>huddle hut 3d</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Ccircle%20cx%3D%2221%22%20cy%3D%2240%22%20r%3D%2210%22%20fill%3D%22%23AFA9EC%22/%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2234%22%20r%3D%2210%22%20fill%3D%22%235DCAA5%22/%3E%3Ccircle%20cx%3D%2243%22%20cy%3D%2240%22%20r%3D%2210%22%20fill%3D%22%23ED93B1%22/%3E%3C/svg%3E">
 <style>
 :root {  /* always dark: the glow reads best on night */
@@ -219,7 +219,7 @@ function showPanel() {
   panel.hidden = !n;
   if (!n) return;
   panel.innerHTML = `<h2>${esc(n.name)}</h2>${n.status ? `<p>${esc(n.status)}</p>` : ""}` + (n.user || !boardOpen ? "" :
-    `<p>Can approve other agents’ requests.</p>
+    `<p>can approve other agents’ requests.</p>
     <button id="toggle" class="${n.coordinator ? "on" : ""}">${n.coordinator ? "remove as coordinator" : "make coordinator"}</button>`)
     + (panelError ? `<p class="err">${esc(panelError)}</p>` : "");
 }

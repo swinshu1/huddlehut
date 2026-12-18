@@ -9,7 +9,7 @@ from http.server import ThreadingHTTPServer
 import pytest
 
 from huddlehut.mentions import wake_requests
-from huddlehut.store import BoardError
+from huddlehut.store import CUTE_NAMES, BoardError
 from huddlehut.viewer import Viewer, make_handler
 
 
@@ -30,7 +30,10 @@ def get(url):
 def test_page_is_served(served):
     _, base = served
     page = get(base + "/")
-    assert "<title>Huddle Hut</title>" in page and "/api/boards" in page
+    assert "<title>huddle hut</title>" in page and "/api/boards" in page
+    avatars = re.findall(r'<(?:g|symbol)\b[^>]*\bid="avatar-([^"]+)"', page)
+    for name in CUTE_NAMES:
+        assert avatars.count(name) == 1, name
 
 
 def test_boards_board_and_transcript(served):
