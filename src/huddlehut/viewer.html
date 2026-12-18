@@ -173,7 +173,7 @@ details[open] > .goal-summary .chevron { transform: none; }
 .goalbox details[data-goals] { border-top: 1px solid var(--line); }
 .goalbox details[data-goals] .goal-summary { font-weight: 500; }
 .goal-copy { display: flex; align-items: flex-start; gap: 6px; padding-bottom: 12px; }
-.goal-text { margin: 0; line-height: 1.5; white-space: pre-line; overflow-wrap: anywhere; }
+.goal-text { flex: 1; margin: 0; line-height: 1.5; white-space: pre-line; overflow-wrap: anywhere; }
 .goal-editor { padding-bottom: 14px; }
 #goal-input { display: block; padding: 10px; border: 1px solid var(--line); background: var(--hover);
   border-radius: 10px; color: inherit; font: inherit; width: 100%; resize: vertical; }
@@ -238,10 +238,16 @@ button.check:not(:disabled):hover { box-shadow: inset 0 0 0 1.5px var(--fg); }
 .ms-history p { white-space: pre-wrap; }
 .ms-panel summary { cursor: pointer; color: var(--muted); }
 .ms-panel details { margin-bottom: 8px; }
-.milestones .end { margin-top: 3px; }
-.milestones li:hover .end { opacity: 1; }
-.milestones .end:disabled { cursor: help; }
-.milestones li:hover .end:disabled { opacity: .5; }
+.ms-row .pencil + :is(.pencil, .edit) { margin-left: 0; }
+.agent-goal .who + .trash { margin-left: auto; }
+.agent-goal:hover .trash { opacity: 1; }
+.trash:is(:hover,:focus-visible), .delete-goals .btn.primary { color: light-dark(#bd2634, #ff8a92); background: color-mix(in srgb, currentColor 10%, transparent); }
+.delete-goals { width: min(420px, 92vw); color: var(--fg); background: var(--bg); padding: 18px 20px; border: 1px solid var(--line); border-radius: 16px; }
+.delete-goals::backdrop { background: #0005; }
+.delete-goals .confirm-actions { justify-content: flex-end; }
+.deletion-list { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 9px; list-style: none; padding: 0; margin: 9px 0; overflow-wrap: anywhere; }
+.deletion-list li { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: baseline; padding: 3px 0; }
+.deletion-list small { color: var(--muted); }
 .add-ms { flex: 1; min-width: 0; max-width: 420px; font: inherit; color: var(--fg); background: transparent; border: 0; padding: 0; }
 .add-ms::placeholder { color: var(--muted); }
 .add-ms:focus { outline: none; }
@@ -308,6 +314,10 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 .delivery-hint + .stream { margin-top: 6px; }
 .composer + .err { margin-left: 14px !important; }
 .roster .sub { font-size: 12px; color: var(--muted); }
+.availability { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: color-mix(in srgb, var(--fg) 68%, var(--bg)); }
+.availability::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #e6a244; }
+.availability[data-state="free"]::before { background: #39af82; }
+.availability[data-state="waiting"]::before { background: #9481dc; }
 .roster .reach { font-size: 12px; color: var(--attn); margin-left: 4px; cursor: help; }
 .roster .reach.old { display: grid; place-items: center; margin: 0; cursor: pointer; align-self: center; width: 18px; height: 20px; }
 .reach.old::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
@@ -710,13 +720,14 @@ function checkReason(d, m, children) {
 }
 
 function msFields(d, panel, m) {
-  const choices = ["user", ...activeMembers(d)];
+  const agents = activeMembers(d).sort((a, b) => Number(d.agents[b].availability === "free") - Number(d.agents[a].availability === "free"));
+  const choices = ["user", ...agents];
   const field = (key, empty) => {
     const value = panel[key];
     const missing = value && !choices.includes(value);
     return `<label><span class="ms-label">${key}</span><select id="ms-${key}" data-role="${key}">
       <option value="">${m?.["vacated_" + key] ? "unassigned" : empty}</option>${missing ? `<option selected disabled value="${esc(value)}">${esc(memberName(d, value))} (left)</option>` : ""}
-      ${choices.map(id => `<option value="${esc(id)}"${value === id ? " selected" : ""}${key === "reviewer" && panel.owner === id ? " disabled" : ""}>${esc(memberName(d, id))}</option>`).join("")}
+      ${choices.map(id => `<option value="${esc(id)}"${value === id ? " selected" : ""}${key === "reviewer" && panel.owner === id ? " disabled" : ""}>${esc(memberName(d, id))}${id === "user" ? "" : " · " + esc(d.agents[id].availability)}</option>`).join("")}
     </select></label>`;
   };
   const other = d.milestones.filter(m => m.id !== panel.id);
@@ -794,9 +805,7 @@ function milestoneRow(d, m) {
   const live = d.board.status === "open", panel = drafts().panel, expanded = panel?.id === m.id;
   const children = d.milestones.filter(x => x.depends_on?.includes(m.id));
   const reason = checkReason(d, m, children);
-  const remove = children.length ? "required by " + msIds(children.map(x => x.id)) : "";
   const by = m.done && m.done_by && m.done_by !== m.owner ? `<span class="ms-by">${member(d, m.done_by)}</span>` : "";
-  const x = live ? `<button class="end" data-del="${m.id}" title="${remove || "remove"}" aria-label="remove milestone: ${esc(m.text)}"${remove || working ? " disabled" : ""}>×</button>` : "";
   const next = live && needsAction(m);
   let label = next ? (canReview(m) ? "review" : "submit") : "details";
   if (live && canSubmit(m) && m.state === "review") label = "resubmit";
@@ -809,7 +818,7 @@ function milestoneRow(d, m) {
       ${m.discussion_id || live ? `<a href="#/b/${d.board.id}/task/${m.id}" class="pencil${m.discussion_id ? " has-discussion" : ""}"
         aria-label="discuss milestone m${m.id}" title="discuss this milestone">${bubble}</a>` : ""}${edit ?
         `<button class="pencil" data-ms-details="${m.id}" aria-label="edit milestone m${m.id}" title="edit owner, reviewer and prerequisites">${pencil}</button>` : details ?
-        `<button class="edit${next ? " next" : ""}" data-ms-details="${m.id}" aria-expanded="${expanded}">${label}</button>` : ""}${x}</div>
+        `<button class="edit${next ? " next" : ""}" data-ms-details="${m.id}" aria-expanded="${expanded}">${label}</button>` : ""}${live ? trash("m" + m.id, "milestone m" + m.id) : ""}</div>
       ${msSummary(d, m, children.length)}${expanded ? milestonePanel(d, m, panel) : ""}</div></li>`;
 }
 
@@ -833,7 +842,7 @@ function goalBox(d, agents) {
   const head = editing ? `<div class="goal-editor">
       <textarea id="goal-input" aria-label="board goal" placeholder="what should everyone work toward?" rows="4" maxlength="1000">${esc(draft.goal)}</textarea>
       <div class="confirm-actions"><button class="btn primary" id="save-goal"${working ? " disabled" : ""}>save goal</button><button class="btn" id="cancel-goal">cancel</button><small>notifies all agents</small></div></div>`
-    : b.goal ? `<div class="goal-copy"><p class="goal-text">${fmt(b.goal)}</p>${edit}</div>`
+    : b.goal ? `<div class="goal-copy"><p class="goal-text">${fmt(b.goal)}</p>${edit}${live ? trash("board", "board goal") : ""}</div>`
     : live ? '<div class="goal-copy"><button class="edit" id="edit-goal">+ set a goal</button></div>' : "";
   const progress = total ? `<span class="bar" role="progressbar" aria-label="milestones done" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${done.length}"><i style="width:${100 - 100 * done.length / total}%"></i></span>
     <small>${done.length} of ${total} done</small>${action ? `<small class="next">${action} for you</small>` : ""}` : "";
@@ -889,7 +898,8 @@ function agentGoals(agents, live) {
     ${goals.map(([id, a]) =>
       `<div class="agent-goal"><div class="goal-head">${who(id, a.name)} ${a.state === "left" ? "needs handoff" : a.goal_read_at ? "opened" : "assigned"}
         ${live && a.goal_notice && a.state !== "left" ? `<button class="edit" data-copy-goal="${esc(id)}" data-goal-id="${esc(a.goal_notice)}"
-          title="check that the session has no existing goal before pasting.">copy /goal</button>` : ""}</div>
+          title="check that the session has no existing goal before pasting.">copy /goal</button>` : ""}
+        ${live && a.goal_notice ? trash("g" + a.goal_notice, "agent goal for " + a.name) : ""}</div>
         <div class="agent-goal-text">${fmt(a.objective)}</div></div>`
     ).join("")}</details>`;
 }
@@ -1043,8 +1053,9 @@ function requestCard(items, busy) {
   const letter = i => `<span class="choice-key" aria-hidden="true">${String.fromCharCode(65 + i)}</span>`;
   const options = choices.map((c, i) => {
     const action = approval ? c.label : i;
+    const label = w.deletion && action === "approve" ? "approve and delete" : c.label;
     return `<button class="choice" id="option-${esc(key)}-${i}" data-request="${action}"${busy}>${letter(i)}
-      <span class="choice-copy">${esc(c.label)}${c.recommended ? '<span class="recommend">recommended</span>' : ""}
+      <span class="choice-copy">${esc(label)}${c.recommended ? '<span class="recommend">recommended</span>' : ""}
       ${c.detail ? `<span class="choice-detail">${esc(c.detail)}</span>` : ""}</span></button>`;
   }).join("");
   const hint = approval ? "add a note (optional)" : choices.length ? "something else" : "answer " + w.name;
@@ -1055,7 +1066,7 @@ function requestCard(items, busy) {
       ${who(w.author, w.name)}<time>${w.at ? clock(w.at) : ""}</time>
     </div>
     <div class="request-card" id="request-card"${hidden ? " hidden" : ""}>
-      <div class="text${prompt.content_html ? " markdown" : ""}" aria-live="polite">${postBody(prompt)}</div>
+      <div class="text${prompt.content_html ? " markdown" : ""}" aria-live="polite">${w.deletion ? deletionSummary(w.deletion) : postBody(prompt)}</div>
       ${options}
       <div class="request-field">${w.choices ? letter(choices.length) : ""}
         <input id="reply-${esc(key)}" data-reply-input="${esc(key)}" value="${esc(state.replies[key])}" autocomplete="off"
@@ -1089,7 +1100,11 @@ function handleRequest(action) {
     return;
   }
   const w = items[pos], draft = state.replies[key] || "", api = `/api/boards/${cur.board.id}`;
-  const submit = (path, body) => act(api + path, body, () => { delete state.replies[key]; }, "request");
+  const version = routeVersion;
+  const submit = (path, body) => act(api + path, body, () => {
+    delete state.replies[key];
+    if (body.approved && w.deletion && version === routeVersion) afterDeletion(w.deletion.goals);
+  }, "request");
   if (w.source === "approval") {
     if (action === "approve" || action === "deny")
       submit("/decide", {id: w.id, approved: action === "approve", note: draft});
@@ -1132,7 +1147,9 @@ function board(d) {
     const live = a.state !== "left" && b.status === "open";
     const pill = live ? `<button class="ping" style="--hue:${hue(id)}" data-ping="${esc(name)}" title="ping ${esc(name)} to look at the board" aria-label="ping ${esc(name)}">${who(id, a.name)}</button>` : who(id, a.name);
     const end = live ? `<button class="end" data-end="${esc(id)}" data-name="${esc(name)}" title="end session" aria-label="end ${esc(name)}'s session">×</button>` : "";
-    return `<span class="agent" title="${esc(id + (files ? "\nfiles:\n" + files : ""))}">${pill}${sub ? `<span class="sub">${esc(sub)}</span>` : ""}${warn}${old}${end}</span>`;
+    const status = live && !a.tag && r.status !== "not responding"
+      ? `<span class="availability" data-state="${esc(a.availability)}">${esc(a.availability)}</span>` : "";
+    return `<span class="agent" title="${esc(id + (files ? "\nfiles:\n" + files : ""))}">${pill}${status}${sub ? `<span class="sub">${esc(sub)}</span>` : ""}${warn}${old}${end}</span>`;
   }).join("");
   const logo = document.querySelector(".brand svg").outerHTML;
   const older = !d.topic && d.older ? `<p class="dim">${d.older} earlier posts outside this view.</p>` : "";
@@ -1270,10 +1287,11 @@ async function goRef(id) {
 }
 
 async function act(url, body, onOk, where = "panel") {
-  if (working || cur?.board.id !== route().board) return;
+  if (working || !cur || cur.board.id !== route().board) return;
   const version = routeVersion;
-  working = true; actionError = ""; errAt = where; render(true);
+  working = true; actionError = ""; errAt = where;
   try {
+    showMain(board(cur));  // A pre-action fetch can race the deletion of the open task.
     const r = await fetch(url, {method: "POST", headers: {"X-Huddlehut": "1", "Content-Type": "application/json"},
                                 body: JSON.stringify(body || {})});
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
@@ -1365,6 +1383,53 @@ async function pingTo(name) {  // put "@name " in the message box; Enter sends i
   if (f) { f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
 }
 const goalAct = (path, body, onOk) => act(`/api/boards/${route().board}/${path}`, body, onOk, "goal");
+function trash(ref, label) {
+  return `<button class="pencil trash" data-delete-goal="${ref}" title="delete ${esc(label)}" aria-label="delete ${esc(label)}"${working ? " disabled" : ""}>
+    ${icon('<path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/>')}</button>`;
+}
+
+function deletionSummary({goals, unlink, agents}) {
+  const items = Object.entries(goals);
+  const impact = [];
+  if (cur.milestones.some(m => goals["m" + m.id] && m.revision)) impact.push("review history will be deleted. discussions stay.");
+  if (unlink.length) impact.push(`${msIds(unlink)} will stay and no longer depend on the deleted goals.`);
+  if (items.some(([ref]) => ref.startsWith("g"))) impact.push("native /goal stays unchanged.");
+  return `<strong>delete ${items.length === 1 ? "this goal" : items.length + " goals"}?</strong><ul class="deletion-list">${items.map(
+    ([ref, text]) => `<li><small>${esc(ref)}</small><span>${agents[ref] ? member(cur, agents[ref]) + " " : ""}${esc(text)}</span></li>`).join("")}</ul><div class="ms-hint">${impact.join(" ")}</div>`;
+}
+
+function afterDeletion(goals) {
+  const {board, topic} = cur, draft = drafts();
+  if (goals.board) draft.goal = null;
+  if (goals["m" + draft.panel?.id]) draft.panel = null;
+  if (goals["m" + topic?.task])
+    location.hash = "/b/" + board.id + (topic.id ? "/thread/" + topic.id : "");
+}
+
+function confirmGoalDeletion(ref) {
+  const {board, milestones, agents} = cur, version = routeVersion;
+  const id = Number(ref.slice(1)), milestone = ref.startsWith("m"), agent = ref.startsWith("g");
+  const unlink = milestone ? milestones.filter(m => m.depends_on.includes(id)).map(m => m.id) : [];
+  const [owner, person] = agent ? Object.entries(agents).find(([, a]) => a.goal_notice === id) : [];
+  const text = milestone ? milestones.find(m => m.id === id).text : agent ? person.objective : board.goal;
+  const goals = {[ref]: text};
+  const dialog = document.createElement("dialog");
+  dialog.className = "delete-goals";
+  dialog.setAttribute("aria-label", "delete goal");
+  dialog.innerHTML = deletionSummary({goals, unlink, agents: {[ref]: owner}}) + `<form method="dialog" class="confirm-actions">
+    <button class="btn" value="cancel" autofocus>cancel</button><button class="btn primary" value="delete">delete</button></form>`;
+  document.body.append(dialog);
+  dialog.onclose = () => {
+    dialog.remove();
+    if (dialog.returnValue !== "delete" || version !== routeVersion) return;
+    const done = () => { if (version === routeVersion) afterDeletion(goals); };
+    if (agent) goalAct(`agents/${encodeURIComponent(owner)}/goal`, {goal_id: id}, done);
+    else if (milestone) goalAct(`milestones/${id}`, {delete: true, unlink}, done);
+    else goalAct("goal", {goal: "", previous: text}, done);
+  };
+  dialog.showModal();
+}
+
 function saveGoal() {
   const draft = drafts(), {goal} = draft;
   if (goal === cur.board.goal) { draft.goal = null; return render(true); }
@@ -1492,16 +1557,8 @@ document.addEventListener("click", e => {
   if (e.target.dataset.msAction) { saveMilestone(e.target.dataset.msAction); return; }
   const ms = e.target.closest("[data-ms]");
   if (ms) { goalAct(`milestones/${ms.dataset.ms}`, {done: ms.getAttribute("aria-pressed") === "false"}, () => {}); return; }
-  const del = e.target.closest("[data-del]");
-  if (del) {
-    const draft = drafts(), topic = cur.topic, board = cur.board.id;
-    goalAct(`milestones/${del.dataset.del}`, {delete: true}, () => {
-      if (draft.panel?.id === Number(del.dataset.del)) draft.panel = null;
-      if (topic?.task === Number(del.dataset.del) && route().board === board && route().id === del.dataset.del)
-        location.hash = "/b/" + board + (topic.id ? "/thread/" + topic.id : "");
-    });
-    return;
-  }
+  const del = e.target.closest("[data-delete-goal]");
+  if (del) { confirmGoalDeletion(del.dataset.deleteGoal); return; }
   const x = e.target.closest("[data-end]");
   if (x) { ask({type: "end", agent: x.dataset.end, name: x.dataset.name}); return; }
   const r = e.target.closest("[data-ref]");
@@ -1604,7 +1661,7 @@ window.addEventListener("hashchange", navigate);
 navigate();
 renderMe();
 get("/api/me").then(d => { me = d.name; if (meDraft === null) renderMe(); }).catch(() => {});
-setInterval(() => { if (!document.hidden) { render(); refreshUsage(); } }, 4000);
+setInterval(() => { if (!document.hidden && !working) { render(); refreshUsage(); } }, 4000);
 </script>
 </body>
 </html>

@@ -479,7 +479,7 @@ def post_tool(inp: dict, client: str) -> dict | None:
                 state["parent"] = parent  # its parent's hooks end it
             if cwd and not same:
                 info = _git_info(state, cwd)
-                _store().touch(state["board"], state["me"], cwd, info["toplevel"], info["branch"])
+                _store().touch(state["board"], state["me"], cwd, info["toplevel"], info["branch"], tool=True)
         if state:
             _seen(state, inp, client, now)
             save(sid, state)
@@ -508,7 +508,7 @@ def post_tool(inp: dict, client: str) -> dict | None:
     board = store.get_board(state["board"])
     notes = []
     info = _git_info(state, cwd)
-    store.touch(board.id, state["me"], cwd, info.get("toplevel"), info.get("branch"))
+    store.touch(board.id, state["me"], cwd, info.get("toplevel"), info.get("branch"), tool=True)
 
     if fresh and board.status == "open":  # A repeated edit renews an active lock on this path.
         top = (state.get("git") or {}).get("toplevel")
@@ -691,13 +691,14 @@ def stop(inp: dict, client: str) -> dict | None:
     waiting = awaiting_user(last)
     # A board wake can finish quietly while a separate chat question still needs an answer.
     board_turn = state.pop("board_turn", False)
-    if board_turn:
+    if state.pop("checked", 0) or board_turn:  # never throttle the next turn's first tool
         save(sid, state)
     if board_turn and _has_waiting_card(store, state):
         waiting = True
     elif not inp.get("stop_hook_active"):
         store.set_waiting(state["board"], state["me"], last if waiting else None)
     out = None if inp.get("stop_hook_active") else _continuation(store, sid, state, waiting)
+    store.set_working(state["board"], state["me"], out is not None)
     if out is None and client == "codex":
         _went_idle(inp, waiting)  # Codex can't be rewoken by a hook; the wake service resumes it instead
     return out

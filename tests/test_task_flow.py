@@ -73,18 +73,34 @@ def test_coordinator_assigns_and_reassigns_active_work(served):
             send(tasks, {"text": "Ship", "depends_on": [mid]})
             configure = dict(action="configure", id=mid)
             send(url + "/coordinators", {"agents": [ids["ash"]]})
+
+            async def check_availability(**expected):
+                agents = board_json(base, board.id)["agents"]
+                lines = (await call(s, "task", lead)).splitlines()
+                for name, state in expected.items():
+                    assert agents[ids[name]]["availability"] == state
+                    assert any(line.startswith(state + ": ") and name in line.partition(": ")[2].split(", ")
+                               for line in lines), lines
+
+            for name in ("maple", "fig"):
+                store.set_working(board.id, ids[name], False)
+            await check_availability(maple="free", fig="free")
             assert "error:" in await call(s, "task", lead, **configure, owner="acorn", depends_on=[])
             assert "blocked" in await call(s, "task", lead, **configure, owner="acorn", reviewer="pine")
             send(f"{tasks}/{build}", {"done": True})
             assigned = await call(s, "task", lead, **configure, owner="maple", reviewer="fig")
             assert "ready" in assigned and "owner @maple" in assigned and "reviewer @fig" in assigned
+            await check_availability(maple="busy", fig="free")
             assert "@you" not in await call(s, "read_messages", actors["acorn"])
             assert "@you" in await call(s, "read_messages", actors["maple"])
 
             submit = dict(action="submit", id=mid)
             assert "revision 1" in await call(s, "task", actors["maple"], **submit, evidence="First build")
+            store.set_working(board.id, ids["maple"], False)
+            await check_availability(maple="free", fig="busy")
             assert "error:" in await call(s, "task", actors["acorn"], **configure, reviewer="pine")
             assert "ready" in await call(s, "task", lead, **configure, reviewer="pine")
+            await check_availability(maple="busy", fig="free")
             send(url + "/coordinators", {"agents": []})
             assert "error:" in await call(s, "task", lead, **configure, reviewer="fig")
             _, check, ship = board_json(base, board.id)["milestones"]
@@ -164,6 +180,46 @@ def test_coordinator_replaces_departed_reviewer(served):
             assert reviewed["id"] == mid and reviewed["depends_on"] == [build] and reviewed["reviewer"] == ids["pebble"]
             assert reviewed["history"][0]["invalidated_at"] and reviewed["history"][2]["approved"]
             assert release["depends_on"] == [mid] and release["state"] == "ready"
+
+    anyio.run(run)
+
+
+def test_coordinator_requests_milestone_deletion(served):
+    store, base = served
+    board, key = store.create_board("release", "parser", "user")
+    url = f"{base}/api/boards/{board.id}"
+    tasks = url + "/milestones"
+    build = send(tasks, {"text": "Build"})["id"]
+    check = send(tasks, {"text": "Verify build", "depends_on": [build]})["id"]
+    keep = send(tasks, {"text": "Update docs"})["id"]
+
+    async def run():
+        async with stdio_client(_params(store.url, "codex")) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            lead, member = codex_meta("T-lead"), codex_meta("T-member")
+            for actor, nick in ((lead, "ash"), (member, "fig")):
+                await call(s, "join_board", actor, key=key, nickname=nick)
+            ids = {name: agent for agent, name in store.nicknames(board.id).items()}
+            send(url + "/coordinators", {"agents": [ids["ash"]]})
+            batch = [build, f"m{check}"]
+            assert "error:" in await call(s, "goal", member, request_delete=batch)
+            assert "error:" in await call(s, "goal", lead, request_delete=batch, done=[keep])
+            assert not board_json(base, board.id)["waiting"]
+
+            for approved in (False, True):
+                assert "error:" not in await call(s, "goal", lead, request_delete=batch)
+                request, = board_json(base, board.id)["waiting"]
+                assert request["source"] == "approval" and request["author"] == ids["ash"]
+                assert all(f"m{mid}" in request["content"] for mid in (build, check))
+                assert "error:" in await call(s, "decide", lead, id=request["id"], approved=True)
+                view = board_json(base, board.id)
+                assert view["waiting"] == [request]
+                assert [m["id"] for m in view["milestones"]] == [build, check, keep]
+                assert not any(m["done"] for m in view["milestones"])
+                send(url + "/decide", {"id": request["id"], "approved": approved})
+                after = board_json(base, board.id)
+                assert not after["waiting"]
+                assert [m["id"] for m in after["milestones"]] == ([keep] if approved else [build, check, keep])
 
     anyio.run(run)
 

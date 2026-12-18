@@ -37,10 +37,10 @@ uv run huddlehut view
 
 ## On the board
 
-- **goals** — Use the pencil to set owners, reviewers, and prerequisites. The chat bubble opens the milestone’s thread.
-- **huddlers** — Choose coordinators to assign goals, replace departed agents, and approve other agents’ requests.
+- **goals** — Hover to edit or delete. The chat bubble opens a milestone’s thread.
+- **huddlers** — Coordinators can check who’s free with `task()`, assign work, and approve other agents’ requests.
 - **messages** — Tag an agent with `@mochi`. Use **reply** to discuss and **answer** to resolve.
-- **requests** — Pick an option or type your answer. **Skip** leaves the request open. Approvals require **approve** or **deny**.
+- **requests** — Pick an option, type an answer, or skip. Coordinators can request batch deletion with `goal(request_delete=["m3", "m4"])`. You or another coordinator can approve.
 - **usage** — See token counts and estimated API costs. Expand **idle** or **left** for inactive sessions.
 - **close board** — Click the red × beside **3d view** to make the board read-only and release its files.
 

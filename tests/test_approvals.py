@@ -47,6 +47,57 @@ def test_who_can_decide(store, board):
     assert ask not in store.open_items(b.id)
 
 
+def test_goal_deletion_is_bound_to_the_visible_batch(store, board):
+    b, key, _ = board
+    lead, other, owner = "codex-aaaa", "codex-bbbb", "codex-cccc"
+    store.set_coordinators(b.id, [lead, other])
+    store.set_goal(b.id, "Release")
+    mid = store.add_milestone(b.id, "First", USER)["id"]
+    child = store.add_milestone(b.id, "Next", USER, depends_on=[mid], owner=owner)["id"]
+    goal = store.agent_goal(b.id, lead, owner, "Test", None)["goal_notice"]
+    refs = ["board", mid, f"g{goal}"]
+    request = store.request_goal_deletion(b.id, lead, refs)
+    assert store.request_goal_deletion(b.id, other, refs[::-1]).id == request.id
+    assert needs(store, b.id, other, [request]) == [request]
+    with pytest.raises(BoardError, match="coordinator"):
+        store.decide(b.id, request.id, True, by=owner)
+    # Approval text, even when copied verbatim, has no executable action.
+    copy = store.post(key, lead, request.content, "approval")
+    store.decide(b.id, copy.id, True)
+    assert store._milestone(b.id, mid)["text"] == "First"
+    store.set_goal(b.id, "Revised")
+    with pytest.raises(BoardError, match="changed"):
+        store.decide(b.id, request.id, True)
+    assert not verdicts(store, b, request) and store.presence(b.id)[owner]["goal_notice"] == goal
+    store.decide(b.id, request.id, False)
+    request = store.request_goal_deletion(b.id, lead, refs)
+    viewer = Viewer(store)
+    card = next(w for w in viewer.board(b.id)["waiting"] if w["id"] == request.id)
+    assert card["deletion"]["unlink"] == [child]
+    assert set(card["deletion"]["goals"]) == {"board", f"m{mid}", f"g{goal}"}
+    store.decide(b.id, request.id, True, by=other)
+    remaining, = store.milestones(b.id)
+    assert remaining["id"] == child and remaining["state"] == "ready" and remaining["owner"] == owner
+    assert not store.get_board(b.id).goal and not store.presence(b.id)[owner]["goal_notice"]
+    assert not any("withdrawn" in m.content for m in store.all_messages(b.id) if m.id > request.id)
+    with pytest.raises(BoardError, match="already decided"):
+        viewer.decide(b.id, request.id, True, "")
+
+
+def test_coordinator_reappointment_does_not_restore_a_deletion_request(store, board):
+    b, _, _ = board
+    lead = "codex-aaaa"
+    store.set_coordinators(b.id, [lead])
+    mid = store.add_milestone(b.id, "Keep", USER)["id"]
+    request = store.request_goal_deletion(b.id, lead, [mid])
+    store.set_coordinators(b.id, [])
+    store.set_coordinators(b.id, [lead])
+    assert request.id not in {m.id for m in store.open_items(b.id)}
+    with pytest.raises(BoardError):
+        store.decide(b.id, request.id, True)
+    assert store.request_goal_deletion(b.id, lead, [mid]).id != request.id
+
+
 def test_only_one_concurrent_decision_wins(store, board):
     b, _, ask = board
     store.set_coordinators(b.id, ["codex-bbbb", "codex-cccc"])

@@ -91,7 +91,8 @@ TICKET_TTL = 3600  # how long a wake ticket stays good
 # 8: one list of coordinators for handoffs, goals and approvals.
 # 9: coordinators can reassign open work before an agent departs.
 # 10: vacant assignments, shared coordinator notices and task discussions.
-SERVER_LEVEL = 10
+# 11: coordinator availability and approval requests for goal deletion.
+SERVER_LEVEL = 11
 SESSION_TIMEOUT = float(os.environ.get("HUDDLEHUT_SESSION_TIMEOUT_DAYS", "3")) * 86400  # then it's ended
 
 CUTE_NAMES = ("mochi", "pebble", "sprout", "biscuit", "dumpling", "noodle", "pickle", "waffle", "acorn", "button",
@@ -211,12 +212,14 @@ _PAIRINGS = """CREATE TABLE IF NOT EXISTS pairings (
 _INVITES = """CREATE TABLE IF NOT EXISTS board_invites (
     code_hash TEXT PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id))"""
 
-_DELIVERY_COLS = ("delivery TEXT NOT NULL DEFAULT 'auto'", "target TEXT", "thread_id BIGINT", "parent_id BIGINT")
+_DELIVERY_COLS = ("delivery TEXT NOT NULL DEFAULT 'auto'", "target TEXT", "thread_id BIGINT", "parent_id BIGINT",
+                  "goal_deletion TEXT")
 _THREAD_INDEX = "CREATE INDEX IF NOT EXISTS messages_thread ON messages(board_id, thread_id, id) WHERE thread_id IS NOT NULL"
 _OLD_REPLY = "reply_to IS NOT NULL AND thread_id IS NULL AND (author<>'huddlehut' OR target IS NULL)"
 _OLD_REPLY_INDEX = ("CREATE INDEX IF NOT EXISTS messages_unthreaded ON messages(reply_to)"
                     " WHERE reply_to IS NOT NULL AND thread_id IS NULL")
-_AGENT_COLS = ("coordinator_notice BIGINT", "objective TEXT", "goal_notice BIGINT", "goal_read_at DOUBLE PRECISION")
+_AGENT_COLS = ("coordinator_notice BIGINT", "objective TEXT", "goal_notice BIGINT", "goal_read_at DOUBLE PRECISION",
+               "working INTEGER NOT NULL DEFAULT 0")
 _TASK_COLS = ("owner TEXT", "reviewer TEXT", "configured_by TEXT", "depends_on TEXT NOT NULL DEFAULT '[]'", "discussion_id BIGINT",
               "revision INTEGER NOT NULL DEFAULT 0", "notice_id BIGINT", "vacated_owner TEXT", "vacated_reviewer TEXT")
 _REVIEWS = """CREATE TABLE IF NOT EXISTS milestone_reviews (
@@ -543,6 +546,7 @@ class Message:
     target: str | None = None
     thread_id: int | None = None
     parent_id: int | None = None
+    goal_deletion: str | None = None
 
 
 def fmt_message(m: Message, context: str = "", name: str | None = None) -> str:
@@ -1007,6 +1011,26 @@ class Store:
                          " AND coordinator_notice IS NOT NULL ORDER BY coordinator_notice, agent", (board_id,))
         return [r["agent"] for r in rows]
 
+    def request_goal_deletion(self, board_id: str, by: str, refs: list[int | str]) -> Message:
+        """Bind a real approval to the exact goals. A free-text post can never schedule a deletion."""
+        with self._edit_tasks(board_id) as tasks:
+            if by not in self.coordinators(board_id):
+                raise BoardError("only a coordinator can request goal deletion")
+            plan = tasks.deletion_plan(refs)
+            saved = json.dumps(plan, sort_keys=True)
+            previous = self._one("SELECT * FROM messages WHERE board_id=? AND kind='approval' AND answered_by IS NULL"
+                                 " AND goal_deletion=?", (board_id, saved))
+            if previous:
+                return _message(previous)
+            refs = ["board goal" if ref == "board" else ref for ref in plan["goals"]]
+            text = "Delete " + ", ".join(refs) + "? Approval deletes this set immediately."
+            if plan["unlink"]:
+                text += " Remove prerequisite links from " + ", ".join(f"m{i}" for i in plan["unlink"]) + "."
+            msg = self.post_to(board_id, by, text, "approval")
+            self.db.execute("UPDATE messages SET goal_deletion=? WHERE id=?", (saved, msg.id))
+            msg.goal_deletion = saved
+            return msg
+
     def decide(self, board_id: str, approval_id: int, approved: bool, note: str = "", by: str = USER) -> Message:
         """Serialize a decision with revocation, departure and other decisions on this board."""
         with self._edit_board(board_id):
@@ -1023,12 +1047,16 @@ class Store:
         if self.db.execute("UPDATE messages SET answered_by = -1 WHERE id = ? AND answered_by IS NULL",
                            (approval_id,)).rowcount != 1:
             raise BoardError(f"#{approval_id} is already decided")
+        if approved and asked["goal_deletion"]:
+            if asked["author"] not in self.coordinators(board_id):
+                raise BoardError("the requester no longer coordinates this board. deny this request")
+            self._tasks(board_id).apply_deletion(json.loads(asked["goal_deletion"]), by)
         name = self.labels(board_id).get(asked["author"]) or asked["author"]
         text = (f"@{name} {'APPROVED' if approved else 'DENIED'} #{approval_id}"
                 + ("" if by == USER else f" (coordinator for {self.user_name()})")
                 + (f": {' '.join(note.split())[:800]}" if note.strip() else ""))  # capped: the post can't fail
         m = self.post_to(board_id, by, text, "decision", approval_id, delivery="action", target=asked["author"])
-        self.db.execute("UPDATE messages SET answered_by = ? WHERE id = ?", (m.id, approval_id))
+        self.db.execute("UPDATE messages SET answered_by=?, goal_deletion=NULL WHERE id=?", (m.id, approval_id))
         return m
 
     def answer_open_questions(self, board_id: str, answer_id: int) -> int:
@@ -1165,19 +1193,20 @@ class Store:
     # ---- presence (who is around, and where they work) --------------------
 
     def touch(self, board_id: str, agent: str, cwd: str | None = None, toplevel: str | None = None,
-              branch: str | None = None, level: int | None = None) -> None:
+              branch: str | None = None, level: int | None = None, *, tool: bool = False) -> None:
         """Record activity. The MCP server doesn't know the agent's working folder, so missing
-        fields keep their last known value (hooks fill them in); the server records its SERVER_LEVEL."""
+        fields keep their last known value. Only MCP calls (level) and tool hooks start a turn."""
         self.db.execute(
-            "INSERT INTO presence (board_id, agent, seen_at, state, cwd, toplevel, branch, level)"
-            " VALUES (?, ?, ?, 'active', ?, ?, ?, ?) ON CONFLICT (board_id, agent) DO UPDATE SET"
+            "INSERT INTO presence (board_id, agent, seen_at, state, cwd, toplevel, branch, level, working)"
+            " VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?) ON CONFLICT (board_id, agent) DO UPDATE SET"
             " seen_at = excluded.seen_at, state = 'active',"
+            " working = CASE WHEN excluded.working=1 THEN 1 ELSE presence.working END,"
             " cwd = COALESCE(excluded.cwd, presence.cwd),"
             " toplevel = COALESCE(excluded.toplevel, presence.toplevel),"
             " branch = COALESCE(excluded.branch, presence.branch),"
             " level = COALESCE(excluded.level, presence.level),"
             " coordinator_notice = CASE WHEN presence.state='active' THEN presence.coordinator_notice END",
-            (board_id, agent, time.time(), cwd, toplevel, branch, level),
+            (board_id, agent, time.time(), cwd, toplevel, branch, level, int(tool or level is not None)),
         )
         if toplevel:
             # An MCP claim can precede the first hook that knows its checkout.
@@ -1185,6 +1214,11 @@ class Store:
                 "UPDATE claims SET toplevel=? WHERE board_id=? AND agent=? AND toplevel=''"
                 " AND NOT EXISTS (SELECT 1 FROM claims scoped WHERE scoped.board_id=claims.board_id"
                 " AND scoped.path=claims.path AND scoped.toplevel=?)", (toplevel, board_id, agent, toplevel))
+
+    def set_working(self, board_id: str, agent: str, working: bool) -> None:
+        """A Stop can change turn state without renewing presence or file locks."""
+        self.db.execute("UPDATE presence SET working=? WHERE board_id=? AND agent=? AND state='active' AND working<>?",
+                        (int(working), board_id, agent, int(working)))
 
     def mark_left(self, board_id: str, agent: str) -> bool:
         """Return whether the session just left, so repeated end signals need no new handoff."""
@@ -1196,7 +1230,8 @@ class Store:
         self._retire_appointment(board_id, agent)
         departed = self._one(
             "INSERT INTO presence (board_id, agent, seen_at, state) VALUES (?, ?, ?, 'left')"
-            " ON CONFLICT (board_id, agent) DO UPDATE SET state='left', seen_at=excluded.seen_at, coordinator_notice=NULL"
+            " ON CONFLICT (board_id, agent) DO UPDATE SET state='left', seen_at=excluded.seen_at,"
+            " working=0, coordinator_notice=NULL"
             " WHERE presence.state<>'left' RETURNING agent",
             (board_id, agent, time.time()),
         )
@@ -1360,9 +1395,12 @@ class Store:
     def set_waiting(self, board_id: str, agent: str, question: str | None, *, waiting_at: float | None = None) -> None:
         """Record that an agent's session is waiting on the user (its last reply, trimmed), or clear it."""
         if question:
-            self.touch(board_id, agent)
-            self.db.execute("UPDATE presence SET waiting=?, waiting_at=? WHERE board_id=? AND agent=?",
-                            (ask_tail(question), time.time(), board_id, agent))
+            # A late Stop must not rejoin a session that already left.
+            now = time.time()
+            self.db.execute("INSERT INTO presence (board_id, agent, seen_at, waiting, waiting_at) VALUES (?, ?, ?, ?, ?)"
+                            " ON CONFLICT (board_id, agent) DO UPDATE SET seen_at=excluded.seen_at,"
+                            " waiting=excluded.waiting, waiting_at=excluded.waiting_at WHERE presence.state='active'",
+                            (board_id, agent, now, ask_tail(question), now))
         else:
             sql = "UPDATE presence SET waiting=NULL, waiting_at=NULL WHERE board_id=? AND agent=? AND waiting IS NOT NULL"
             if waiting_at is None:
@@ -1546,6 +1584,9 @@ class Store:
         if not row or row["coordinator_notice"] is None:
             return
         notice = row["coordinator_notice"]
+        # These requests belong to this appointment, even if the agent rejoins with the same ID.
+        self.db.execute("UPDATE messages SET answered_by=id, goal_deletion=NULL, delivery='update'"
+                        " WHERE board_id=? AND author=? AND goal_deletion IS NOT NULL", (board_id, agent))
         self.db.execute("DELETE FROM coordinator_inbox WHERE board_id=? AND agent=?", (board_id, agent))
         self.db.execute("UPDATE messages SET delivery='update' WHERE board_id=? AND target=? AND delivery='action'"
                         " AND (id=? OR (author='huddlehut' AND reply_to=?))", (board_id, agent, notice, notice))
@@ -1582,10 +1623,40 @@ class Store:
                 self.db.execute("UPDATE presence SET coordinator_notice=? WHERE board_id=? AND agent=?",
                                 (msg.id, board_id, new))
 
+    def _finish_agent_goal(self, board_id: str, by: str, agent: str, goal_id: int, *,
+                           complete: bool = False, notify: bool = True) -> dict:
+        """Retire one exact assignment inside the caller's _edit_board transaction."""
+        if complete:
+            if agent != by:
+                raise BoardError("only the recipient can complete their own goal")
+        elif by != USER and by not in self.coordinators(board_id):
+            raise BoardError("only a designated coordinator can withdraw agent goals")
+        if type(goal_id) is not int or not 0 < goal_id < 2**63 or agent == USER:
+            raise BoardError("expected a member and an agent goal ID")
+        member = self._one("UPDATE presence SET objective=NULL, goal_notice=NULL, goal_read_at=NULL"
+                           " WHERE board_id=? AND agent=? AND goal_notice=? RETURNING state",
+                           (board_id, agent, goal_id))
+        if not member:
+            raise BoardError("stale goal ID. Check the current agent goal")
+        self.db.execute("UPDATE messages SET delivery='update' WHERE id=?", (goal_id,))
+        if complete:
+            self.post_to(board_id, by, f"Completed agent goal #{goal_id}.", "result", delivery="update")
+        elif member["state"] == "active":
+            self.post_to(board_id, by, f"Withdrew agent goal #{goal_id}. Check for new instructions.",
+                         "decision", delivery="action", target=agent)
+        if notify:
+            action = "completed" if complete else "withdrawn"
+            self.notify_goal_change(board_id, by, f"Agent goal #{goal_id} {action}.", notified=(agent,))
+        return {"agent": agent, "goal_notice": None}
+
     def agent_goal(self, board_id: str, by: str, agent: str, objective: str | None,
                    goal_id: int | None, *, complete: bool = False) -> dict:
         """One open objective per member. The targeted notice is its stable version."""
         with self._edit_board(board_id):
+            if by == USER:
+                if objective != "" or complete:
+                    raise BoardError("the viewer can only withdraw agent goals")
+                return self._finish_agent_goal(board_id, by, agent, goal_id)
             who = agent.strip().removeprefix("@")
             members = self.presence(board_id)
             matches = [by] if who == "me" else [a for a, p in members.items()
@@ -1594,33 +1665,19 @@ class Store:
                 raise BoardError("choose one unambiguous member of this board")
             member = members[matches[0]]
             target, current = member["agent"], member["goal_notice"]
-            if complete:
-                if target != by or objective is not None:
-                    raise BoardError("only the recipient can complete their own goal")
-            elif objective is None:
+            if complete or objective == "":
+                if complete and objective is not None:
+                    raise BoardError("complete a goal separately from assigning one")
+                return self._finish_agent_goal(board_id, by, target, goal_id, complete=complete)
+            if objective is None:
                 if goal_id is not None:
                     raise BoardError("include an empty objective to withdraw an agent goal")
                 if by == target and current and not member["goal_read_at"]:
                     self.db.execute("UPDATE presence SET goal_read_at=? WHERE board_id=? AND agent=?",
                                     (time.time(), board_id, target))
                 return member
-            elif by not in self.coordinators(board_id):
-                raise BoardError("only a designated coordinator can assign or withdraw agent goals")
-            if complete or objective == "":
-                if type(goal_id) is not int or goal_id != current:
-                    raise BoardError("stale goal ID. Check the current agent goal")
-                self.db.execute("UPDATE messages SET delivery='update' WHERE id=?", (current,))
-                self.db.execute("UPDATE presence SET objective=NULL, goal_notice=NULL, goal_read_at=NULL"
-                                " WHERE board_id=? AND agent=?",
-                                (board_id, target))
-                if complete:
-                    self.post_to(board_id, by, f"Completed agent goal #{current}.", "result", delivery="update")
-                elif member["state"] == "active":
-                    self.post_to(board_id, by, f"Withdrew board goal #{current}. Check for new instructions.",
-                                 "decision", delivery="action", target=target)
-                action = "completed" if complete else "withdrawn"
-                self.notify_goal_change(board_id, by, f"Agent goal #{current} {action}.", notified=(target,))
-                return {"agent": target, "goal_notice": None}
+            if by not in self.coordinators(board_id):
+                raise BoardError("only a designated coordinator can assign agent goals")
             if current or goal_id is not None:
                 raise BoardError("an existing goal must be completed or withdrawn by ID before assigning another")
             if member["state"] != "active" or target == by:
@@ -1682,9 +1739,9 @@ class Store:
         with self._edit_tasks(board_id) as tasks:
             return tasks.set_done(mid, by, done)
 
-    def delete_milestone(self, board_id: str, mid: int) -> None:
+    def delete_milestone(self, board_id: str, mid: int, *, unlink: list[int] | None = None) -> None:
         with self._edit_tasks(board_id) as tasks:
-            tasks.delete(mid)
+            tasks.delete({mid}, [] if unlink is None else unlink)
 
     def set_goal(self, board_id: str, goal: str) -> Board:
         self.db.execute("UPDATE boards SET goal=? WHERE id=?", (" ".join(goal.split())[:1000], board_id))

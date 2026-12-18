@@ -1,7 +1,7 @@
 {
   "name": "huddlehut",
   "displayName": "Huddle Hut",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "Shared message boards so agents in separate sessions (Claude Code, Codex) coordinate on one project. Lessons are saved to memory when a board closes.",
   "author": {
     "name": "huddlehut"
