@@ -1,4 +1,5 @@
 import json, re, threading, urllib.error, urllib.request  # noqa: E401
+from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 
 import anyio
@@ -31,25 +32,62 @@ def test_who_can_decide(store, board):
     store.post(key, "codex-bbbb", "APPROVED, she said go in chat", "decision", ask.id)   # a relay
     store.answer_open_questions(b.id, store.post_to(b, USER, "@all go", "note").id)      # an @all
     assert ask in store.open_items(b.id)
-    for by in ("codex-bbbb", "codex-aaaa"):                                             # not named; the asker
-        with pytest.raises(BoardError, match="approver they named"):
-            store.decide(b.id, ask.id, True, by=by)
-    with pytest.raises(BoardError, match="no huddler"):
-        store.set_approvers(b.id, ["ghost"])
-    assert store.set_approvers(b.id, ["@button3"]) == ["button3"]
-    assert [m.id for m in needs(store, b.id, "codex-bbbb", [ask])] == [ask.id]          # wakes the approver
-    assert needs(store, b.id, "codex-cccc", [ask]) == []                                 # nobody else
-    approver_side, real_post = Store(store.url), store.post_to
-
-    def post_while_the_user_decides(*a, **k):                                           # a race between processes
-        with pytest.raises(BoardError, match="already decided"):
-            approver_side.decide(b.id, ask.id, False)
-        return real_post(*a, **k)
-
-    store.post_to = post_while_the_user_decides
-    store.decide(b.id, ask.id, True, "Connect only", by="codex-bbbb")
-    assert verdicts(store, b, ask)[1:] == [f"@pika APPROVED #{ask.id} (approver for user): Connect only"]
+    store.set_coordinators(b.id, ["codex-aaaa", "codex-bbbb"])
+    with pytest.raises(BoardError, match="never their own"):
+        store.decide(b.id, ask.id, True, by="codex-aaaa")
+    with pytest.raises(BoardError, match="coordinator"):
+        store.decide(b.id, ask.id, True, by="codex-cccc")
+    assert not needs(store, b.id, "codex-aaaa", [ask])
+    assert needs(store, b.id, "codex-bbbb", [ask]) == [ask]
+    assert not needs(store, b.id, "codex-cccc", [ask])
+    approved = store.decide(b.id, ask.id, True, "Connect only", by="codex-bbbb")
+    assert verdicts(store, b, ask)[1:] == [f"@pika APPROVED #{ask.id} (coordinator for user): Connect only"]
+    assert needs(store, b.id, "codex-aaaa", [approved]) == [approved]
+    assert needs(store, b.id, "codex-cccc", [approved]) == []
     assert ask not in store.open_items(b.id)
+
+
+def test_only_one_concurrent_decision_wins(store, board):
+    b, _, ask = board
+    store.set_coordinators(b.id, ["codex-bbbb", "codex-cccc"])
+    barrier = threading.Barrier(3)
+
+    def decide(by):
+        conn = Store(store.url)
+        barrier.wait(timeout=10)
+        try:
+            return conn.decide(b.id, ask.id, by != USER, by=by).content
+        except BoardError as error:
+            assert "already decided" in str(error)
+            return None
+
+    with ThreadPoolExecutor(3) as pool:
+        results = list(pool.map(decide, [USER, "codex-bbbb", "codex-cccc"]))
+    assert results.count(None) == 2
+    assert verdicts(store, b, ask) == [result for result in results if result]
+
+
+def test_upgrade_includes_only_active_approvers_once(store, board):
+    b, key, ask = board
+    store.end_session(b.id, "codex-cccc")
+    store.db.execute("INSERT INTO settings (key, value) VALUES (?, ?)",
+                     (f"approvers:{b.id}", json.dumps(["codex-bbbb", "codex-cccc"])))
+    upgraded = Store(store.url)
+    assert not upgraded._one("SELECT 1 FROM settings WHERE key=?", (f"approvers:{b.id}",))
+    upgraded.touch(b.id, "codex-cccc")
+    assert upgraded.coordinators(b.id) == ["codex-bbbb"]
+    upgraded.decide(b.id, ask.id, True, by="codex-bbbb")
+    upgraded.agent_goal(b.id, "codex-bbbb", "acorn4", "Check release", None)
+    upgraded.end_session(b.id, "codex-cccc")
+    assert any("agent goal" in m.content for m in upgraded.unread(b.id, "codex-bbbb", wake_only=True))
+    upgraded.set_coordinators(b.id, [])
+    reopened = Store(store.url)
+    assert reopened.coordinators(b.id) == []
+    assert not reopened.unread(b.id, "codex-bbbb", wake_only=True)
+    another = reopened.post(key, "codex-aaaa", "Ship release?", "approval")
+    assert not needs(reopened, b.id, "codex-bbbb", [another])
+    with pytest.raises(BoardError, match="coordinator"):
+        reopened.decide(b.id, another.id, True, by="codex-bbbb")
 
 
 def test_viewer_lists_and_decides(store, board):
@@ -73,7 +111,7 @@ def test_viewer_lists_and_decides(store, board):
     assert verdicts(store, b, ask) == [f"@pika DENIED #{ask.id}"] and v.board(b.id)["waiting"] == []
 
 
-def test_approver_rejoins_and_nobody_posts_as_the_user(db_url):
+def test_active_coordinator_restarts_but_nickname_reuse_does_not_grant_approval(db_url):
     async def run():
         async with stdio_client(_params(db_url, "codex", HUDDLEHUT_SESSION="t1")) as (r, w), ClientSession(r, w) as s:
             await s.initialize()
@@ -82,15 +120,21 @@ def test_approver_rejoins_and_nobody_posts_as_the_user(db_url):
             assert "APPROVED #1" in await _call(s, "post", content="Run S9m?", kind="approval")
         st = Store(db_url)
         b = st.board_for_key(key)
-        st.set_approvers(b.id, ["button3"])
-        st.end_session(b.id, me)
+        st.set_coordinators(b.id, [me])
         ask = st.post(key, "codex-aaaa", "Run R10?", "approval")
-        async with stdio_client(_params(db_url, "codex", HUDDLEHUT_SESSION="t2")) as (r, w), ClientSession(r, w) as s:
+        async with stdio_client(_params(db_url, "codex", HUDDLEHUT_SESSION="t1")) as (r, w), ClientSession(r, w) as s:
             await s.initialize()
             assert f"you={me}]" in await _call(s, "join_board", key=key, nickname="button3")
             assert "never their own" in await _call(s, "decide", id=1, approved=True)
             assert (await _call(s, "decide", id=ask.id, approved=True)).startswith("ok #")
-        assert any("rejoined from a new session" in m.content for m in st.all_messages(b.id))
+        st.end_session(b.id, me)
+        assert st.coordinators(b.id) == []
+        another = st.post(key, "codex-aaaa", "Run R11?", "approval")
+        async with stdio_client(_params(db_url, "codex", HUDDLEHUT_SESSION="t2")) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            assert f"you={me}]" in await _call(s, "join_board", key=key, nickname="button3")
+            assert "coordinator" in await _call(s, "decide", id=another.id, approved=True)
+        assert another in st.open_items(b.id)
         params = _params(db_url, "User", HUDDLEHUT_EXACT_NAME="1", CLAUDE_CODE_SESSION_ID="s")   # never as the user
         async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
             await s.initialize()

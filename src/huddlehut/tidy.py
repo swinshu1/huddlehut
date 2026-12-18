@@ -51,4 +51,4 @@ def _tidy_prose(text: str) -> str:
     out = re.sub(r"(tests pass)(?:\s*[,;]\s*tests pass)+", r"\1", out)  # "12 pass, all tests pass"
     if out != text:  # only parentheses this emptied, e.g. "(474 passed in 3s)"; never a written "()"
         out = re.sub(r"\(\s*\)", "", out)
-    return re.sub(r"\s{2,}", " ", out)
+    return re.sub(r"[ \t]{2,}", " ", out)  # preserve paragraph and block boundaries

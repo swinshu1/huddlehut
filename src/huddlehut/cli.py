@@ -11,9 +11,8 @@ import os
 import sys
 
 from .compact import compact, join_board
-from .distill import distill
 from .service import DEFAULT_AGENT, board_summary
-from .store import MESSAGE_KINDS, USER, BoardError, Store, fmt_messages
+from .store import MESSAGE_KINDS, USER, BoardError, Store, fmt_messages, setting
 
 
 def _print_msgs(msgs) -> None:
@@ -22,6 +21,8 @@ def _print_msgs(msgs) -> None:
 
 def _distill(store: Store, board_id: str) -> int:
     try:
+        from .distill import distill
+
         lessons = distill(store, board_id)
     except Exception as e:
         print(f"distillation failed: {type(e).__name__}: {e}\nretry with: huddlehut distill {board_id}", file=sys.stderr)
@@ -56,6 +57,7 @@ def main(argv: list[str] | None = None) -> int:
     po = keyed("post", help="post a message")
     po.add_argument("content")
     po.add_argument("--kind", default="note", choices=MESSAGE_KINDS)
+    po.add_argument("--delivery", default="auto", choices=("auto", "fyi", "update", "action"))
     po.add_argument("--reply-to", type=int, default=None, help="id of the question/blocker this answers")
 
     w = keyed("wait", help="block until a new message arrives")
@@ -80,7 +82,9 @@ def main(argv: list[str] | None = None) -> int:
     d = sub.add_parser("distill", help="(re)run distillation for a closed board by id, e.g. after a failure")
     d.add_argument("board_id")
 
-    cf = sub.add_parser("config", help="show or set where boards are stored")
+    cf = sub.add_parser("config", help="configure board storage, display name and Codex wakes")
+    cf.add_argument("--codex-fallback", choices=("off", "queue"),
+                    help="queue a visible board reminder if another Codex app owns the thread (default: off)")
     cf.add_argument("--database-url", help="postgresql://... for a shared database; '' for local SQLite")
     cf.add_argument("--name", help="your name on the boards, shown instead of 'user' ('' resets it)")
 
@@ -104,6 +108,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if a.cmd == "config":
             print(install.set_database(a.database_url) if a.database_url is not None else install.describe())
+            if a.codex_fallback is not None:
+                install.set_setting("codex_fallback", a.codex_fallback)
+            print(f"Codex wake fallback: {setting('codex_fallback') or 'off'}")
             if a.name is not None:
                 try:
                     print(f"You're {Store().set_user_name(a.name)} on the boards.")
@@ -143,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"# {board.name}  [{board.project}]  status={board.status}")
             _print_msgs(msgs)
         elif a.cmd == "post":
-            m = store.post(a.key, a.agent, a.content, a.kind, a.reply_to)
+            m = store.post(a.key, a.agent, a.content, a.kind, a.reply_to, delivery=a.delivery)
             print(f"posted #{m.id}")
         elif a.cmd == "wait":
             board, msgs = store.wait_for_messages(a.key, a.since, a.timeout)

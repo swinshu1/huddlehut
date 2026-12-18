@@ -41,7 +41,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .mentions import needs as _needs_me  # noqa: F401  (hooks and the wake service ask it)
+from .mentions import wake_requests
 
 HOME = Path(os.environ.get("HUDDLEHUT_HOME", Path.home() / ".huddlehut"))
 SESSIONS = HOME / "sessions"
@@ -49,7 +49,8 @@ MARKER = re.compile(r"\[(b_[0-9a-f]{8}) you=([\w.-]+)\]")
 SUBAGENT_DONE_TOOLS = re.compile(r"^collaboration.*(wait|close)")  # Codex: a parent waited on or closed a subagent
 KEY = re.compile(r"\bbrd_[\w-]{16,}")
 BOARD_TOOL = re.compile(r"^mcp__.*huddlehut.*__")  # Codex reports calls made from code-mode scripts by this name too
-RISKY_GIT = re.compile(r"\bgit\b.*\b(commit|stash|reset|checkout|restore|clean)\b")
+RISKY_GIT = re.compile(r"\bgit\b.*\b(commit|stash|reset|checkout|restore|clean)\b", re.S)
+AMBIGUOUS_GIT_ARG = re.compile(r"[$`{}]|^[<>&|()]*[<>][<>&|()]*$")
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}  # Claude Code; Codex edits via apply_patch
 INTERVAL = float(os.environ.get("HUDDLEHUT_HOOK_INTERVAL", "5"))
 WAIT_SECONDS = float(os.environ.get("HUDDLEHUT_WAIT_SECONDS", "14400"))  # idle agents stay wakeable for 4h
@@ -58,10 +59,11 @@ WAIT_GRACE = 3  # let the synchronous Stop hook claim anything already unread
 GIT_INFO_TTL = 60
 MAX_LINES = 15
 MAX_CHARS = 4000  # under Codex's ~2.5K-token and Claude Code's 10K-char hook output caps
-# Appended where an agent is about to talk to the user (stop, wake): board traffic belongs on the board.
-USER_QUIET = "The user doesn't see the board; tell them only if they need to act or decide."
-# Ends a wake: the woken turn's reply lands in the user's chat although the user asked nothing.
-WOKEN = 'Answer on the board. Reply here with just "ok" unless the user needs to act.'
+USER_QUIET = ("Before asking, call read_messages(check_questions=True). "
+              "Only the first asker should request user input if still needed.")
+# Keep wake signals independent of board names, posts and other participants.
+WAKE_NOTICE = ("[huddlehut] Call read_messages() first. If disconnected, retry with your board key. "
+               "Reply only on the board. " + USER_QUIET)
 
 
 # ---- per-client-session link state (a small local file) ---------------------
@@ -90,6 +92,9 @@ def save(session_id: str, state: dict) -> None:
 
 
 def unlink(session_id: str) -> None:
+    from .usage import capture
+
+    capture(SESSIONS, session_id, load(session_id))
     _state_path(session_id).unlink(missing_ok=True)
 
 
@@ -136,30 +141,55 @@ def _head(cwd: str | None) -> tuple[str, str, float, str] | None:
     return full, short, float(ts or 0), subject
 
 
-def _changed_files(cwd: str, staged_only: bool) -> set[str]:
+def _changed_files(cwd: str, staged_only: bool, paths: tuple[str, ...]) -> set[str]:
     def lines(*args):
-        return {ln for ln in (_git(cwd, *args) or "").splitlines() if ln}
+        return {name for name in (_git(cwd, *args, "-z", "--", *paths) or "").split("\0") if name}
 
     files = lines("diff", "--cached", "--name-only")
     if not staged_only:
-        files |= lines("diff", "--name-only") | lines("ls-files", "--others", "--exclude-standard")
+        files |= lines("diff", "--name-only") | lines("ls-files", "--full-name", "--others", "--exclude-standard")
     return files
 
 
-def _risky_git(command: str) -> tuple[str, bool, str | None] | None:
-    """(verb for the warning, staged_only, -C dir) if the command would commit, stash or discard
-    changes; None for safe commands. Stash/reset/checkout/restore/clean hit the whole tree."""
+def _commit_paths(args: list[str]) -> tuple[str, ...]:
+    """Find common commit pathspecs. An unknown option keeps the broader protection."""
+    value_flags = {"-m", "-F", "-C", "-c", "-t", "--message", "--file", "--reuse-message", "--reedit-message",
+                   "--template", "--author", "--date", "--fixup", "--squash", "--trailer", "--cleanup"}
+    switches = {"--all", "--include", "--only", "--amend", "--no-edit", "--quiet", "--verbose", "--signoff",
+                "--no-signoff", "--allow-empty", "--no-verify"}
+    paths = []
+    tokens = iter(args)
+    for arg in tokens:
+        if arg == "--":
+            return (*paths, *tokens)
+        if arg in value_flags or re.fullmatch(r"-[aioqsvne]+[mFCct]", arg):
+            next(tokens, None)
+        elif arg.startswith("-"):
+            known = (arg in switches or arg.partition("=")[0] in value_flags
+                     or re.fullmatch(r"-[aioqsvne]+", arg) or re.match(r"^-[aioqsvne]*[mFCct].", arg))
+            if not known:
+                return ()
+        else:
+            paths.append(arg)
+    return tuple(paths)
+
+
+def _risky_git(command: str):
+    """Yield the checkout and affected paths of each relevant Git command in the shell input."""
     import shlex
 
-    try:  # punctuation_chars splits out && ; | while keeping quoted text (commit messages) whole
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    try:
+        lexer = shlex.shlex(command.replace("\\\n", ""), posix=True, punctuation_chars="();<>|&\n")
+        lexer.whitespace = " \t\r"
         lexer.whitespace_split = True
         tokens = list(lexer)
+        parsed = True
     except ValueError:
         tokens = command.split()
+        parsed = False
     segments, cur = [], []
     for tok in tokens:
-        if tok and set(tok) <= set("&|;"):
+        if tok and set(tok) <= set("&|;()\n"):
             segments.append(cur)
             cur = []
         else:
@@ -179,20 +209,32 @@ def _risky_git(command: str) -> tuple[str, bool, str | None] | None:
         if i >= len(t):
             continue
         sub, rest = t[i], t[i + 1:]
+        # A shell operator or expansion can look like a pathspec to shlex. Check the whole checkout then.
+        scoped = parsed and not any(AMBIGUOUS_GIT_ARG.search(arg) for arg in rest)
+        explicit_paths = tuple(rest[rest.index("--") + 1:]) if scoped and "--" in rest else ()
         if sub == "add" and any(a in ("-A", "--all", ".", "-u", "--update") for a in rest):
             adds_all = True
         elif sub == "commit":
+            if not scoped or any(a == "--include" or re.match(r"^-[aoqsvne]*i", a) for a in rest):
+                yield "commit", False, cdir, ()
+                continue
             all_flag = adds_all or any(a in ("-a", "--all") or re.fullmatch(r"-\w*a\w*", a) for a in rest)
-            return "commit", not all_flag, cdir
+            paths = _commit_paths(rest)
+            yield "commit", not (all_flag or paths), cdir, paths
         elif sub == "stash" and (not rest or rest[0] in ("push", "save", "-u", "--include-untracked", "-a")):
-            return "stash away", False, cdir
+            yield "stash away", False, cdir, explicit_paths
         elif sub == "reset" and "--hard" in rest:
-            return "discard", False, cdir
-        elif sub in ("checkout", "restore") and "." in rest and "--staged" not in rest:
-            return "discard", False, cdir
+            yield "discard", False, cdir, ()
+        elif sub == "checkout" and ("--" in rest or "." in rest):
+            paths = (".",) if scoped and "--" not in rest else explicit_paths
+            if paths or not scoped:
+                yield "discard", False, cdir, paths
+        elif sub == "restore" and (("--staged" not in rest and "-S" not in rest) or "--worktree" in rest or "-W" in rest):
+            paths = tuple(a for a in rest if not a.startswith("-")) if scoped and "--" not in rest else explicit_paths
+            if paths or not scoped:
+                yield "discard", False, cdir, paths
         elif sub == "clean" and any(re.fullmatch(r"-\w*f\w*", a) for a in rest):
-            return "delete", False, cdir
-    return None
+            yield "delete", False, cdir, explicit_paths
 
 
 def _tool_input(inp: dict) -> dict:
@@ -232,35 +274,22 @@ def _holders(store, board_id: str, conflicts) -> list[str]:
     ]
 
 
+def _new_edit_conflicts(state: dict, conflicts: list) -> list:
+    """Warn once per path and holder across pre- and post-edit hooks."""
+    warned = set(state.get("guard_passed", []))
+    fresh = [(p, c) for p, c in conflicts if f"edit:{p}:{c['agent']}" not in warned]
+    if fresh:
+        state["guard_passed"] = sorted(warned | {f"edit:{p}:{c['agent']}" for p, c in fresh})
+    return fresh
+
+
 # ---- message selection and rendering ----------------------------------------
-
-
-def _render(store, msgs) -> str:
-    from .compact import render_entries
-
-    omitted = max(0, len(msgs) - MAX_LINES)
-    text = render_entries(store, msgs[omitted:])
-    if len(text) > MAX_CHARS:
-        text = text[-MAX_CHARS:].split("\n", 1)[-1]
-    if omitted:
-        text = f"(+{omitted} earlier: read_messages(since_id={msgs[0].id - 1}))\n" + text
-    return text
 
 
 def _open_promises(store, board_id: str, me: str) -> list:
     return [m for m in store.open_items(board_id) if m.kind == "promise" and m.author == me]
 
 
-def _take_unread(store, state: dict):
-    """Unread messages from others; advances the shared cursor past them."""
-    msgs = store.unread(state["board"], state["me"])
-    if msgs:
-        store.set_cursor(state["board"], state["me"], msgs[-1].id)
-    return msgs
-
-
-# An agent whose last reply waits on the user can't act on board traffic anyway; holding it from
-# stopping or waking it would just make it chat in the user's window. Its next turn gets the news.
 def awaiting_user(last_reply: str | None) -> bool:
     if not last_reply:
         return False
@@ -390,15 +419,14 @@ def _restarted(sid: str, state: dict, new: str) -> dict:
                     f"To stay {nick}: join_board(key={key}, nickname={nick!r}, ticket={state['ticket']!r})")
 
 
-def _went_idle(inp: dict) -> None:
+def _went_idle(inp: dict, waiting: bool) -> None:
     """A Codex thread ended its turn: mark it idle (and whether it waits on the user) and make sure
     the wake service runs, so the board can wake it later."""
     sid = inp.get("session_id") or ""
     state = load(sid)
     if not state:
         return
-    state |= {"client": "codex", "stopped_at": time.time(),
-              "awaiting_user": awaiting_user(inp.get("last_assistant_message"))}
+    state |= {"client": "codex", "stopped_at": time.time(), "awaiting_user": waiting}
     if inp.get("cwd"):
         state["cwd"] = inp["cwd"]
     if inp.get("transcript_path"):
@@ -420,9 +448,15 @@ def post_tool(inp: dict, client: str) -> dict | None:
     if client == "codex" and not parent and SUBAGENT_DONE_TOOLS.match(tool):
         end_subagents(sid)  # it waited on or closed its subagents: end the ones that finished
     if BOARD_TOOL.match(tool):
+        state = load(sid)
+        if state and tool.endswith("__leave_board"):
+            # A later tool would mark the member active again. A failed leave keeps the link.
+            member = _store().presence(state["board"]).get(state["me"])
+            if member and member["state"] == "left":
+                unlink(sid)
+            return None
         response = json.dumps(inp.get("tool_response"), ensure_ascii=False)
         m = MARKER.search(response)
-        state = load(sid)
         if m and client == "codex" and not parent and state.get("board") == m.group(1) \
                 and state.get("me") not in (None, m.group(2)) and state.get("restart_nags", 0) < RESTART_NAGS:
             return _restarted(sid, state, m.group(2))
@@ -430,6 +464,10 @@ def post_tool(inp: dict, client: str) -> dict | None:
             head = _head(cwd)
             # rejoining the same board keeps what the hooks track; a Codex wake in progress belongs to the thread
             same = state.get("board") == m.group(1) and state.get("me") == m.group(2)
+            if state and not same:
+                from .usage import capture
+
+                capture(SESSIONS, sid, state)
             keep = state if same else {k: v for k, v in state.items() if k == "waking_until"}
             state = {**{k: v for k, v in keep.items() if k not in ("restart_nags", "ticket", "ticket_at")},
                      "board": m.group(1), "me": m.group(2), "checked": 0, "last_sha": head[0] if head else None}
@@ -439,6 +477,9 @@ def post_tool(inp: dict, client: str) -> dict | None:
                 state["key"] = key.group(0)
             if parent:
                 state["parent"] = parent  # its parent's hooks end it
+            if cwd and not same:
+                info = _git_info(state, cwd)
+                _store().touch(state["board"], state["me"], cwd, info["toplevel"], info["branch"])
         if state:
             _seen(state, inp, client, now)
             save(sid, state)
@@ -456,10 +497,9 @@ def post_tool(inp: dict, client: str) -> dict | None:
         from .claims import normalize
 
         top = _git_info(state, cwd).get("toplevel")
-        mine = set(state.get("mine", []))
         # only files inside the repo are shared work; scratch files elsewhere stay private
         fresh = [p for p in dict.fromkeys(normalize(e, top, cwd) for e in edited)
-                 if p not in mine and not os.path.isabs(p)]
+                 if not os.path.isabs(p)]
     if not committed and not fresh and now - state.get("checked", 0) < INTERVAL:
         save(sid, state)
         return None
@@ -467,14 +507,14 @@ def post_tool(inp: dict, client: str) -> dict | None:
     store = _store()
     board = store.get_board(state["board"])
     notes = []
+    info = _git_info(state, cwd)
+    store.touch(board.id, state["me"], cwd, info.get("toplevel"), info.get("branch"))
 
-    if fresh and board.status == "open":  # editing a file claims it: the inventory fills itself in
+    if fresh and board.status == "open":  # A repeated edit renews an active lock on this path.
         top = (state.get("git") or {}).get("toplevel")
         conflicts = store.claim(board.id, state["me"], fresh, top)
-        held = {p for p, _ in conflicts}
-        state["mine"] = sorted(set(state.get("mine", [])) | (set(fresh) - held))
-        if conflicts:
-            notes += [f"you edited {line}. Tell them on the board." for line in _holders(store, board.id, conflicts)]
+        if fresh_conflicts := _new_edit_conflicts(state, conflicts):
+            notes += [f"you edited {line}. Tell them on the board." for line in _holders(store, board.id, fresh_conflicts)]
 
     if committed and board.status == "open":
         head = _head(cwd)
@@ -484,12 +524,8 @@ def post_tool(inp: dict, client: str) -> dict | None:
             store.post_to(board, state["me"], f"committed {head[1]} ({branch}): {_snip(head[3], 80)}", "result")
             done = [f for f in (_git(cwd, "show", "--name-only", "--format=", "HEAD") or "").splitlines() if f]
             if done:  # committed work is checkpointed: free those files for others
-                store.release(board.id, state["me"], done)
-                state["mine"] = sorted(set(state.get("mine", [])) - set(done))
+                store.release(board.id, state["me"], done, _git_info(state, cwd).get("toplevel"))
 
-    info = _git_info(state, cwd)
-    store.touch(board.id, state["me"], cwd, info.get("toplevel"), info.get("branch"))
-    store.set_waiting(board.id, state["me"], None)  # working again: whatever it waited on was answered
     if board.status == "open" and not store.nicknames(board.id).get(state["me"]):
         # sessions that joined before nicknames existed: give them one and say so, once
         nick, _ = store.set_nickname(board.id, state["me"])
@@ -509,20 +545,22 @@ def post_tool(inp: dict, client: str) -> dict | None:
                 )
         state["warned_shared"] = sorted(warned)
 
-    msgs = _take_unread(store, state)
+    from .compact import render_inbox, take_inbox
+
+    msgs, more = take_inbox(store, board.id, state["me"], MAX_LINES, MAX_CHARS)
+    text = render_inbox(store, state["me"], msgs, flag=False) + ("\nMore unread: read_messages()" if more else "")
     save(sid, state)
     if board.status != "open":
         unlink(sid)
-        extra = "\n" + _render(store, msgs) if msgs else ""
+        extra = "\n" + text if text else ""
         return _context("PostToolUse", f"[huddlehut] board {board.name} was closed.{extra}")
-    parts = [f"[huddlehut {board.name}] new from others:\n" + _render(store, msgs)] if msgs else []
+    parts = [f"[huddlehut {board.name}] new from others:\n" + text] if text else []
     parts += [f"[huddlehut] {n}" for n in notes]
     return _context("PostToolUse", "\n".join(parts)) if parts else None
 
 
 def pre_tool(inp: dict, client: str) -> dict | None:
-    """Speed bumps: editing a file another active agent holds, or committing/discarding files
-    another active agent holds. The first attempt is blocked with the reason; retrying proceeds."""
+    """Warn on overlapping edits and protect another agent's work from Git changes."""
     tool = inp.get("tool_name") or ""
     tool_input = _tool_input(inp)
     if tool in EDIT_TOOLS or tool == "apply_patch":
@@ -536,36 +574,40 @@ def pre_tool(inp: dict, client: str) -> dict | None:
     state = load(sid)
     if not state:
         return None
-    risky = _risky_git(command)
-    if not risky:
-        return None
-    verb, staged_only, cdir = risky
     cwd = inp.get("cwd") or "."
-    gdir = os.path.join(cwd, cdir) if cdir else cwd
-    toplevel = _git(gdir, "rev-parse", "--show-toplevel")
-    if not toplevel:
-        return None
-    files = _changed_files(gdir, staged_only)
-    if not files:
-        return None
-    store = _store()
-    conflicts = store.conflicts(state["board"], state["me"], sorted(files), toplevel)
+    store = None
+    conflicts = {}
+    verbs = set()
+    for verb, staged_only, cdir, paths in _risky_git(command):
+        gdir = os.path.join(cwd, cdir) if cdir else cwd
+        toplevel = _git(gdir, "rev-parse", "--show-toplevel")
+        if not toplevel:
+            continue
+        files = _changed_files(gdir, staged_only, paths)
+        if not files:
+            continue
+        if store is None:
+            store = _store()
+        found = store.conflicts(state["board"], state["me"], sorted(files), toplevel)
+        locked = [(p, c) for p, c in found if c.get("locked")]
+        if locked:
+            return _deny(
+                f"[huddlehut] This would {verb} locked files:\n" + "\n".join(_holders(store, state["board"], locked))
+                + "\nAsk them to unlock (files(unlock=[...])), or leave those files out (git commit <paths>)."
+            )
+        if found:
+            verbs.add(verb)
+            conflicts.update({(p, c["agent"]): (p, c) for p, c in found})
     if not conflicts:
         return None
-    locked = [(p, c) for p, c in conflicts if c.get("locked")]
-    if locked:  # a lock is a hard stop until its holder unlocks, leaves, or goes idle
-        return _deny(
-            f"[huddlehut] This would {verb} locked files:\n" + "\n".join(_holders(store, state["board"], locked))
-            + "\nAsk them to unlock (files(unlock=[...])), or leave those files out (git commit <paths>)."
-        )
     digest = hashlib.sha1(command.encode()).hexdigest()[:12]
     if digest in state.get("guard_passed", []):
         return None  # second attempt: the agent has seen the warning and chose to proceed
     state.setdefault("guard_passed", []).append(digest)
     save(sid, state)
     return _deny(
-        f"[huddlehut] This would {verb} files another agent is working on:\n"
-        + "\n".join(_holders(store, state["board"], conflicts))
+        f"[huddlehut] This would {' or '.join(sorted(verbs))} files another agent is working on:\n"
+        + "\n".join(_holders(store, state["board"], conflicts.values()))
         + "\nLikely their unfinished work. Commit only your own files (git commit <paths>) or ask on the "
         "board first. Run the same command again to proceed anyway."
     )
@@ -583,29 +625,25 @@ def _guard_edit(inp: dict, tool: str, tool_input: dict, client: str) -> dict | N
 
     cwd = inp.get("cwd")
     top = _git_info(state, cwd).get("toplevel")
-    mine, passed = set(state.get("mine", [])), set(state.get("guard_passed", []))
-    todo = [p for p in dict.fromkeys(normalize(x, top, cwd) for x in paths) if p not in mine and not os.path.isabs(p)]
+    todo = [p for p in dict.fromkeys(normalize(x, top, cwd) for x in paths) if not os.path.isabs(p)]
     if not todo:
         save(sid, state)
-        return None  # own files: no database needed
+        return None
     store = _store()
     conflicts = store.conflicts(state["board"], state["me"], todo, top)
     locked = [(p, c) for p, c in conflicts if c.get("locked")]
-    soft = [(p, c) for p, c in conflicts if not c.get("locked") and f"edit:{p}" not in passed]
-    if soft:
-        state["guard_passed"] = sorted(passed | {f"edit:{p}" for p, _ in soft})
-    save(sid, state)
-    if locked:  # hard stop until the holder unlocks, leaves, or goes idle
+    if locked and os.environ.get("HUDDLEHUT_EDIT_LOCK_MODE") != "advisory":
+        save(sid, state)
         return _deny(
             "[huddlehut] Locked: " + "; ".join(_holders(store, state["board"], locked))
             + ". Ask them to unlock on the board, or pick other work."
         )
-    if not soft:
+    fresh = _new_edit_conflicts(state, conflicts)
+    save(sid, state)
+    if not fresh:
         return None
-    return _deny(
-        "[huddlehut] " + "; ".join(_holders(store, state["board"], soft))
-        + ". They're probably mid-edit. Ask on the board or pick other work. Edit again to proceed anyway."
-    )
+    return _context("PreToolUse", "[huddlehut] " + "; ".join(_holders(store, state["board"], fresh))
+                    + ". Coordinate the overlapping edit on the board.")
 
 
 def session_start(inp: dict, client: str) -> dict | None:
@@ -625,57 +663,81 @@ def session_start(inp: dict, client: str) -> dict | None:
     if board.status != "open":
         unlink(sid)
         return None
-    text, last_id = render_view(store, board)
-    store.set_cursor(board.id, state["me"], last_id)
-    tail = "" if source == "compact" else "\nSession resumed: join_board(key) again before posting."
+    # A compact view can omit a pending ping. Only an inbox read should consume it.
+    cursor = store.get_cursor(board.id, state["me"]) or 0
+    waking = state.get("waking_until", 0) > time.time()
+    if waking and source == "resume":
+        return None  # The app server supplies the same notice when it starts the turn.
+    if waking or state.get("notified", 0) > cursor:
+        return _context("SessionStart", WAKE_NOTICE)
+    text, _ = render_view(store, board, reader=state["me"])
+    tail = "" if source == "compact" else "\nIf disconnected, retry paired join_board(nickname=...) or read_messages(key=...)."
     return _context("SessionStart", f"[huddlehut] you are {state['me']} on this board:\n{text}{tail}")
 
 
+def _has_waiting_card(store, state: dict) -> bool:
+    return bool(store.presence(state["board"]).get(state["me"], {}).get("waiting"))
+
+
 def stop(inp: dict, client: str) -> dict | None:
-    if client == "codex":
-        end_subagents(inp.get("session_id") or "")
-    out = _stop(inp, client)
-    if out is None and client == "codex":
-        _went_idle(inp)  # Codex can't be rewoken by a hook; the wake service resumes it instead
-    return out
-
-
-def _stop(inp: dict, client: str) -> dict | None:
-    if inp.get("stop_hook_active"):
-        return None  # already continued once for this stop; don't loop
     sid = inp.get("session_id") or ""
+    if client == "codex":
+        end_subagents(sid)
     state = load(sid)
     if not state:
         return None
     store = _store()
     last = inp.get("last_assistant_message")
-    if awaiting_user(last):
-        # waiting on the user: pin it in the viewer, let it stop; board news arrives on its next turn
-        store.set_waiting(state["board"], state["me"], last)
+    waiting = awaiting_user(last)
+    # A board wake can finish quietly while a separate chat question still needs an answer.
+    board_turn = state.pop("board_turn", False)
+    if board_turn:
+        save(sid, state)
+    if board_turn and _has_waiting_card(store, state):
+        waiting = True
+    elif not inp.get("stop_hook_active"):
+        store.set_waiting(state["board"], state["me"], last if waiting else None)
+    out = None if inp.get("stop_hook_active") else _continuation(store, sid, state, waiting)
+    if out is None and client == "codex":
+        _went_idle(inp, waiting)  # Codex can't be rewoken by a hook; the wake service resumes it instead
+    return out
+
+
+def new_notice(state: dict, urgent: list) -> bool:
+    """Signal each urgent post once, even if the agent stops again before reading the inbox."""
+    if not urgent:
+        return False
+    state["board_turn"] = True  # also for a Codex retry of a still-unread Stop notice
+    if urgent[-1].id <= state.get("notified", 0):
+        return False
+    state["notified"] = urgent[-1].id
+    return True
+
+
+def _continuation(store, sid: str, state: dict, waiting: bool) -> dict | None:
+    urgent = wake_requests(store, state, waiting=waiting)
+    if waiting and not urgent:
         return None
-    store.set_waiting(state["board"], state["me"], None)
-    msgs = store.unread(state["board"], state["me"])
-    urgent = _needs_me(store, state["board"], state["me"], msgs)
     reminded = set(state.get("reminded", []))
     promises = [m for m in _open_promises(store, state["board"], state["me"]) if m.id not in reminded]
-    if not urgent and not promises:
-        return None
+    notice = new_notice(state, urgent)
     parts = []
-    if urgent:
-        store.set_cursor(state["board"], state["me"], msgs[-1].id)
-        parts.append("[huddlehut] unread, needs you before stopping:\n" + _render(store, msgs))
+    if notice:
+        parts.append(WAKE_NOTICE)
     if promises:
         state["reminded"] = sorted(reminded | {m.id for m in promises})
-        save(sid, state)
         parts.append(
             "[huddlehut] open promises you made; others may be waiting:\n"
             + "\n".join(f"#{m.id}: {_snip(m.content, 100)}" for m in promises)
             + "\nKeep one with post(..., reply_to=<id>), or post an update if it's delayed."
         )
-    text = "\n".join(parts + [USER_QUIET])
-    if client == "codex":
-        return {"decision": "block", "reason": text}
-    return _context("Stop", text)
+    if not parts:
+        return None
+    save(sid, state)
+    if not notice:
+        parts.append(USER_QUIET)
+    text = "\n".join(parts)
+    return {"decision": "block", "reason": text}
 
 
 def session_end(inp: dict, client: str) -> dict | None:
@@ -691,42 +753,38 @@ def session_end(inp: dict, client: str) -> dict | None:
 def wait(inp: dict, client: str) -> int:
     """Background waiter (Claude Code asyncRewake): exit 2 + stderr wakes the idle agent."""
     sid = inp.get("session_id") or ""
-    state = load(sid)
-    if not state or awaiting_user(inp.get("last_assistant_message")):
-        return 0  # not on a board, or waiting on the user: don't wake it before they answer
-    found = watch(sid)
-    if not found:
+    if not watch(sid, waiting=awaiting_user(inp.get("last_assistant_message"))):
         return 0
-    store, _, msgs = found
-    board = store.get_board(state["board"])
-    print(f"[huddlehut {board.name}] new for you:\n" + _render(store, msgs) + "\n" + WOKEN, file=sys.stderr)
+    print(WAKE_NOTICE, file=sys.stderr)
     return 2
 
 
-def watch(sid: str):
-    """After a linked session goes idle, wait up to WAIT_SECONDS for something that needs it.
-    Returns (store, state, msgs) with the cursor moved past msgs, or None if the agent started working
-    again (post-tool delivers then), a newer watcher took over, or the board closed."""
-    state = load(sid)
-    if not state:
-        return None
+def watch(sid: str, *, waiting: bool = False) -> bool:
+    """Wait for a new urgent post. Only read_messages or active delivery moves the inbox cursor."""
+    if not load(sid):
+        return False
     token, started = uuid.uuid4().hex, time.time()
+    # The synchronous Stop hook may still be updating this link. Register after its grace period.
+    time.sleep(WAIT_GRACE)
+    state = load(sid)
+    if not state or state.get("active", 0) > started:
+        return False
     state["waiter"] = token
     save(sid, state)
-    time.sleep(WAIT_GRACE)
     store = _store()
+    waiting = waiting or _has_waiting_card(store, state)
     while time.time() - started < WAIT_SECONDS:
         state = load(sid)
         if not state or state.get("waiter") != token or state.get("active", 0) > started:
-            return None
-        msgs = store.unread(state["board"], state["me"])
-        if _needs_me(store, state["board"], state["me"], msgs):
-            store.set_cursor(state["board"], state["me"], msgs[-1].id)
-            return store, state, msgs
+            return False
         if store.get_board(state["board"]).status != "open":
-            return None
+            return False
+        urgent = wake_requests(store, state, waiting=waiting)
+        if urgent and load(sid) == state and new_notice(state, urgent):
+            save(sid, state)
+            return True
         time.sleep(WAIT_POLL)
-    return None
+    return False
 
 
 EVENTS = {"post-tool": post_tool, "pre-tool": pre_tool, "session-start": session_start, "stop": stop,

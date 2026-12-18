@@ -1,7 +1,12 @@
 import time
+import urllib.request
+from urllib.error import HTTPError
+
+import pytest
 
 from huddlehut.graph import board_graph, short
 from huddlehut.store import IDLE_AFTER, USER
+from test_goal import board_json, send, served  # noqa: F401
 
 
 def test_short_status_drops_noise_and_keeps_5_to_10_words():
@@ -30,22 +35,27 @@ def test_graph_links_who_waits_on_whom(store):
     assert links[("codex-bbbb", "codex-aaaa")]["open"] is False
 
 
-def test_viewer_serves_the_3d_page_and_graph(store):
-    import json
-    import threading
-    import urllib.request
-    from http.server import ThreadingHTTPServer
-    from huddlehut.viewer import Viewer, make_handler
-    b, _ = store.create_board("b", "p", "codex-aaaa")
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Viewer(store)))
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    base = f"http://127.0.0.1:{httpd.server_port}"
-    try:
-        assert b"3d-force-graph" in urllib.request.urlopen(f"{base}/3d").read()
-        g = json.load(urllib.request.urlopen(f"{base}/api/boards/{b.id}/graph"))
-        assert g["board"] == "b" and g["nodes"][0]["user"]
-    finally:
-        httpd.shutdown()
+def test_graph_toggles_share_the_board_coordinators(served):
+    store, base = served
+    b, key = store.create_board("b", "p", USER)
+    for agent, name in (("lead", "ash"), ("backup", "fig"), ("owner", "bean")):
+        store.set_nickname(b.id, agent, name)
+    assert b"3d-force-graph" in urllib.request.urlopen(f"{base}/3d").read()
+    url = f"{base}/api/boards/{b.id}/coordinators"
+    send(url, {"agents": ["lead"]})
+    send(url, {"agent": "backup", "enabled": True})
+    ask = store.post(key, "owner", "Ship release?", "approval")
+    graph = board_json(base, b.id + "/graph")
+    assert graph["board"] == "b" and graph["nodes"][0]["user"]
+    assert {n["id"] for n in graph["nodes"] if n["coordinator"]} == {"lead", "backup"}
+    assert {link["target"] for link in graph["links"] if link["id"] == ask.id} == {USER, "lead", "backup"}
+    for invalid in ({"agent": "lead", "enabled": "false"}, {"agents": ["owner", "ghost"]},
+                    {"agents": ["lead", "owner"], "previous": ["lead"]}):
+        with pytest.raises(HTTPError):
+            send(url, invalid)
+    assert set(board_json(base, b.id)["coordinators"]) == {"lead", "backup"}
+    send(url, {"agent": "lead", "enabled": False})
+    assert board_json(base, b.id)["coordinators"] == ["backup"]
 
 
 def test_plain_wording_comes_from_claude_once_and_is_cached(monkeypatch):

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Huddle Hut</title>
+<title>huddle hut</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2064%2064%22%20fill%3D%22none%22%20stroke%3D%22%236e6e73%22%20stroke-width%3D%226%22%20stroke-linecap%3D%22round%22%3E%3Cpath%20d%3D%22M8%2038%20A26%2026%200%200%201%2056%2038%22/%3E%3Ccircle%20cx%3D%2221%22%20cy%3D%2246%22%20r%3D%228%22%20fill%3D%22%23AFA9EC%22%20stroke%3D%22none%22/%3E%3Ccircle%20cx%3D%2232%22%20cy%3D%2243%22%20r%3D%228%22%20fill%3D%22%235DCAA5%22%20stroke%3D%22none%22/%3E%3Ccircle%20cx%3D%2243%22%20cy%3D%2246%22%20r%3D%228%22%20fill%3D%22%23ED93B1%22%20stroke%3D%22none%22/%3E%3C/svg%3E">
 <style>
 :root {
@@ -13,6 +13,7 @@
   --line: #ececee;
   --hover: #f5f5f7;
   --attn: #c2410c;
+  --button-radius: 999px;
   --chip-fg: 34%;
   --chip-bg: 94%;
   color-scheme: light;
@@ -49,7 +50,7 @@ h1, h2 { margin: 0; font-weight: 600; }
 .side [aria-current="page"] { background: var(--hover); }
 .side .m { display: block; font-size: 12.5px; color: var(--muted); }
 .side .mem { margin-top: 20px; }
-.me { display: flex; align-items: baseline; gap: 8px; width: 100%; padding: 6px 10px; border-radius: 10px; text-align: left; }
+.me { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 10px; border-radius: var(--button-radius); text-align: left; }
 .me:hover { background: var(--hover); }
 .me .sub { font-size: 12.5px; color: var(--muted); }
 .me-edit { padding: 2px 10px; }
@@ -60,24 +61,146 @@ h1, h2 { margin: 0; font-weight: 600; }
 
 main { padding: 44px clamp(20px, 5vw, 64px) 96px; max-width: 820px; }
 .title { font-size: 22px; letter-spacing: -.01em; }
-.board-heading { display: flex; align-items: baseline; gap: 10px; }
-.board-heading .title { min-width: 0; overflow-wrap: anywhere; }
-.board-heading .edit { flex: none; }
-.meta { color: var(--muted); margin-top: 2px; }
+.board-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px; }
+.board-actions { display: flex; gap: 9px; align-items: center; align-self: start; justify-self: end; }
+.board-actions > * { display: inline-flex; align-items: center; justify-content: center;
+  gap: 7px; height: 36px; padding: 0 15px; border-radius: var(--button-radius); white-space: nowrap;
+  font-size: 13.5px; font-weight: 600; line-height: 1;
+  box-shadow: 0 1px 3px #0000000a, inset 0 0 0 1px color-mix(in srgb, var(--fg) 14%, transparent); }
+.view3d { background: var(--fg); color: var(--bg); }
+.view3d:hover { opacity: .86; }
+#close-board { width: 36px; padding: 0; color: light-dark(#c42532, #ff7b82); background: color-mix(in srgb, currentColor 8%, transparent); box-shadow: none; }
+#close-board:hover { background: color-mix(in srgb, currentColor 16%, transparent); }
+#toggle-usage:hover, #toggle-usage[aria-expanded=true] { background: var(--hover); }
+@media (max-width: 600px), (min-width: 761px) and (max-width: 900px) {
+  .board-actions { grid-row: 1; grid-column: 1 / -1; }
+  .board-head > div:first-child { grid-column: 1 / -1; }
+}
+.board-head > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+.board-heading { display: flex; align-items: center; gap: 4px; width: fit-content; max-width: 100%; }
+.board-heading .title { min-width: 0; line-height: 1.25; }
+.board-head svg, #usage svg:not(.portrait), .me svg { width: 16px; height: 16px; flex: none; pointer-events: none; }
+.pencil { height: 24px; width: 24px; display: inline-grid; place-items: center; flex: none; color: var(--muted); border-radius: var(--button-radius); }
+.board-heading .pencil { width: 30px; height: 30px; }
+.board-heading .pencil + .pencil { margin-left: -4px; }
+#copy-board-code.copied { color: #299571; }
+.pencil, .me svg { opacity: 0; }
+:is(.board-heading,.goal-copy,.goal-head,.milestones li):hover .pencil, .pencil:focus-visible,
+.me:is(:hover,:focus-visible) svg { opacity: 1; }
+@media (hover: none) { .pencil, .me svg { opacity: 1; } }
+.pencil:hover { color: var(--fg); background: var(--hover); }
+.meta { color: var(--muted); margin-top: 3px; font-size: 13px; }
+.meta :is(a, button):hover { text-decoration: underline; color: var(--fg); }
+@media (max-width: 420px) {
+  .board-actions { gap: 6px; }
+  .board-actions > * { gap: 4px; padding: 0 9px; font-size: 12.5px; }
+}
+
+#usage { --sub: color-mix(in srgb, var(--fg) 65%, var(--bg)); --pad: 19px; container-type: inline-size;
+  margin-top: 18px; border: 1px solid var(--line); border-radius: 17px; overflow: hidden;
+  font-size: 13px; font-variant-numeric: tabular-nums; box-shadow: 0 3px 14px #00000008, 0 1px 3px #00000004; }
+#usage > [role=status] { display: block; padding: var(--pad); color: var(--sub); }
+#usage summary { cursor: pointer; list-style: none; }
+#usage summary::-webkit-details-marker { display: none; }
+#usage summary:focus-visible { outline-offset: -3px; }
+.usage-totals { background: color-mix(in srgb, var(--hover) 66%, var(--bg)); display: grid;
+  grid-template-columns: 1.3fr 1fr 1fr; padding: 19px var(--pad); }
+.usage-totals > span:first-child { padding-right: 10px; }
+.usage-totals > span + span { border-left: 1px solid color-mix(in srgb, var(--fg) 10%, transparent); padding-left: 12%; }
+.usage-totals small { display: flex; align-items: center; gap: 6px; color: var(--sub); font-size: 12px; font-weight: 500; }
+.usage-totals strong { display: block; font-size: 26px; line-height: 1.25; margin-top: 5px; font-weight: 620; letter-spacing: -.035em; }
+.usage-totals svg { color: #9589e8; }
+.usage-totals span:nth-child(2) svg { color: #2daf8a; }
+.usage-totals span:last-child svg { color: #df7799; }
+.usage-row { display: grid; grid-template-columns: minmax(0, 1fr) 15% 15% 17%; align-items: center;
+  text-align: right; padding: 11px var(--pad); line-height: 1.4; }
+.usage-row > :first-child { text-align: left; min-width: 0; overflow-wrap: anywhere; }
+.usage-row b { font-weight: 600; }
+.usage-head { color: var(--sub); font-size: 12px; padding-block: 12px 8px; }
+.usage-session, .usage-group, .usage-foot { border-top: 1px solid var(--line); }
+#usage summary:hover { background: color-mix(in srgb, var(--fg) 3%, transparent); }
+.usage-label { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+.usage-label small { color: var(--sub); font-size: 12px; font-weight: 400; }
+#usage .chevron { color: var(--sub); width: 12px; height: 12px; transform: rotate(-90deg); }
+#usage details[open] > summary .chevron { transform: none; }
+.usage-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.usage-tags .who { display: inline-flex; align-items: center; }
+.usage-tags .portrait { flex: none; }
+.usage-tags .session-id { background: var(--hover); color: var(--sub); }
+.usage-group { background: color-mix(in srgb, var(--hover) 50%, var(--bg)); }
+.usage-group .usage-session { background: var(--bg); }
+.usage-group > summary { padding-block: 14px; }
+.usage-foot { color: var(--sub); font-size: 12px; padding: 12px var(--pad); }
+#usage .missing { color: var(--attn); }
+@container (max-width: 535px) {
+  #usage > * { --pad: 12px; }
+  .usage-row { grid-template-columns: minmax(0, 1fr) repeat(2, max(48px, 15%)) max(68px, 19%); font-size: 12px; }
+  .usage-head, .usage-label small { font-size: 11px; }
+  .usage-label { gap: 3px; white-space: nowrap; }
+  .usage-tags { gap: 4px; }
+  .usage-totals { padding-block: 15px; grid-template-columns: minmax(max-content, 1.4fr) 1fr 1fr; }
+  .usage-totals > span + span { padding-left: 10%; }
+  .usage-totals strong { font-size: clamp(16px, 5.6cqi, 23px); }
+  .usage-totals small { font-size: 11px; gap: 4px; }
+  .usage-totals small svg { width: 13px; }
+}
+@container (max-width: 310px) {
+  #usage > * { --pad: 8px; }
+  .usage-row { grid-template-columns: minmax(0, 1fr) 44px 44px 62px; font-size: 11px; }
+  .usage-tags { grid-column: 1 / -1; margin-bottom: 5px; }
+  .usage-tags + span { grid-column: 2; }
+}
+#usage-info-button { display: grid; place-items: center; width: 24px; height: 24px; margin: -4px; border-radius: 50%; }
+#usage-info-button:hover { background: var(--line); }
+#usage-info-button svg { color: var(--sub); width: 14px; }
+#usage-info, #update-agent { max-width: min(280px, 82vw); padding: 13px 16px; color: var(--fg); background: var(--bg);
+  font: 400 13px/1.5 system-ui, sans-serif; border: 1px solid var(--line); border-radius: 13px; box-shadow: 0 4px 24px #0002; }
+@supports (position-area: bottom) {
+  #usage-info, #update-agent { inset: auto; position-area: bottom span-right; position-try-fallbacks: flip-block; margin: 6px 0; }
+}
 .goal { margin: 14px 0 0; max-width: 65ch; }
 
-.goalbox { margin-top: 20px; }
-.goal-head { display: flex; align-items: baseline; gap: 10px; font-size: 12.5px; color: var(--muted); }
-.goal-text { margin: 2px 0 0; max-width: 65ch; font-size: 15.5px; overflow-wrap: anywhere; }
+.goalbox { margin-top: 18px; border: 1px solid var(--line); border-radius: 16px; padding-inline: 16px; }
+.goal-head { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+.goalbox summary { cursor: pointer; }
+.goalbox .goal-summary { display: flex; align-items: center; gap: 9px; padding: 13px 0; list-style: none; font-size: 13px; font-weight: 600; }
+.goal-summary::-webkit-details-marker { display: none; }
+.goal-summary svg, .pencil svg { width: 16px; height: 16px; flex: none; pointer-events: none; }
+.goal-summary .target { color: #9285dc; width: 18px; height: 18px; }
+.goal-summary .chevron { margin-left: auto; color: var(--muted); transform: rotate(-90deg); }
+details[open] > .goal-summary .chevron { transform: none; }
+.goal-summary small { color: var(--muted); font-size: 12px; font-weight: 500; }
+.goal-summary .next { color: var(--attn); }
+.goalbox details[data-goals] { border-top: 1px solid var(--line); }
+.goalbox details[data-goals] .goal-summary { font-weight: 500; }
+.goal-copy { display: flex; align-items: flex-start; gap: 6px; padding-bottom: 12px; }
+.goal-text { margin: 0; line-height: 1.5; white-space: pre-line; overflow-wrap: anywhere; }
+.goal-editor { padding-bottom: 14px; }
+#goal-input { display: block; padding: 10px; border: 1px solid var(--line); background: var(--hover);
+  border-radius: 10px; color: inherit; font: inherit; width: 100%; resize: vertical; }
+.goal-editor .confirm-actions { align-items: center; flex-wrap: wrap; }
+.goal-editor small { margin-left: auto; color: var(--muted); }
 .edit { font-size: 12.5px; color: var(--muted); }
 .edit:hover { color: var(--fg); }
-.progress { display: flex; align-items: center; gap: 10px; margin-top: 12px; font-size: 12.5px; color: var(--muted); }
-.bar { position: relative; flex: 0 1 220px; height: 6px; border-radius: 999px; overflow: hidden;
-  background: linear-gradient(90deg, #AFA9EC, #5DCAA5, #ED93B1); }
+.bar { position: relative; flex: 0 1 130px; height: 5px; border-radius: 999px; overflow: hidden;
+  background: linear-gradient(90deg, #AFA9EC, #5DCAA5); }
 .bar i { position: absolute; top: 0; right: 0; bottom: 0; background: var(--line); transition: width .4s; }
 @media (prefers-reduced-motion: reduce) { .bar i { transition: none; } }
-.milestones { list-style: none; margin: 8px 0 0; padding: 0; }
-.milestones li { display: flex; align-items: flex-start; gap: 10px; padding: 3px 0; }
+.milestones { list-style: none; margin: 0; padding: 0; }
+.milestones li { display: flex; align-items: flex-start; gap: 9px; padding: 10px 0; border-top: 1px solid var(--line); }
+.ms-row .next { padding: 2px 9px; border-radius: var(--button-radius); font-weight: 600; background: color-mix(in srgb, var(--attn) 8%, transparent); }
+.ms-meta { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; margin-top: 5px; }
+.ms-meta > span { display: inline-flex; gap: 4px; align-items: center; }
+.ms-status { --hue: 155; }
+.ms-status.review { --hue: 255; }
+.ms-status.changes, .ms-status.unassigned { --hue: 20; }
+.ms-status.blocked { --hue: 345; }
+@media (max-width: 470px) {
+  .goalbox { padding-inline: 12px; }
+  .goalbox > .goal-summary { flex-wrap: wrap; gap: 6px; }
+  .goal-summary .bar { order: 1; flex-basis: 100%; margin-top: 5px; }
+  .milestones .ms-row { gap: 5px; }
+}
 .check { flex: none; width: 16px; height: 16px; margin-top: 4px; border-radius: 50%; display: inline-grid; place-items: center;
   box-shadow: inset 0 0 0 1.5px var(--muted); }
 button.check:not(:disabled):hover { box-shadow: inset 0 0 0 1.5px var(--fg); }
@@ -85,15 +208,44 @@ button.check:not(:disabled):hover { box-shadow: inset 0 0 0 1.5px var(--fg); }
 .check.on { background: #5DCAA5; box-shadow: none; }
 .check.on::after { content: ""; width: 4px; height: 8px; border: solid #fff; border-width: 0 2px 2px 0; transform: translateY(-1px) rotate(45deg); }
 .check.ghost { box-shadow: inset 0 0 0 1.5px var(--line); }
-.ms-text { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.ms-body { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ms-row { display: flex; align-items: baseline; gap: 8px; }
+.ms-text { min-width: 0; }
 .done .ms-text { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--line); }
 .ms-by { font-size: 12px; margin-left: 4px; text-decoration: none; display: inline-block; }
+.ms-row .edit { margin-left: auto; flex: none; }
+.ms-row .edit + .edit { margin-left: 0; }
+.ms-row .edit:disabled { opacity: .55; cursor: default; }
+.ms-row .edit[aria-expanded="true"] { color: var(--fg); font-weight: 500; }
+.ms-row .next { color: var(--attn); }
+.ms-meta, .ms-hint { font-size: 12.5px; color: var(--muted); }
+.ms-row .pencil { margin-left: auto; align-self: flex-start; }
+.check:disabled:not(.on) { box-shadow: inset 0 0 0 1.5px var(--line); cursor: help; }
+.ms-panel { margin: 8px 0; padding: 12px 14px; border-radius: 12px; background: var(--hover); font-size: 13.5px; }
+.ms-panel p { margin: 0 0 6px; }
+.ms-panel .ms-label { display: block; margin: 0 0 4px; font-weight: 500; }
+.ms-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: 10px; }
+.ms-fields label { min-width: 0; }
+.ms-panel :is(select,textarea) { display: block; width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--bg); color: var(--fg); font: inherit; padding: 6px 8px; resize: vertical; }
+.ms-panel fieldset { border: 0; padding: 0; margin: 10px 0 0; min-width: 0; }
+.ms-panel legend { padding: 0; }
+.ms-choices { max-height: 9em; overflow: auto; }
+.ms-choices label { display: flex; align-items: flex-start; gap: 6px; padding: 2px 0; }
+.ms-choices input { margin: 4px 0 0; accent-color: var(--fg); }
+.ms-panel .confirm-actions, .pair-panel .confirm-actions { flex-wrap: wrap; align-items: center; }
+.ms-panel .ms-hint { margin-top: 6px; }
+.ms-history { border-inline-start: 2px solid var(--line); padding-left: 10px; margin: 8px 0; }
+.ms-history p { white-space: pre-wrap; }
+.ms-panel summary { cursor: pointer; color: var(--muted); }
+.ms-panel details { margin-bottom: 8px; }
 .milestones .end { margin-top: 3px; }
 .milestones li:hover .end { opacity: 1; }
-.add-ms { flex: 1; max-width: 420px; font: inherit; color: var(--fg); background: transparent; border: 0; padding: 0; }
+.milestones .end:disabled { cursor: help; }
+.milestones li:hover .end:disabled { opacity: .5; }
+.add-ms { flex: 1; min-width: 0; max-width: 420px; font: inherit; color: var(--fg); background: transparent; border: 0; padding: 0; }
 .add-ms::placeholder { color: var(--muted); }
 .add-ms:focus { outline: none; }
-.add-ms:focus::placeholder { color: transparent; }
 
 section { margin-top: 40px; }
 section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bottom: 8px; }
@@ -101,11 +253,10 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 .rows > li { display: grid; grid-template-columns: 5.5em minmax(0, 1fr); gap: 14px; padding: 10px 0; border-top: 1px solid var(--line); }
 .rows > li:first-child { border-top: 0; }
 
-.who {
-  display: inline-block; font-weight: 600; font-size: 13px; line-height: 1.5; padding: 0 8px; border-radius: 999px;
+.who, .ms-status, .usage-tags > span {
+  display: inline-block; font-weight: 600; font-size: 13px; line-height: 1.5; padding: 0 8px; border-radius: var(--button-radius);
   color: hsl(var(--hue) 45% var(--chip-fg)); background: hsl(var(--hue) 70% var(--chip-bg));
 }
-.away { display: block; font-size: 12px; color: var(--muted); font-weight: 400; padding-left: 8px; margin-top: 2px; }
 .dim { color: var(--muted); }
 .clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .more { color: var(--muted); font-size: 13px; margin-top: 2px; }
@@ -115,10 +266,13 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 .attn::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--attn); margin-right: 8px; vertical-align: 2px; }
 
 .huddlers { margin-top: 22px; padding: 12px 14px 14px; border-radius: 16px; background: var(--hover); }
-.huddlers-label { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; margin: 0 0 10px; }
+.huddlers-label { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; font-size: 13px; font-weight: 600; margin: 0 0 10px; }
 .huddlers-label svg { width: 22px; height: 15px; color: var(--fg); flex: none; }
 .huddlers-label .count { font-weight: 400; color: var(--muted); }
 .roster { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: baseline; }
+.agent-goal { margin-bottom: 12px; font-size: 13.5px; overflow-wrap: anywhere; }
+.agent-goal-text { margin-top: 4px; white-space: pre-wrap; }
+.agent-goal .edit { margin-left: auto; flex: none; }
 .confirm { margin-top: 16px; padding: 14px 16px; border-radius: 14px; background: var(--hover); }
 .confirm p { margin: 0; max-width: 60ch; }
 .confirm input { width: 100%; max-width: 460px; font: inherit; color: var(--fg); background: var(--bg); border: 0;
@@ -127,16 +281,11 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 .rename-panel { clear: both; }
 .rename-panel input { margin-top: 0; }
 .confirm-actions { display: flex; gap: 8px; margin-top: 12px; }
-.btn { font-size: 13.5px; padding: 5px 14px; border-radius: 999px; box-shadow: 0 0 0 1px var(--line); background: var(--bg); }
+.btn { font-size: 13.5px; padding: 5px 14px; border-radius: var(--button-radius); box-shadow: 0 0 0 1px var(--line); background: var(--bg); }
 .btn:hover { box-shadow: 0 0 0 1px var(--muted); }
 .btn.primary { background: var(--fg); color: var(--bg); box-shadow: none; }
 .btn:disabled { opacity: .6; cursor: default; }
 .err { color: var(--attn); font-size: 13px; margin-top: 8px !important; }
-.view3d { float: right; margin: 3px 0 0 8px; display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600;
-  color: var(--bg); background: var(--fg); padding: 5px 13px 5px 11px; border-radius: 999px; text-decoration: none; }
-.view3d:hover { opacity: .86; } .view3d svg { width: 15px; height: 15px; }
-.closeb { float: right; margin-top: 6px; font-size: 13px; color: var(--muted); padding: 3px 10px; border-radius: 999px; box-shadow: 0 0 0 1px var(--line); }
-.closeb:hover { color: var(--fg); box-shadow: 0 0 0 1px var(--muted); }
 .end { opacity: 0; color: var(--muted); font-size: 14px; line-height: 1; padding: 0 2px; border-radius: 4px; }
 .agent:hover .end, .end:focus-visible { opacity: 1; }
 .end:hover { color: var(--fg); background: var(--bg); }
@@ -144,36 +293,100 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 .roster .agent { display: inline-flex; align-items: baseline; gap: 6px; cursor: default; }
 .ping { border-radius: 999px; }
 .ping:hover .who { box-shadow: 0 0 0 1.5px hsl(var(--hue) 45% var(--chip-fg)); }
-.ping-all { margin-left: auto; font-size: 12.5px; font-weight: 400; color: var(--muted); padding: 1px 10px; border-radius: 999px;
-  box-shadow: 0 0 0 1px var(--line); }
-.ping-all:hover { color: var(--fg); box-shadow: 0 0 0 1px var(--muted); }
-.composer { display: flex; gap: 8px; margin-top: 28px; }
-.composer input { flex: 1; min-width: 0; font: inherit; color: var(--fg); background: var(--bg); border: 0; border-radius: 999px;
-  box-shadow: 0 0 0 1px var(--line); padding: 7px 14px; }
+.roster-actions { display: flex; align-items: center; margin-left: auto; gap: 6px; }
+.roster-actions .btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  min-height: 30px; padding: 4px 10px; font-size: 12.5px; font-weight: 550; line-height: 1.2; }
+.roster-actions svg, .delivery svg { width: 14px; height: 14px; flex: none; color: inherit; pointer-events: none; }
+.composer { display: flex; gap: 8px; margin-top: 28px; height: 38px; }
+.composer input { flex: 1; min-width: 0; font: inherit; color: var(--fg); background: var(--bg); border: 0; border-radius: var(--button-radius);
+  box-shadow: inset 0 0 0 1px var(--line); padding: 0 14px; }
 .composer input:focus { outline: none; box-shadow: 0 0 0 1px var(--fg); }
 .composer input::placeholder { color: var(--muted); }
+.delivery { position: relative; display: flex; align-items: center; }
+.delivery select { appearance: none; height: 100%; padding: 0 29px 0 13px; border: 0; border-radius: var(--button-radius);
+  cursor: pointer; background: var(--hover); color: var(--fg); font: inherit; font-size: 13.5px; line-height: 1; }
+.delivery svg { position: absolute; right: 10px; }
+.delivery-hint { font-size: 12px; color: var(--muted); margin: 4px 0 0 14px; }
+.composer:not(:focus-within) + .delivery-hint.auto { visibility: hidden; }
+.delivery-hint + .stream { margin-top: 6px; }
 .composer + .err { margin-left: 14px !important; }
 .roster .sub { font-size: 12px; color: var(--muted); }
 .roster .reach { font-size: 12px; color: var(--attn); margin-left: 4px; cursor: help; }
-.roster .reach.old { color: var(--muted); }
-.approvers { margin-top: 10px; font-size: 12.5px; color: var(--muted); } .approvers .away { display: inline; }
-.roster .away, .approvers .away { font: inherit; font-size: 12.5px; color: var(--muted); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline dotted; }
+.roster .reach.old { display: grid; place-items: center; margin: 0; cursor: pointer; align-self: center; width: 18px; height: 20px; }
+.reach.old::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.roster .reach.old:hover { color: var(--fg); }
+.coordinators { margin-top: 10px; font-size: 12.5px; overflow-wrap: anywhere; }
+.coordinators .goal-head { flex-wrap: wrap; gap: 4px 10px; }
+.coordinators .roster { margin-top: 6px; }
+.coordinators label { display: flex; gap: 5px; align-items: center; min-height: 26px; cursor: pointer; }
+.coordinators input { margin: 0; accent-color: var(--fg); }
 .waiting { list-style: none; margin: 32px 0 0; padding: 0; }
-.waiting > li { display: grid; grid-template-columns: 5.5em minmax(0, 1fr) auto; gap: 14px; padding: 12px 14px;
+.waiting > li { display: grid; grid-template-columns: minmax(6.5em, max-content) minmax(0, 1fr) auto; gap: 14px; padding: 12px 14px;
   margin-bottom: 8px; border-radius: 12px; background: color-mix(in srgb, var(--attn) 10%, transparent); }
 .waiting .label { font-size: 12.5px; color: var(--attn); padding: 0; margin: 0 0 2px; }  /* not the sidebar .label */
 .waiting .who { align-self: start; justify-self: start; }
 .waiting time { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
 .waiting .answer { display: flex; gap: 8px; margin-top: 8px; }
 .waiting .answer input { flex: 1; min-width: 0; }
-.stream { margin-top: 32px; }
-.dot::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--attn); margin-right: 6px; vertical-align: 2px; }
-.log { list-style: none; margin: 0; padding: 0; }
-.log > li { display: grid; grid-template-columns: 5.5em minmax(0, 1fr) auto; gap: 14px; padding: 7px 0; }
-.log .who { align-self: start; justify-self: start; }
-.log .same .who { visibility: hidden; }
-.log time { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
-.log .re { color: var(--muted); font-size: 13px; }
+.stream { margin-top: 24px; }
+.topic-head, .post-head, .thread-link, .comment-action, .branch-toggle { display: flex; align-items: center; gap: 7px; }
+.topic-head { flex-wrap: wrap; gap: 8px; font-size: 13px; margin-bottom: 6px; }
+.topic-head strong { font-size: 18px; width: 100%; line-height: 1.3; overflow-wrap: anywhere; }
+.topic-head a, .comment-action, .thread-link { font-size: 12.5px; font-weight: 600; border-radius: var(--button-radius); }
+.topic-head a, .comment-action { color: var(--muted); padding: 4px 9px; }
+.topic-head a:first-child, .comment-action { margin-left: -9px; }
+.topic-head a:hover, .comment-action:hover, .branch-toggle:hover { background: var(--hover); color: var(--fg); }
+.ms-row .pencil.has-discussion { opacity: 1; }
+.log, .replies { list-style: none; margin: 0; padding: 0; }
+.log > li, .replies > li { position: relative; min-width: 0; padding: 14px 0; }
+.log > li + li:not(.same) { border-top: 1px solid var(--line); }
+.log > li.same { padding-top: 0; }
+.post-head { min-height: 22px; margin-bottom: 6px; font-size: 12px; color: var(--muted); }
+.post-head time, .thread-count { flex: none; }
+.post-head .who, .thread-link .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-link .who { flex: none; max-width: 45%; }
+.post-head time { white-space: nowrap; }
+.post-head .task-name, .thread-preview { min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.post-head .task-name { margin-left: auto; }
+.post-head .comment-action { margin-left: auto; }
+.same .post-head { position: absolute; right: 0; top: 0; }
+.same .text { padding-right: 34px; }
+@media (hover: hover) {
+  .log li:not(:hover,:focus-within) > .post-head .comment-action { opacity: 0; }
+}
+.thread-link { margin-top: 8px; gap: 9px; color: var(--fg); min-width: 0; }
+.thread-count { display: inline-flex; gap: 5px; align-items: center; padding: 4px 10px; border-radius: var(--button-radius); background: var(--hover); }
+.thread-link:hover .thread-count { background: var(--line); }
+.thread-count svg, .comment-action svg { width: 15px; height: 15px; flex: none; }
+.thread-preview { font-weight: 400; color: var(--muted); font-size: 13px; }
+.thread-link:hover .thread-preview { color: var(--fg); }
+.dot { width: 6px; height: 6px; border-radius: 50%; background: var(--attn); flex: none; }
+.discussion { --indent: 26px; --rail: color-mix(in srgb, var(--fg) 17%, var(--bg)); }
+.discussion > li, .replies > li { padding-bottom: 0; }
+.discussion .post-head { margin-bottom: 4px; }
+.discussion .comment-action { margin-top: 3px; }
+.branch-toggle { padding: 0; justify-content: center; flex: none; height: 18px; width: 18px; font-size: 15px;
+  line-height: 1; border: 1px solid var(--rail); border-radius: 50%; color: var(--fg); }
+.branch-rail { position: absolute; top: 38px; bottom: 0; left: 0; width: 18px; }
+.branch-rail::after { content: ""; position: absolute; left: 8px; top: 0; bottom: 0; width: 1px; background: var(--rail); }
+.branch-rail:hover::after { background: var(--muted); }
+.comment-body { margin-left: var(--indent); overflow-wrap: anywhere; }
+.replies { margin-left: var(--indent); }
+.replies > li::before { content: ""; position: absolute; left: calc(8px - var(--indent)); top: 0; height: 24px;
+  width: calc(var(--indent) - 11px); border-bottom-left-radius: 10px; border: solid var(--rail); border-width: 0 0 1px 1px; }
+.replies > li:last-child::before { background: var(--bg); box-shadow: -2px 0 var(--bg); }
+.replies > li:last-child::after { content: ""; position: absolute; left: calc(7px - var(--indent)); width: 3px; top: 25px; bottom: 0; background: var(--bg); pointer-events: none; }
+.replies .replies .replies .replies .replies { margin-left: 0; }
+.replies .replies .replies .replies .replies > li::before, .replies .replies .replies .replies .branch-rail { display: none; }
+.discussion .composer { margin-top: 10px; }
+.discussion .composer input { min-width: 70px; }
+@media (max-width: 520px) {
+  .discussion { --indent: 20px; }
+  .discussion .composer { flex-wrap: wrap; height: auto; }
+  .discussion .composer > * { height: 36px; }
+  .discussion .composer input { flex-basis: 100%; }
+  .discussion .composer .delivery { margin-left: auto; }
+}
 .text { overflow-wrap: anywhere; white-space: pre-line; }
 .path, .text code, .sha { font: 12.5px/1.5 ui-monospace, "SF Mono", Menlo, monospace; background: var(--hover); border-radius: 4px; padding: 0 4px; }
 .markdown { white-space: normal; }
@@ -192,13 +405,13 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 .markdown :is(td, th) { padding: 4px 8px; border: 1px solid var(--line); text-align: start; vertical-align: top; }
 .markdown hr { border: 0; border-top: 1px solid var(--line); }
 .markdown a { text-decoration: underline; text-underline-offset: 3px; }
-.post-meta { margin-bottom: 3px; }
 .sha { background: none; padding: 0; }
 .ref { color: var(--muted); text-decoration: underline dotted; text-underline-offset: 3px; }
 .ref:hover { color: var(--fg); }
-.mention { font-weight: 600; color: hsl(var(--hue) 45% var(--chip-fg)); }
-.log > li { scroll-margin: 80px; border-radius: 6px; transition: background-color .6s; }
-.log > li.flash { background: var(--hover); }
+.who .portrait { width: 18px; height: 18px; vertical-align: -4px; margin: 0 3px 0 -5px; pointer-events: none;
+  stroke: #503833; stroke-width: 1.55; stroke-linecap: round; stroke-linejoin: round; fill: hsl(var(--hue) 65% 78%); }
+.log li[id] { scroll-margin: 80px; transition: background-color .6s; }
+.log li.flash { background: var(--hover); }
 @media (prefers-reduced-motion: reduce) { .log > li { transition: none; } }
 
 .link { color: var(--muted); margin-top: 28px; }
@@ -221,12 +434,12 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 @media (max-width: 760px) {
   .app { grid-template-columns: minmax(0, 1fr); }
   .side { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 16px 12px; }
-  .rows > li, .log > li, .waiting > li { grid-template-columns: minmax(0, 1fr); gap: 0; }
-  .log .same .who { display: none; }
+  .rows > li, .waiting > li { grid-template-columns: minmax(0, 1fr); gap: 0; }
 }
 </style>
 </head>
 <body>
+<!-- portraits -->
 <div class="app">
   <aside class="side">
     <a class="brand" href="#/"><svg viewBox="6 16 52 36" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" aria-hidden="true"><path d="M10 36 A24 24 0 0 1 54 36"/><circle cx="23" cy="43" r="6" fill="#AFA9EC" stroke="none"/><circle cx="32" cy="41" r="6" fill="#5DCAA5" stroke="none"/><circle cx="41" cy="43" r="6" fill="#ED93B1" stroke="none"/></svg>huddle hut</a>
@@ -246,16 +459,25 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const hue = n => { let h = 0; for (const c of n) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
 function short(name) { const i = name.lastIndexOf("-"); return i > 0 && /^[0-9a-f]{4}$/.test(name.slice(i + 1)) ? name.slice(i + 1) : name; }
-const who = (id, name) => `<span class="who" style="--hue:${hue(id)}" title="${esc(id)}">${esc(name || short(id))}</span>`;
+const portraits = new Set([...document.querySelectorAll("#portraits > g")].map(g => g.id));
+function who(id, name) {
+  const label = name || short(id);
+  let portrait = "";
+  if (!label.startsWith("@") && id !== "user" && id !== "huddlehut") {
+    const key = "avatar-" + label.toLowerCase().replace(/\d+$/, "");
+    portrait = `<svg class="portrait" viewBox="0 0 24 24" aria-hidden="true"><use href="#${portraits.has(key) ? key : "avatar-cat"}"/></svg>`;
+  }
+  return `<span class="who" style="--hue:${hue(id)}" title="${esc(id)}">${portrait}${esc(label)}</span>`;
+}
 function ago(t) {
   const s = Date.now() / 1000 - t;
   return s < 60 ? "just now" : s < 3600 ? `${Math.floor(s / 60)}m ago` : s < 86400 ? `${Math.floor(s / 3600)}h ago` : `${Math.floor(s / 86400)}d ago`;
 }
 const clock = t => {
-  const d = new Date(t * 1000), time = d.toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
-  return d.toDateString() === new Date().toDateString() ? time : `${d.toLocaleDateString([], {month: "short", day: "numeric"})}, ${time}`;
+  const d = new Date(t * 1000), time = d.toLocaleTimeString([], {hour: "numeric", minute: "2-digit"}).toLowerCase();
+  return d.toDateString() === new Date().toDateString() ? time : `${day(t)}, ${time}`;
 };
-const day = t => new Date(t * 1000).toLocaleDateString([], {month: "short", day: "numeric"});
+const day = t => new Date(t * 1000).toLocaleDateString([], {month: "short", day: "numeric"}).toLowerCase();
 const PATH = /(?<![\w\/.:@-])((?:[\w.-]+\/)+(?:[\w.*-]*[\w*])?|[\w-]+\.(?:py|pyi|ts|tsx|js|jsx|mjs|md|json|toml|ya?ml|sql|sh|go|rs|css|html|txt))(?![\w\/])/g;
 const COMMIT = /^committed ([0-9a-f]{7,40}) \(([^)]+)\): /;
 let AG = Object.create(null);  // lowercase nickname or tag -> agent id, for @mentions on the current board
@@ -267,7 +489,7 @@ function fmtText(raw) {
     .replace(/(^|[^\w&;])#(\d+)\b/g, (m0, pre, n, at, str) => NOT_MSG.test(str.slice(0, at + pre.length))
       ? m0 : `${pre}<a class="ref" href="#" data-ref="${n}">#${n}</a>`)
     .replace(/(^|[^\w])@([\w-]+)/g, (m0, pre, n) => AG[n.toLowerCase()]
-      ? `${pre}<span class="mention" style="--hue:${hue(AG[n.toLowerCase()])}">@${esc(n)}</span>` : m0);
+      ? `${pre}${who(AG[n.toLowerCase()], "@" + n)}` : m0);
 }
 
 function fmt(raw) {
@@ -296,25 +518,36 @@ function postBody(post) {
   }
   return template.innerHTML;
 }
-const VERB = {decision: "decided", question: "asks", answer: "answered", blocker: "blocked", promise: "promised",
-              result: "reported", deadend: "dead end", status: "status"};
+const POST_LABEL = {decision: "decision", blocker: "blocker", promise: "promise", result: "result", approval: "approval", deadend: "dead end"};
 
-async function get(url) {
-  const r = await fetch(url, {cache: "no-store"});
+async function get(url, tag) {
+  const r = await fetch(url, {cache: "no-store", headers: tag ? {"If-None-Match": tag} : {}});
+  if (r.status === 304) return null;
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
-  return r.json();
+  const data = await r.json();
+  if (data.board) data.etag = r.headers.get("ETag");
+  return data;
 }
 
 let boards = [], last = "";
 let renderRequest = 0, renderedRequest = 0, routeVersion = 0;
 let pending = null, outcomeDraft = "", actionError = "", working = false;  // inline confirm panel state
-let errAt = "panel", goalDraft = null, msDraft = "", cur = null;  // goal editing; cur = the board on screen
+let errAt = "panel", cur = null;  // cur = the board on screen
 let boardNameDraft = null;
 let me = "user", meDraft = null, meError = "";  // your name, shown instead of "user"
-let sayDraft = "";  // the message box under the huddlers
+// Keep edits local to the board, including during a poll or navigation.
+const boardDrafts = new Map();
+function drafts(id = cur.board.id) {
+  if (!boardDrafts.has(id)) boardDrafts.set(id, {goal: null, text: "", panel: null, messages: {}, coordinators: null});
+  return boardDrafts.get(id);
+}
+function messageDraft() {
+  const topic = cur.topic;
+  const key = replying || (topic?.task ? "m" + topic.task : topic?.id || "board");
+  return drafts().messages[key] ??= {say: "", delivery: "auto"};
+}
 const replyDrafts = {};  // post id -> your unsent answer or approval note
-let showAway = false;  // idle and departed agents stay out of the huddlers list unless asked for
-let approversDraft = null;  // the approvers box while you edit it
+let showAway = false;
 const open = new Set();
 
 function long(post, key) {
@@ -326,7 +559,7 @@ function long(post, key) {
 
 function renderMe() {  // drawn on its own, so the 4-second refresh never wipes a name being typed
   $("#me").innerHTML = meDraft === null
-    ? `<button class="me" id="edit-me" title="change your name">${who("user", me)}<span class="sub">${me === "user" ? "set your name" : "rename"}</span></button>`
+    ? `<button class="me" id="edit-me" title="change your name" aria-label="change your name, ${esc(me)}">${who("user", me)}${me === "user" ? '<span class="sub">set your name</span>' : pencil}</button>`
     : `<div class="me-edit"><input id="me-input" value="${esc(meDraft)}" maxlength="16" placeholder="your name" autocomplete="off" aria-label="your name">
        <div class="me-hint">enter to save, esc to cancel. agents see it too.</div>${meError ? `<p class="err">${esc(meError)}</p>` : ""}</div>`;
 }
@@ -358,43 +591,414 @@ function side(route) {
   route.view === "memory" ? $("#mem-link").setAttribute("aria-current", "page") : $("#mem-link").removeAttribute("aria-current");
 }
 
-function logList(ms) {  // newest first; a run of posts by one agent shows its pill once, on the newest
-  const list = [...ms].reverse();
+const replyCount = n => `${n} ${n === 1 ? "reply" : "replies"}`;
+const postText = m => `<div class="text${m.content_html ? " markdown" : ""}">${postBody(m)}</div>`;
+const stamp = m => `${who(m.author, m.name)}<time title="post #${m.id}">${clock(m.at)}</time>
+  ${m.open ? '<span class="dot" title="open request"></span>' : ""}${POST_LABEL[m.kind] || ""}`;
+
+function logList(d) {
+  const list = [...d.stream].reverse();
+  const tasks = new Map(d.milestones.filter(m => m.discussion_id).map(m => [m.discussion_id, m]));
   return `<ol class="log">${list.map((m, i) => {
-    const p = list[i - 1], same = p && p.author === m.author && p.at - m.at < 300;
-    const verb = VERB[m.kind] && m.kind !== "status" ? `<span class="dim">${VERB[m.kind]}</span> ` : "";
-    const re = m.reply_to ? `<div class="re">re <a class="ref" href="#" data-ref="${m.reply_to}">#${m.reply_to}</a>${m.reply_snippet ? `: ${esc(m.reply_snippet)}` : ""}</div>` : "";
-    const dot = m.open ? `<span class="dot" title="not answered yet"></span>` : "";
-    const body = postBody(m), meta = dot + verb;
-    const content = m.content_html
-      ? `${meta ? `<div class="post-meta">${meta}</div>` : ""}<div class="text markdown">${body}</div>`
-      : `<span class="text">${meta}${body}</span>`;
-    return `<li id="m${m.id}" class="${same ? "same" : ""}">${who(m.author, m.name)}<div>${re}${content}</div><time>${clock(m.at)}</time></li>`;
+    const task = tasks.get(m.id), last = m.latest, p = list[i - 1];
+    const same = p && p.author === m.author && p.at - m.at < 300 && !task && !last && !p.replies && !tasks.has(p.id)
+      && !m.open && !POST_LABEL[m.kind] && !p.open && p.kind === m.kind;
+    const href = `#/b/${d.board.id}/${task ? "task/" + task.id : "thread/" + m.id}`;
+    const subject = task ? `<a class="task-name" href="${href}">m${task.id} · ${esc(task.text)}</a>` : "";
+    const reply = !last && d.board.status === "open" ? `<a class="comment-action" href="${href}"
+      title="reply" aria-label="reply to post #${m.id}">${bubble}</a>` : "";
+    const links = (m.copies || []).map(id => `<span id="m${id}"></span>`).join("");
+    const recipients = m.recipients?.map(id => who(id, "@" + memberName(d, id))).join(", ") || "";
+    const preview = last ? `<a class="thread-link active" href="${href}">
+      <span class="thread-count">${bubble}${replyCount(m.replies)}</span>${who(last.author, last.name)}
+      <span class="thread-preview">${esc(last.content)}</span></a>` : "";
+    return `<li id="m${m.id}" class="${same ? "same" : ""}">${links}
+      <div class="post-head">${same ? "" : stamp(m)}${subject}${reply}</div>
+      ${recipients ? `<div class="text">${recipients} ${postBody(m)}</div>` : postText(m)}${preview}</li>`;
   }).join("")}</ol>`;
 }
 
-function goalBox(d) {  // the board's goal and its checklist; the user edits both, agents check items off
-  const b = d.board, ms = d.milestones || [], live = b.status === "open";
-  const err = actionError && errAt === "goal" ? `<p class="err">${esc(actionError)}</p>` : "";
-  const busy = working ? " disabled" : "";
-  const editing = goalDraft !== null && live;
-  const head = editing ? `<div class="confirm" role="group" aria-label="board goal">
-      <p>what should everyone on this board work toward? agents are told when it changes.</p>
-      <input id="goal-input" value="${esc(goalDraft)}" placeholder="the goal" maxlength="1000" autocomplete="off">
-      <div class="confirm-actions"><button class="btn primary" id="save-goal"${busy}>save goal</button><button class="btn" id="cancel-goal">cancel</button></div>${err}</div>`
-    : b.goal ? `<div class="goal-head">goal${live ? '<button class="edit" id="edit-goal">edit</button>' : ""}</div><p class="goal-text">${fmt(b.goal)}</p>`
-    : live ? `<button class="edit" id="edit-goal">+ set a goal</button>` : "";
-  const done = ms.filter(m => m.done).length;
-  const progress = ms.length ? `<div class="progress"><span class="bar" role="progressbar" aria-label="milestones done" aria-valuemin="0" aria-valuemax="${ms.length}" aria-valuenow="${done}"><i style="width:${100 - 100 * done / ms.length}%"></i></span>${done === ms.length ? "all done" : `${done} of ${ms.length}`}</div>` : "";
-  const items = ms.map(m => {
-    const by = m.done && m.done_by ? `<span class="ms-by mention" style="--hue:${hue(m.done_by)}">${esc(m.done_by_name)}</span>` : "";
-    const x = live ? `<button class="end" data-del="${m.id}" title="remove" aria-label="remove milestone: ${esc(m.text)}">×</button>` : "";
-    return `<li class="${m.done ? "done" : ""}"><button class="check${m.done ? " on" : ""}" data-ms="${m.id}" data-done="${m.done ? 0 : 1}"${live ? "" : " disabled"}
-      aria-pressed="${m.done}" aria-label="${m.done ? "done" : "not done"}: ${esc(m.text)}"></button><span class="ms-text">${fmt(m.text)}${by}</span>${x}</li>`;
+const folded = new Set();
+let replying = null;
+function discussion(d, compose) {
+  const {id, task, more, before} = d.topic, base = "#/b/" + d.board.id;
+  const path = base + (task ? "/task/" + task : "/thread/" + id);
+  const item = d.milestones.find(m => m.id === task || (id && m.discussion_id === id));
+  const children = new Map(d.stream.map(m => [m.id, []]));
+  for (const m of d.stream.slice(1)) (children.get(m.parent_id) || children.get(id)).push(m);
+  const descendants = mid => children.get(mid).reduce((n, child) => n + 1 + descendants(child.id), 0);
+  function comment(m) {
+    const replies = children.get(m.id), hidden = folded.has(m.id) && replies.length, root = m.id === id;
+    const toggle = replies.length ? `<button class="branch-toggle" data-fold="${m.id}" aria-expanded="${!hidden}"
+      aria-label="${hidden ? "expand" : "collapse"} replies to #${m.id}">${hidden ? "+" : "−"}</button>` : "";
+    const rail = replies.length && !hidden ? `<button class="branch-rail" tabindex="-1" data-fold="${m.id}" aria-label="collapse branch"></button>` : "";
+    const action = !compose || root ? "" : `<button class="comment-action" data-comment="${m.id}">${bubble}${replying === m.id ? "cancel" : "reply"}</button>`;
+    const parent = m.parent_id && !children.has(m.parent_id) ? `<a class="ref" href="${base}/thread/${m.parent_id}">↳ #${m.parent_id}</a>` : "";
+    return `<li id="m${m.id}"><div class="post-head">${toggle}${stamp(m)}${parent}${hidden ? replyCount(descendants(m.id)) : ""}</div>
+      ${rail}<div class="${replies.length ? "comment-body" : ""}">${postText(m)}${action}
+      ${(root && !replying) || replying === m.id ? compose : ""}</div>
+      ${replies.length && !hidden ? `<ol class="replies">${replies.map(comment).join("")}</ol>` : ""}</li>`;
+  }
+  return `<div class="topic-head"><a href="${base}">← all messages</a><span class="dim">${replyCount(Math.max(0,d.message_count-1))}</span>
+    ${more ? `<a href="${path}/${d.stream[1].id}">earlier replies</a>` : ""}
+    ${before ? `<a href="${path}">latest</a>` : ""}
+    ${item ? `<strong>${esc(item.text)}</strong>` : ""}</div>
+    ${id ? `<ol class="log discussion">${comment(d.stream[0])}</ol>` : compose}`;
+}
+
+const memberName = (d, id) => id === "user" ? "you" : d.agents[id]?.name || short(id);
+const member = (d, id) => who(id, memberName(d, id));
+const departed = (d, id) => id && id !== "user" && d.agents[id]?.state !== "active";
+const activeMembers = d => Object.keys(d.agents).filter(id => id !== "user" && !departed(d, id));
+const msIds = ids => ids.map(id => "m" + id).join(", ");
+const canSubmit = m => m.owner === "user" && m.reviewer && ["ready", "changes", "review"].includes(m.state);
+const canReview = m => m.reviewer === "user" && m.state === "review";
+const needsAction = m => canReview(m) || (canSubmit(m) && m.state !== "review");
+const stateLabels = {blocked: "blocked", ready: "ready", review: "in review", changes: "changes requested", done: "done"};
+const roles = ["owner", "reviewer"];
+const msVersion = m => JSON.stringify([m.state, m.revision, m.owner, m.reviewer, m.vacated_owner, m.vacated_reviewer, m.depends_on]);
+
+function msSummary(d, m, required) {
+  if (!required && !m.owner && !m.reviewer && !m.depends_on?.length && !m.revision && m.state !== "unassigned") return "";
+  const parts = [`m${m.id}`];
+  const status = m.state === "unassigned"
+    ? "needs " + roles.filter(role => m["vacated_" + role]).join(" and ")
+    : stateLabels[m.state];
+  parts.push(`<span class="ms-status ${m.state}">${status}</span>`);
+  for (const role of roles) {
+    if (m[role]) parts.push(`<span>${role} ${member(d, m[role])}</span>`);
+  }
+  if (m.blocked_by?.length) parts.push("waiting for " + msIds(m.blocked_by));
+  else if (m.depends_on?.length) parts.push("after " + msIds(m.depends_on));
+  if (m.revision) parts.push(`<span>rev ${m.revision}</span>`);
+  return `<div class="ms-meta">${parts.join("")}</div>`;
+}
+
+function checkReason(d, m, children) {
+  if (d.board.status !== "open") return "board closed";
+  if (m.done) {
+    const active = children.filter(x => x.done || ["review", "changes"].includes(x.state));
+    if (active.length) return "reopen or clear dependent milestones first · " + msIds(active.map(x => x.id));
+    return "";
+  }
+  if (m.state === "unassigned") return "fill the open roles first";
+  if (m.blocked_by?.length) return "waiting for " + msIds(m.blocked_by);
+  if (m.state === "review") return "waiting for review by " + memberName(d, m.reviewer);
+  if (m.reviewer) return "requires submission by " + memberName(d, m.owner) + " and independent review";
+  if (m.owner && m.owner !== "user") return "only " + memberName(d, m.owner) + " can mark this done";
+  return "";
+}
+
+function msFields(d, panel, m) {
+  const choices = ["user", ...activeMembers(d)];
+  const field = (key, empty) => {
+    const value = panel[key];
+    const missing = value && !choices.includes(value);
+    return `<label><span class="ms-label">${key}</span><select id="ms-${key}" data-role="${key}">
+      <option value="">${m?.["vacated_" + key] ? "unassigned" : empty}</option>${missing ? `<option selected disabled value="${esc(value)}">${esc(memberName(d, value))} (left)</option>` : ""}
+      ${choices.map(id => `<option value="${esc(id)}"${value === id ? " selected" : ""}${key === "reviewer" && panel.owner === id ? " disabled" : ""}>${esc(memberName(d, id))}</option>`).join("")}
+    </select></label>`;
+  };
+  const other = d.milestones.filter(m => m.id !== panel.id);
+  // Choosing a direct or indirect dependent as a prerequisite would create a cycle.
+  const downstream = new Set([panel.id]);
+  let size;
+  do {
+    size = downstream.size;
+    for (const m of other) if (m.depends_on?.some(id => downstream.has(id))) downstream.add(m.id);
+  } while (size !== downstream.size);
+  const prereqs = other.map(m => {
+    const cycle = downstream.has(m.id);
+    return `<label${cycle ? ' class="dim"' : ""}><input type="checkbox" id="ms-dep-${m.id}" data-dep="${m.id}"${panel.depends_on.includes(m.id) ? " checked" : ""}${cycle ? " disabled" : ""}>
+      <span>m${m.id} · ${esc(m.text)}${cycle ? " (depends on this)" : m.done ? " (done)" : ""}</span></label>`;
   }).join("");
-  const adder = live && (b.goal || ms.length) ? `<li><span class="check ghost" aria-hidden="true"></span><input id="ms-input" class="add-ms" placeholder="add a milestone" value="${esc(msDraft)}" maxlength="300" autocomplete="off" aria-label="add a milestone"></li>` : "";
-  const list = items || adder ? `<ul class="milestones">${items}${adder}</ul>` : "";
-  return head || list ? `<div class="goalbox">${head}${progress}${list}${editing ? "" : err}</div>` : "";
+  return `<div class="ms-fields">${field("owner", "anyone")}${field("reviewer", "no review")}</div>${other.length ?
+    `<fieldset><legend class="ms-label">prerequisites</legend><div class="ms-choices">${prereqs}</div></fieldset>` : ""}`;
+}
+
+function msHistory(d, m, panel) {
+  const revisions = m.history?.length ? m.history : m.submission ? [m] : [];
+  // Review the work independently. The owner's evidence becomes visible after the decision.
+  const history = canReview(m) ? revisions.filter(r => r.revision !== m.revision) : revisions;
+  const entry = r => `<div class="ms-history"><span class="ms-hint">revision ${r.revision} · submitted by ${member(d, r.submitted_by || m.owner)}${r.invalidated_at ? " · superseded" : ""}</span>
+    <p>${fmt(r.submission)}</p>${r.feedback ? `<span class="ms-hint">${r.approved ? "approved" : "changes requested"} by ${member(d, r.reviewed_by || m.reviewer)}</span><p>${fmt(r.feedback)}</p>` : ""}</div>`;
+  if (!history.length) return "";
+  const latest = !canReview(m) && history.at(-1).revision === m.revision && !history.at(-1).invalidated_at;
+  const earlier = latest ? history.slice(0, -1) : history;
+  return (earlier.length ? `<details id="ms-history"${panel.history ? " open" : ""}><summary>earlier revisions (${earlier.length})</summary>${earlier.map(entry).join("")}</details>` : "")
+    + (latest ? entry(history.at(-1)) : "");
+}
+
+function msError(d, m, panel) {
+  if (m && panel.version !== msVersion(m)) return "this milestone changed. reopen details to use the latest revision.";
+  if (panel.editing) {
+    if (!m && !drafts().text.trim()) return "enter a milestone above.";
+    if ((panel.reviewer || m?.vacated_reviewer) && !panel.owner && !m?.vacated_owner) return "choose an owner for independent review.";
+    if (panel.reviewer && panel.reviewer === panel.owner) return "choose a different reviewer.";
+    if ([panel.owner, panel.reviewer].some(id => departed(d, id))) return "choose someone who is still on the board.";
+    if (panel.depends_on.some(id => !d.milestones.some(x => x.id === id))) return "a prerequisite was removed. reopen details to update the list.";
+  } else if (!panel.note.trim()) {
+    if (canReview(m)) return "include feedback with your decision.";
+    if (canSubmit(m)) return "add evidence for the reviewer.";
+  }
+  return "";
+}
+
+function milestonePanel(d, m, panel) {
+  const live = d.board.status === "open", editing = panel.editing && live && !m?.done;
+  const submit = m && canSubmit(m), review = m && canReview(m);
+  const error = live ? msError(d, m, panel) : "";
+  const button = (action, label, primary = false) => `<button class="btn${primary ? " primary" : ""}" data-ms-action="${action}"${working || error ? " disabled" : ""}>${label}</button>`;
+  let body = "", actions = "";
+  if (editing) {
+    body = msFields(d, panel, m);
+    if (m?.submission) body += '<p class="ms-hint">changing assignments or prerequisites requires a fresh submission. previous reviews stay in the history.</p>';
+    actions = button("save", m ? "save" : "add milestone", true);
+  } else if (live && (submit || review)) {
+    if (review) body = '<p>check the work independently. the owner’s evidence appears after your decision.</p>';
+    else if (m.state === "review") body = '<p>submitting again restarts review. the previous revision stays in the history.</p>';
+    body += `<label><span class="ms-label">${review ? "review feedback" : "evidence"}</span><textarea id="ms-note" rows="2" maxlength="1000" placeholder="${review ? "what did you verify?" : "what did you complete and how did you verify it?"}">${esc(panel.note)}</textarea></label>`;
+    actions = review ? button("approve", "approve", true) + button("changes", "request changes")
+      : button("submit", m.state === "review" ? `replace revision ${m.revision}` : "submit for review", true);
+  }
+  const prereqs = !editing && m?.depends_on?.length ? d.milestones.filter(x => m.depends_on.includes(x.id)).map(x =>
+    `<p class="ms-hint">${x.done ? "done" : "waiting for"} · m${x.id} · ${esc(x.text)}</p>`).join("") : "";
+  return `<div class="ms-panel" role="group" aria-label="milestone details">${prereqs}${m ? msHistory(d, m, panel) : ""}${body}
+    <div class="confirm-actions">${actions}${live && m && !m.done && !editing ? `<button class="pencil" aria-label="edit milestone assignments" title="edit milestone assignments" data-ms-edit>${pencil}</button>` : ""}
+    <button class="edit" data-ms-cancel>${editing ? "cancel" : "close"}</button></div>
+    <div class="ms-hint" id="ms-hint" role="status"${error ? "" : " hidden"}>${esc(error)}</div></div>`;
+}
+
+const opensEditor = m => !m.done && !m.submission && !canSubmit(m) && !canReview(m);
+function milestoneRow(d, m) {
+  const live = d.board.status === "open", panel = drafts().panel, expanded = panel?.id === m.id;
+  const children = d.milestones.filter(x => x.depends_on?.includes(m.id));
+  const reason = checkReason(d, m, children);
+  const remove = children.length ? "required by " + msIds(children.map(x => x.id)) : "";
+  const by = m.done && m.done_by && m.done_by !== m.owner ? `<span class="ms-by">${member(d, m.done_by)}</span>` : "";
+  const x = live ? `<button class="end" data-del="${m.id}" title="${remove || "remove"}" aria-label="remove milestone: ${esc(m.text)}"${remove || working ? " disabled" : ""}>×</button>` : "";
+  const next = live && needsAction(m);
+  let label = next ? (canReview(m) ? "review" : "submit") : "details";
+  if (live && canSubmit(m) && m.state === "review") label = "resubmit";
+  if (expanded) label = "hide";
+  const details = (!m.done && live) || m.revision || m.depends_on?.length;
+  const edit = live && !expanded && opensEditor(m);
+  return `<li class="${m.done ? "done" : ""}"><button class="check${m.done ? " on" : ""}" data-ms="${m.id}"${reason || working ? " disabled" : ""}
+      title="${esc(reason || (m.done ? "reopen" : "mark done"))}" aria-pressed="${m.done}" aria-label="${m.done ? "done" : "not done"}: ${esc(m.text)}"></button>
+      <div class="ms-body"><div class="ms-row"><span class="ms-text">${fmt(m.text)}${by}</span>
+      ${m.discussion_id || live ? `<a href="#/b/${d.board.id}/task/${m.id}" class="pencil${m.discussion_id ? " has-discussion" : ""}"
+        aria-label="discuss milestone m${m.id}" title="discuss this milestone">${bubble}</a>` : ""}${edit ?
+        `<button class="pencil" data-ms-details="${m.id}" aria-label="edit milestone m${m.id}" title="edit owner, reviewer and prerequisites">${pencil}</button>` : details ?
+        `<button class="edit${next ? " next" : ""}" data-ms-details="${m.id}" aria-expanded="${expanded}">${label}</button>` : ""}${x}</div>
+      ${msSummary(d, m, children.length)}${expanded ? milestonePanel(d, m, panel) : ""}</div></li>`;
+}
+
+function milestoneAdder(d) {
+  const draft = drafts(), expanded = draft.panel?.id === 0;
+  return `<li><span class="check ghost" aria-hidden="true"></span><div class="ms-body"><div class="ms-row">
+      <input id="ms-input" class="add-ms" placeholder="${expanded ? "include a path and acceptance check for review" : "add a milestone"}" value="${esc(draft.text)}" maxlength="300" autocomplete="off" aria-label="add a milestone">
+      <button class="edit" data-ms-details="0" aria-expanded="${expanded}">${expanded ? "hide" : "details"}</button>
+      ${expanded ? "" : `<button class="edit" id="add-ms"${draft.text.trim() && !working ? "" : " disabled"}>add</button>`}</div>
+      ${expanded ? milestonePanel(d, null, draft.panel) : ""}</div></li>`;
+}
+
+function goalBox(d, agents) {
+  const b = d.board, live = b.status === "open", draft = drafts();
+  const todo = d.milestones.filter(m => !m.done), done = d.milestones.filter(m => m.done);
+  const total = d.milestones.length, action = live && todo.filter(needsAction).length;
+  const goals = agentGoals(agents, live);
+  if (!live && !b.goal && !total && !goals) return "";
+  const editing = draft.goal !== null && live;
+  const edit = live ? `<button class="pencil" id="edit-goal" aria-label="edit board goal" title="edit board goal">${pencil}</button>` : "";
+  const head = editing ? `<div class="goal-editor">
+      <textarea id="goal-input" aria-label="board goal" placeholder="what should everyone work toward?" rows="4" maxlength="1000">${esc(draft.goal)}</textarea>
+      <div class="confirm-actions"><button class="btn primary" id="save-goal"${working ? " disabled" : ""}>save goal</button><button class="btn" id="cancel-goal">cancel</button><small>notifies all agents</small></div></div>`
+    : b.goal ? `<div class="goal-copy"><p class="goal-text">${fmt(b.goal)}</p>${edit}</div>`
+    : live ? '<div class="goal-copy"><button class="edit" id="edit-goal">+ set a goal</button></div>' : "";
+  const progress = total ? `<span class="bar" role="progressbar" aria-label="milestones done" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${done.length}"><i style="width:${100 - 100 * done.length / total}%"></i></span>
+    <small>${done.length} of ${total} done</small>${action ? `<small class="next">${action} for you</small>` : ""}` : "";
+  const rows = list => list.map(m => milestoneRow(d, m)).join("");
+  const target = icon('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>', 'target');
+  return `<details class="goalbox" id="milestone-list" data-goals${draft.collapsed ? "" : " open"}>
+    <summary class="goal-summary" id="goals-toggle">${target}goals${progress}${chevron}</summary>
+    ${head}${actionError && errAt === "goal" ? `<p role="alert" class="err">${esc(actionError)}</p>` : ""}
+    <ul class="milestones">${rows(todo)}${live ? milestoneAdder(d) : ""}</ul>
+    ${goals}
+    ${done.length ? `<details id="completed" data-goals${draft.completed ? " open" : ""}>
+      <summary class="goal-summary" id="show-completed">completed <small>${done.length}</small>${chevron}</summary>
+      <ul class="milestones">${rows(done)}</ul></details>` : ""}
+  </details>`;
+}
+
+const deliveryModes = {auto: "wake everyone or just the people you @mention.", fyi: "board only. nobody gets a notification.",
+  update: "deliver when agents are next active.", action: "include @name or @all to wake the recipients now."};
+function composer() {
+  const {say, delivery} = messageDraft();
+  const modes = Object.keys(deliveryModes).map(key => `<option value="${key}"${key === delivery ? " selected" : ""}>${key}</option>`).join("");
+  return `<div class="composer"><input id="say" value="${esc(say)}" maxlength="1000" autocomplete="off"
+      placeholder="${cur.topic ? "reply" : "message"}" aria-label="message the huddlers">
+      <span class="delivery"><select id="delivery" aria-label="message delivery" aria-describedby="delivery-hint">${modes}</select>${chevron}</span>
+      <button class="btn primary" id="send"${working ? " disabled" : ""}>send</button></div>
+      <div id="delivery-hint" class="delivery-hint ${delivery}" role="status"><span id="delivery-mode">${deliveryHint(delivery)}</span>${cur.topic ? "" : " use a question’s answer button to resolve it."}</div>`;
+}
+
+const deliveryHint = mode => cur.topic && mode === "auto" ? "only @mentions wake agents in a thread." : deliveryModes[mode];
+
+function coordinators(d) {
+  if (d.board.status !== "open") return "";
+  const selected = drafts().coordinators?.selected, agents = activeMembers(d), busy = working ? " disabled" : "";
+  if (!selected) {
+    const names = d.coordinators.map(id => member(d, id)).join(" ");
+    return `<div class="coordinators"><div class="goal-head">coordinators <span>${names || "none"}</span>
+      <button class="pencil" id="edit-coordinators" title="edit coordinators" aria-label="edit coordinators"${working || !agents.length ? " disabled" : ""}>${pencil}</button></div></div>`;
+  }
+  const choices = agents.map(id => `<label><input type="checkbox" name="coordinators" id="coordinator-${esc(id)}" value="${esc(id)}"${selected.has(id) ? " checked" : ""}${busy}>${member(d, id)}</label>`).join("");
+  const error = actionError && errAt === "coordinators" ? `<p class="err" role="alert">${esc(actionError)}</p>` : "";
+  return `<div class="coordinators" role="group" aria-label="coordinators" aria-describedby="coordinator-hint">
+    <div id="coordinator-hint">can reassign work, set goals and approve other agents’ requests.</div>
+    <div class="roster">${choices || "no active agents."}</div>
+    <div class="confirm-actions"><button class="btn primary" id="save-coordinators"${busy}>save</button>
+      <button class="btn" id="cancel-coordinators"${busy}>cancel</button></div>${error}</div>`;
+}
+
+function agentGoals(agents, live) {
+  const goals = agents.filter(([, a]) => a.objective);
+  if (!goals.length) return "";
+  return `<details id="agent-goals" data-goals${drafts()["agent-goals"] ? " open" : ""}>
+    <summary class="goal-summary" id="agent-goals-toggle">agent goals <small>${goals.length}</small>${chevron}</summary>
+    ${goals.map(([id, a]) =>
+      `<div class="agent-goal"><div class="goal-head">${who(id, a.name)} ${a.state === "left" ? "needs handoff" : a.goal_read_at ? "opened" : "assigned"}
+        ${live && a.goal_notice && a.state !== "left" ? `<button class="edit" data-copy-goal="${esc(id)}" data-goal-id="${esc(a.goal_notice)}"
+          title="check that the session has no existing goal before pasting.">copy /goal</button>` : ""}</div>
+        <div class="agent-goal-text">${fmt(a.objective)}</div></div>`
+    ).join("")}</details>`;
+}
+
+async function copyGoal(button) {
+  const objective = cur.agents[button.dataset.copyGoal].objective;
+  try {
+    await navigator.clipboard.writeText(`/goal Complete Huddle Hut goal #${button.dataset.goalId} — ${objective.trim().replace(/\s+/g, " ")}`);
+    button.textContent = "copied";
+  } catch {
+    button.textContent = "copy failed";
+  }
+  setTimeout(() => { button.textContent = "copy /goal"; }, 2000);
+}
+
+function pairingPanel(d, err, busy) {
+  if (pending?.type !== "pair" || d.board.status !== "open") return "";
+  return `<div class="confirm pair-panel" role="group" aria-label="pair requests">
+    <p>match the session’s label to add it to <strong>${esc(d.board.name)}</strong>. labels expire in two minutes.</p>
+    ${pending.paired ? `<p role="status">matched ${esc(pending.paired)}. retry <code>join_board</code> in that session.</p>` : ""}
+    <div class="confirm-actions">${d.pairings.map(p =>
+      `<button class="btn" data-pair="${esc(p.code)}"${busy}>add ${esc(p.nickname)} · ${esc(p.tool)} · <code>${esc(p.code)}</code></button>`
+    ).join("") || (pending.paired ? "" : '<span class="dim">waiting for a session…</span>')}
+    <button class="edit" id="cancel">close</button></div>${err}</div>`;
+}
+
+function icon(paths, cls = "") {
+  return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">${paths}</svg>`;
+}
+const chevron = icon('<path d="m6 9 6 6 6-6"/>', "chevron");
+const bubble = icon('<path d="M21 11a9 8 0 0 1-9 8 10 10 0 0 1-4-.8L3 20l1.6-4.7A7.4 7.4 0 0 1 3 11a9 8 0 0 1 18 0Z"/>');
+const pencil = icon('<path d="m15 5 4 4M4 16 17 3a2.8 2.8 0 0 1 4 4L8 20l-5 1 1-5Z"/>');
+const compactNumber = new Intl.NumberFormat("en-US", {notation: "compact", maximumFractionDigits: 1});
+const currency = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD"});
+const tokens = n => n == null ? "—" : compactNumber.format(n).toLowerCase();
+const usd = n => n == null ? "—" : n > 0 && n < .01 ? "&lt;$0.01" : currency.format(n);
+
+function usageTotal(rows) {
+  const total = {partial: rows.some(s => s.incomplete || s.input == null || s.usd == null)};
+  for (const key of ["input", "output", "usd"]) {
+    const values = rows.map(s => s[key]).filter(Number.isFinite);
+    if (values.length) total[key] = values.reduce((a, b) => a + b);
+  }
+  return total;
+}
+
+function usageTags(d, s) {
+  const tag = (text, color) => `<span style="--hue:${color}">${esc(text)}</span>`;
+  const client = s.client?.toLowerCase();
+  const models = s.models.map(raw => {
+    const label = raw.toLowerCase().replace(/^(?:anthropic[./])?claude-/, "").replace(/-20\d{6}$/, "")
+      .replace(/-(\d+)-(\d+)$/, " $1.$2").replaceAll("-", " ");
+    return tag(label, hue(label));
+  });
+  const warning = s.input == null ? "counts unavailable" : s.incomplete ? "partial counts" : s.usd == null ? "rate unavailable" : "";
+  return `<span class="usage-tags">${member(d, s.agent)}${client ? tag(client, client === "claude" ? 20 : 219) : ""}
+    ${models.join("")}${s.session ? `<span class="session-id">${esc(s.session)}</span>` : ""}
+    ${warning ? `<small class="missing">${warning}</small>` : ""}</span>`;
+}
+
+function usageTable(d, sessions) {
+  if (!sessions.length) return '<span role="status">no local sessions linked to this board.</span>';
+  const total = usageTotal(sessions);
+  const info = `<button id="usage-info-button" popovertarget="usage-info" aria-label="about usage and billing">${icon('<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.2"/>')}</button>
+    <span id="usage-info" popover>token counts cover full local sessions, including work before joining. input includes cache reads and writes. usd estimates use standard short-context api rates. subscription billing is separate.</span>`;
+  const amounts = s => `<span>${tokens(s.input)}</span><span>${tokens(s.output)}</span><b>${usd(s.usd)}</b>`;
+  const session = s => `<div class="usage-row usage-session">${usageTags(d, s)}${amounts(s)}</div>`;
+  const group = (state, label) => {
+    const rows = sessions.filter(s => s.state === state);
+    if (!rows.length) return "";
+    const contents = rows.map(session).join("");
+    if (!label) return contents;
+    const subtotal = usageTotal(rows);
+    return `<details class="usage-group"><summary class="usage-row" id="usage-${state}">
+      <span class="usage-label">${chevron}${label} <small>${rows.length}${subtotal.partial ? "*" : ""}</small></span>${amounts(subtotal)}</summary>${contents}</details>`;
+  };
+  sessions.sort((a, b) => (b.usd ?? -1) - (a.usd ?? -1));
+  return `<div class="usage-totals" id="usage-total">
+    <span><small>api estimate${total.partial ? "*" : ""} ${info}</small><strong>${usd(total.usd)}</strong></span>
+    <span><small>${icon('<path d="M12 4v16m-7-7 7 7 7-7"/>')}input</small><strong>${tokens(total.input)}</strong></span>
+    <span><small>${icon('<path d="M12 20V4m-7 7 7-7 7 7"/>')}output</small><strong>${tokens(total.output)}</strong></span>
+    </div>
+    <div class="usage-row usage-head"><span>session</span><span>input</span><span>output</span><span>api est.</span></div>
+    ${group("active")}${group("idle", "idle")}${group("left", "left")}
+    ${total.partial ? '<div class="usage-foot">* partial totals include available counts and estimates only.</div>' : ""}`;
+}
+
+let usage = null;
+function showUsage() {
+  if (!cur || cur.board.id !== route().board) return;
+  $("#toggle-usage").setAttribute("aria-expanded", !!usage);
+  $("#usage").hidden = !usage;
+  const panel = $("#usage"), focused = panel.contains(document.activeElement) && document.activeElement.id;
+  panel.innerHTML = usage?.html || "";
+  if (!usage) return;
+  for (const summary of panel.querySelectorAll("summary")) {
+    if (usage.open.has(summary.id)) summary.parentElement.open = true;
+  }
+  if (usage.info) $("#usage-info")?.showPopover({source: $("#usage-info-button")});
+  if (focused) document.getElementById(focused)?.focus({preventScroll: true});
+}
+
+// Preserve expanded rows and the billing popover when a live refresh replaces the panel.
+document.addEventListener("toggle", e => {
+  if (!usage || !e.target.closest("#usage")) return;
+  if (e.target.id === "usage-info") usage.info = e.newState === "open";
+  if (e.target.matches("details")) {
+    const id = e.target.querySelector("summary").id;
+    if (e.target.open) usage.open.add(id);
+    else usage.open.delete(id);
+  }
+}, true);
+
+// Keep transcript scans off the main board refresh path. A new panel invalidates outstanding reads.
+async function refreshUsage() {
+  const panel = usage;
+  if (!panel || panel.busy || cur?.board.id !== panel.id || route().board !== panel.id) return;
+  panel.busy = true;
+  let html;
+  try {
+    const {sessions} = await get(`/api/boards/${panel.id}/usage`);
+    if (panel !== usage || cur?.board.id !== panel.id) return;
+    html = usageTable(cur, sessions);
+  } catch {
+    html = '<span role="status">couldn’t load usage. retrying automatically…</span>';
+  } finally {
+    panel.busy = false;
+  }
+  if (panel === usage && panel.html !== html) { panel.html = html; showUsage(); }
 }
 
 function board(d) {
@@ -403,22 +1007,24 @@ function board(d) {
   AG = Object.create(null);
   for (const m of d.stream) { AG[m.name.toLowerCase()] = m.author; AG[short(m.author)] = m.author; }
   for (const [id, a] of Object.entries(d.agents)) { AG[(a.name || short(id)).toLowerCase()] = id; AG[short(id)] = id; }
-  const order = a => a.state === "left" ? 2 : a.tag ? 1 : 0;   // active, then idle, then left
+  // Keep overdue requests visible when their recipient goes idle.
+  const order = a => a.state === "left" ? 3 : !a.tag ? 0 : a.reach?.status === "not responding" ? 1 : 2;
   const agents = Object.entries(d.agents).sort(([, x], [, y]) => order(x) - order(y) || y.seen_at - x.seen_at);
   const here = agents.filter(([, a]) => order(a) === 0).length;
-  const idle = agents.filter(([, a]) => order(a) === 1).length, gone = agents.length - here - idle;
+  const idle = agents.filter(([, a]) => order(a) === 2).length;
+  const gone = agents.filter(([, a]) => order(a) === 3).length;
   const away = [idle && `${idle} idle`, gone && `${gone} left`].filter(Boolean).join(", ");
-  const shown = showAway ? agents : agents.filter(([, a]) => order(a) === 0);  // huddlers = who's here now
+  const shown = showAway ? agents : agents.filter(([, a]) => order(a) < 2);
   const roster = shown.map(([id, a]) => {
     const files = a.files.map(f => f.path + (f.locked ? " (locked)" : "")).join("\n");
     const sub = [a.model, a.tag].filter(Boolean).join(", ");
     const r = a.reach || {};
     const warn = r.status === "not responding"
-        ? `<span class="reach" title="${esc(`${r.waiting} message(s) have waited for it since ${clock(r.since)} and it hasn't acted since: its session may be stuck, errored or closed. End its session if it's gone.`)}">not responding · ${r.waiting} waiting</span>`
+        ? `<span class="reach" title="${esc(`${r.waiting} message(s) have waited for it since ${clock(r.since)} and it hasn't acted since: its session may be stuck, errored or closed. end its session if it's gone.`)}">not responding · ${r.waiting} waiting</span>`
       : r.status === "unlinked"
-        ? `<span class="reach" title="its hooks never linked, so pings can't wake it; it sees messages only when it next uses a board tool. Ask it to join_board again.">can't be woken</span>` : "";
-    const old = r.current === false
-        ? `<span class="reach old" title="its board server started before the current Huddle Hut features (like the goal tool for checking off milestones), and a server keeps the code it started with. Restart that session to update it; for Codex, quit and reopen the app.">old board code</span>` : "";
+        ? `<span class="reach" title="its hooks never linked, so pings can't wake it; it sees messages only when it next uses a board tool. ask it to join_board again.">can't be woken</span>` : "";
+    const old = r.current === false && a.state !== "left"
+        ? `<button class="reach old" popovertarget="update-agent" aria-label="update available for ${esc(a.name || short(id))}" title="older version. restart the session to update."></button>` : "";
     const name = a.name || short(id);
     const live = a.state !== "left" && b.status === "open";
     const pill = live ? `<button class="ping" style="--hue:${hue(id)}" data-ping="${esc(name)}" title="ping ${esc(name)} to look at the board" aria-label="ping ${esc(name)}">${who(id, a.name)}</button>` : who(id, a.name);
@@ -435,20 +1041,22 @@ function board(d) {
         w.source === "board" && w.id && b.status === "open" ? `<div class="answer"><input id="reply-${w.id}" data-reply-input="${w.id}" value="${esc(replyDrafts[w.id] || "")}" maxlength="1000" autocomplete="off"
           placeholder="answer ${esc(w.name)}" aria-label="answer ${esc(w.name)}"><button class="btn primary" data-reply="${w.id}"${working ? " disabled" : ""}>answer</button><button class="btn" data-done="${w.id}" title="already answered elsewhere or no longer needed: stop showing it"${working ? " disabled" : ""}>mark answered</button></div>` : ""}</div>
       <time>${w.at ? clock(w.at) : ""}</time></li>`).join("")}</ul>` : "";
-  const older = d.message_count > d.stream.length ? `<p class="dim">${d.message_count - d.stream.length} older messages not shown.</p>` : "";
+  const older = !d.topic && d.older ? `<p class="dim">${d.older} earlier posts outside this view.</p>` : "";
   const lessons = d.lessons ? `<p class="dim"><a href="#/memory">${d.lessons} lesson${d.lessons === 1 ? "" : "s"} saved from this board</a></p>` : "";
   const outcome = b.status !== "open" && b.outcome ? `<p class="goal dim">outcome: ${esc(b.outcome)}</p>` : "";
-  const stream = d.stream.length ? logList(d.stream) : '<p class="dim">nothing posted yet.</p>';
-  const close = b.status === "open" && !pending ? `<button class="closeb" id="close-board">close board</button>` : "";
-  const view3d = `<a class="view3d" href="/3d#${esc(b.id)}"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><ellipse cx="8" cy="8" rx="6.5" ry="2.6" transform="rotate(-25 8 8)"/><circle cx="8" cy="8" r="2.2" fill="currentColor" stroke="none"/></svg>3D view</a>`;
-  const anyLive = agents.some(([, a]) => a.state !== "left");
-  const pingAll = b.status === "open" && anyLive ? `<button class="ping-all" data-ping="all" title="ask every agent on this board to look at it" aria-label="ping all">ping all</button>` : "";
+  if (replying && !d.stream.some(m => m.id === replying)) replying = null;
   const sayErr = actionError && errAt === "say" ? `<p class="err">${esc(actionError)}</p>` : "";
-  const composer = b.status === "open" ? `<div class="composer"><input id="say" value="${esc(sayDraft)}" maxlength="1000" autocomplete="off"
-      placeholder="message everyone, or @name to message one huddler" aria-label="message the huddlers"><button class="btn primary" id="send"${working ? " disabled" : ""}>send</button></div>${sayErr}` : "";
+  const compose = b.status === "open" && !d.topic?.before ? composer() + sayErr : "";
+  const stream = d.topic ? discussion(d, compose) : d.stream.length ? logList(d) : '<p class="dim">nothing posted yet.</p>';
+  const close = b.status === "open" && !pending ? `<button id="close-board" aria-label="close board" title="close board">${icon('<path d="m5 5 14 14M19 5 5 19" stroke-width="2.5"/>')}</button>` : "";
+  const view3d = `<a class="view3d" href="/3d#${esc(b.id)}"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><ellipse cx="8" cy="8" rx="6.5" ry="2.6" transform="rotate(-25 8 8)"/><circle cx="8" cy="8" r="2.2" fill="currentColor" stroke="none"/></svg>3d view</a>`;
+  const anyLive = agents.some(([, a]) => a.state !== "left");
+  const pingAll = b.status === "open" && anyLive ? `<button class="btn" id="ping-all" data-ping="all" title="ask everyone to check this board">
+    ${icon('<path d="M18 8a6 6 0 0 0-12 0c0 6-3 6-3 9h18c0-3-3-3-3-9M10 21h4"/>')}ping all</button>` : "";
+  const toggleAway = away ? `<button class="btn" id="toggle-away" aria-expanded="${showAway}" aria-controls="roster">${showAway ? "hide" : "show"} inactive</button>` : "";
   const err = actionError && errAt === "panel" ? `<p class="err">${esc(actionError)}</p>` : "";
   const busy = working ? " disabled" : "";
-  const rename = boardNameDraft === null ? '<button class="edit" id="rename-board" aria-label="rename board">rename</button>' : "";
+  const rename = boardNameDraft === null ? `<button class="pencil" id="rename-board" aria-label="rename board" title="rename board">${pencil}</button>` : "";
   const renameError = actionError && errAt === "rename" ? `<p class="err" role="alert">${esc(actionError)}</p>` : "";
   const renamePanel = boardNameDraft === null ? "" : `<form class="confirm rename-panel" id="rename-board-form">
       <input id="board-name" value="${esc(boardNameDraft)}" autocomplete="off" aria-label="board name" required>
@@ -460,15 +1068,30 @@ function board(d) {
   const endPanel = pending && pending.type === "end" ? `<div class="confirm" role="group" aria-label="end session">
       <p>end <strong>${esc(pending.name)}</strong>'s session? its files are released and the board is told. if it's still running, it reappears when it next acts.</p>
       <div class="confirm-actions"><button class="btn primary" id="do-end"${busy}>end session</button><button class="btn" id="cancel">cancel</button></div>${err}</div>` : "";
-  return `${view3d}${close}<div class="board-heading"><h1 class="title">${esc(b.name)}</h1>${rename}</div>
-    <div class="meta">${esc(b.project)}, ${b.status === "open" ? "open" : "closed"} since ${day(b.status === "open" ? b.created_at : b.closed_at || b.created_at)}</div>
-    ${renamePanel}${goalBox(d)}${outcome}${closePanel}
-    ${agents.length ? `<div class="huddlers"><div class="huddlers-label">${logo}huddlers<span class="count">${here} here now</span>${pingAll}</div><div class="roster">${roster || '<span class="sub">nobody active right now</span>'}${
-      away ? `<button class="away" id="toggle-away" aria-expanded="${showAway}">${showAway ? "hide " + esc(away) : esc(away)}</button>` : ""}</div>${
-      b.status !== "open" ? "" : approversDraft === null ? `<div class="approvers">approvers: ${[...d.approvers.map(n => "@" + esc(n)), "you"].join(", ")} <button class="away" id="edit-approvers">change</button></div>`
-        : `<div class="approvers answer"><input id="approvers-input" value="${esc(approversDraft)}" placeholder="nicknames who may approve for you" aria-label="approvers"><button class="btn primary" id="save-approvers">save</button></div>`}</div>` : ""}${endPanel}
-    ${waiting}${composer}
-    <div class="stream">${stream}${older}${lessons}</div>`;
+  const copiedHere = copied === b.id;
+  const copy = b.status === "open" && rename ? `<button id="copy-board-code" class="pencil${copiedHere ? " copied" : ""}"
+      aria-label="${copiedHere ? "copied" : "copy board code"}" title="${copiedHere ? "copied" : "copy board code for one agent"}"${busy}>
+      ${copiedHere ? icon('<path d="m5 12 4 4 10-10"/>') :
+        icon('<rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5a2 2 0 0 0-2-2H6a3 3 0 0 0-3 3v7a2 2 0 0 0 2 2"/>')}</button>` : "";
+  const requests = d.pairings.length && !pending ? ' · <button id="pair-requests">pair requests</button>' : "";
+  return `<header class="board-head"><div>
+    <div class="board-heading"><h1 class="title">${esc(b.name)}</h1>${rename}${copy}</div>
+    <div class="meta">${esc(b.project)} · ${b.status === "open" ? "open" : "closed"} since ${day(b.status === "open" ? b.created_at : b.closed_at || b.created_at)}${requests}</div>
+    </div>
+    <div class="board-actions">
+      <button id="toggle-usage" aria-expanded="false" aria-controls="usage">${icon('<path d="M4 20V12m8 8V4m8 16V8" stroke-width="3"/>')}usage</button>${view3d}${close}
+    </div></header>
+    ${renamePanel}${pairingPanel(d, err, busy)}
+    ${actionError && errAt === "invite" ? `<div class="err" role="alert">${esc(actionError)}</div>` : ""}
+    <div id="usage" role="region" aria-labelledby="toggle-usage" hidden></div>
+    ${goalBox(d, agents)}${outcome}${closePanel}
+    ${agents.length ? `<div class="huddlers"><div class="huddlers-label">${logo}huddlers<span class="count">${here} here now${away ? " · " + esc(away) : ""}</span>
+      <div class="roster-actions">${toggleAway}${pingAll}</div></div>
+      <div class="roster" id="roster">${roster || '<span class="sub">nobody active right now</span>'}</div>
+      ${coordinators(d)}</div>` : ""}${endPanel}
+    <div popover id="update-agent">this agent is running an older version of huddle hut. restart its session to update. for codex, quit and reopen the app.</div>
+    ${waiting}${d.topic ? "" : compose}
+    <div class="stream">${stream}${d.topic ? "" : older + lessons}</div>`;
 }
 
 function lessonList(ls, src = true) {
@@ -481,11 +1104,11 @@ function memory(d, q) {
   const body = d.lessons.length ? lessonList(d.lessons)
     : `<p class="empty">${q ? `nothing matches “${esc(q)}”.` : "nothing here yet. lessons land here when a board closes."}</p>`;
   return `<h1 class="title">memory</h1><div class="meta">what agents learned on past boards</div>
-    <input class="search" id="q" type="search" placeholder="search" value="${esc(q)}" aria-label="Search lessons">${body}`;
+    <input class="search" id="q" type="search" placeholder="search" value="${esc(q)}" aria-label="search lessons">${body}`;
 }
 
 function overview() {
-  if (!boards.length) return `<h1 class="title">Huddle Hut</h1><p class="empty">the hut is empty. an agent opens a board with create_board, and others join with its key.</p>`;
+  if (!boards.length) return `<h1 class="title">huddle hut</h1><p class="empty">the hut is empty. an agent opens a board with create_board, and others join with its key.</p>`;
   return `<h1 class="title">boards</h1><ul class="boards">${boards.map(b => `<li><a href="#/b/${esc(b.id)}">
     <span><span class="name">${esc(b.name)}</span><span class="dim"> ${esc(b.project)}</span></span>
     <span class="dim">${b.status === "open" ? `${b.active_agents} active, ${ago(b.last_at)}` : "closed"}</span></a></li>`).join("")}</ul>`;
@@ -493,7 +1116,8 @@ function overview() {
 
 function route() {
   const h = location.hash.slice(1); let m;
-  if ((m = h.match(/^\/b\/([\w-]+)/))) return {view: "board", board: m[1]};
+  if ((m = h.match(/^\/b\/([\w-]+)(?:\/(thread|task)\/(\d+)(?:\/(\d+))?)?/)))
+    return {view: "board", board: m[1], topic: m[2], id: m[3], before: m[4]};
   if (h.startsWith("/memory")) return {view: "memory", q: new URLSearchParams(h.split("?")[1] || "").get("q") || ""};
   return {view: "overview"};
 }
@@ -504,7 +1128,10 @@ async function render(force = false) {
   let nextBoards, data, error;
   try {
     nextBoards = await get("/api/boards");
-    if (r.view === "board") data = await get(`/api/boards/${r.board}`);
+    if (r.view === "board") {
+      const topic = r.topic ? `&${r.topic}=${r.id}&before=${r.before || 0}` : "";
+      data = await get(`/api/boards/${r.board}?pair=1&threads=1${topic}`, !force && cur?.etag);
+    }
     if (r.view === "memory") data = await get(`/api/memory?q=${encodeURIComponent(r.q)}`);
   } catch (e) {
     error = e;
@@ -512,6 +1139,7 @@ async function render(force = false) {
   if (version !== routeVersion || hash !== location.hash || request < renderedRequest) return;
   renderedRequest = request;
   if (nextBoards) boards = nextBoards;
+  if (!error && data === null) { side(r); return; }
   let html;
   try {
     if (error) throw error;
@@ -523,36 +1151,61 @@ async function render(force = false) {
   }
   side(r);
   if (!force && html === last) return;
+  showMain(html);
+}
+
+function showMain(html) {
   const active = document.activeElement;
-  const focused = active && (["q", "outcome", "board-name", "goal-input", "ms-input", "say", "approvers-input"].includes(active.id) || /^reply-/.test(active.id)) ? active.id : null;
-  const selection = focused ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+  const focused = active?.matches("#main :is(input, textarea, select, .board-head button, .roster-actions button, .goal-summary, #edit-goal, #usage summary, #usage button, .coordinators button)") ? active.id : "";
+  const selection = focused && active.selectionStart != null ? [active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+  const scroll = $(".ms-choices")?.scrollTop;
   last = html;
   $("#main").innerHTML = html;
+  if (usage) showUsage();
   const field = focused && document.getElementById(focused);
-  if (field) { field.focus(); field.setSelectionRange(...selection); }
+  if (field) { field.focus({preventScroll: true}); if (selection) field.setSelectionRange(...selection); }
+  if (scroll && $(".ms-choices")) $(".ms-choices").scrollTop = scroll;
 }
 
 async function goRef(id) {
-  const el = document.getElementById("m" + id);
-  if (!el) return;
+  const el = document.getElementById("m" + id)?.closest("li");
+  if (!el) { location.hash = `/b/${cur.board.id}/thread/${id}`; return; }
   el.scrollIntoView({block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth"});
   el.classList.add("flash");
   setTimeout(() => el.classList.remove("flash"), 1600);
 }
 
 async function act(url, body, onOk, where = "panel") {
-  if (working) return;
+  if (working || cur?.board.id !== route().board) return;
+  const version = routeVersion;
   working = true; actionError = ""; errAt = where; render(true);
   try {
     const r = await fetch(url, {method: "POST", headers: {"X-Huddlehut": "1", "Content-Type": "application/json"},
                                 body: JSON.stringify(body || {})});
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
-    if (onOk) onOk(); else { pending = null; outcomeDraft = ""; }
+    if (onOk) await onOk(r); else { pending = null; outcomeDraft = ""; }
   } catch (e) {
-    actionError = `couldn't do that: ${e.message}`;
+    if (version === routeVersion) actionError = `couldn't do that: ${e.message}`;
   }
   working = false;
   return render(true);
+}
+let copied = null, copyTimer;
+function copyBoardCode() {
+  const id = route().board, version = routeVersion;
+  return act(`/api/boards/${id}/invite`, {}, async response => {
+    const {code} = await response.json();
+    if (routeVersion !== version) return;
+    try {
+      await navigator.clipboard.writeText(code);
+    } catch {
+      window.prompt("copy this single-use board code", code);
+      return;
+    }
+    copied = id;
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => { copied = null; render(true); }, 2000);
+  }, "invite");
 }
 const closeBoard = () => act(`/api/boards/${route().board}/close`, {outcome: outcomeDraft});
 const endSession = () => act(`/api/boards/${route().board}/agents/${encodeURIComponent(pending.agent)}/end`);
@@ -580,26 +1233,102 @@ async function saveBoardName() {
   }, "rename");
   if (route().board === id && version === routeVersion) $(boardNameDraft === null ? "#rename-board" : "#board-name")?.focus();
 }
-const answer = (id, content) => content.trim() && act(`/api/boards/${route().board}/post`, {content, reply_to: Number(id)},
-                                                     () => { delete replyDrafts[id]; }, "say");
+const answer = (id, content, delivery = "auto") => content.trim() && act(`/api/boards/${route().board}/post`,
+  {content, reply_to: Number(id), delivery}, () => { delete replyDrafts[id]; }, "say");
 const decide = (id, approved) => act(`/api/boards/${route().board}/decide`, {id: Number(id), approved, note: replyDrafts[id] || ""}, () => { delete replyDrafts[id]; }, "say");
-const saveApprovers = () => act(`/api/boards/${route().board}/approvers`, {names: approversDraft.split(/[\s,]+/).filter(Boolean)}, () => { approversDraft = null; }, "say");
+function editCoordinators(edit) {
+  if (working || cur.board.id !== route().board) return;
+  drafts().coordinators = edit ? {previous: cur.coordinators, selected: new Set(cur.coordinators)} : null;
+  if (errAt === "coordinators") actionError = "";
+  showMain(board(cur));
+  $(edit ? ".coordinators input" : "#edit-coordinators")?.focus();
+}
+async function saveCoordinators() {
+  const draft = drafts(), id = cur.board.id;
+  const {previous, selected} = draft.coordinators;
+  const agents = activeMembers(cur).filter(agent => selected.has(agent));
+  await act(`/api/boards/${id}/coordinators`, {agents, previous}, () => { draft.coordinators = null; }, "coordinators");
+  if (route().board === id) $(draft.coordinators ? "#save-coordinators" : "#edit-coordinators")?.focus();
+}
 const answerSession = (agent, content) => act(`/api/boards/${route().board}/agents/${encodeURIComponent(agent)}/answer`,
   {content}, () => { delete replyDrafts["s:" + agent]; }, "say");
-const say = () => sayDraft.trim() && act(`/api/boards/${route().board}/post`, {content: sayDraft}, () => { sayDraft = ""; }, "say");
+function say() {
+  const draft = messageDraft(), {say: content, delivery} = draft;
+  if (!content.trim()) return;
+  const topic = cur.topic, address = !replying && topic?.task ? {task: topic.task} : {thread: replying || topic?.id};
+  return act(`/api/boards/${cur.board.id}/post`, {content, delivery, ...address}, () => {
+    if (draft.say === content && draft.delivery === delivery) {
+      draft.say = ""; draft.delivery = "auto";
+      if (replying === address.thread) replying = null;
+    }
+  }, "say");
+}
 async function pingTo(name) {  // put "@name " in the message box; Enter sends it, with or without a note
-  const tag = "@" + name;
-  if (!new RegExp(`(^|\\s)${tag}(?![\\w-])`, "i").test(sayDraft)) sayDraft = `${tag} ${sayDraft.trim()}`.trimEnd() + " ";
+  const tag = "@" + name, draft = messageDraft();
+  if (cur.topic?.before) {
+    const {task, id} = cur.topic;
+    history.replaceState(null, "", `#/b/${cur.board.id}/${task ? "task/" + task : "thread/" + id}`);
+  }
+  if (!new RegExp(`(^|\\s)${tag}(?![\\w-])`, "i").test(draft.say)) draft.say = `${tag} ${draft.say.trim()}`.trimEnd() + " ";
   actionError = "";
   await render(true);
   const f = document.getElementById("say");
   if (f) { f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
 }
 const goalAct = (path, body, onOk) => act(`/api/boards/${route().board}/${path}`, body, onOk, "goal");
-const saveGoal = () => goalAct("goal", {goal: goalDraft}, () => { goalDraft = null; });
-const addMilestone = () => msDraft.trim() && goalAct("milestones", {text: msDraft}, () => { msDraft = ""; });
+function saveGoal() {
+  const draft = drafts(), {goal} = draft;
+  if (goal === cur.board.goal) { draft.goal = null; return render(true); }
+  return goalAct("goal", {goal}, () => { if (draft.goal === goal) draft.goal = null; });
+}
+
+function toggleMilestone(id, edit = false) {
+  const draft = drafts(), m = cur.milestones.find(m => m.id === id);
+  actionError = "";
+  if (id == null || (!edit && draft.panel?.id === id)) draft.panel = null;
+  else draft.panel = {
+    id, owner: m?.owner || "", reviewer: m?.reviewer || "", depends_on: [...(m?.depends_on || [])], note: "",
+    version: m && msVersion(m), editing: edit || !m || opensEditor(m)
+  };
+  showMain(board(cur));
+  if (draft.panel) ($("#ms-note") || (id ? $("#ms-owner") : $("#ms-input")))?.focus();
+}
+
+function validateMilestone() {
+  const {text, panel} = drafts();
+  if ($("#add-ms")) $("#add-ms").disabled = working || !text.trim();
+  const hint = $("#ms-hint");
+  if (!panel || !hint) return;
+  const error = msError(cur, cur.milestones.find(m => m.id === panel.id), panel);
+  hint.textContent = error;
+  hint.hidden = !error;
+  for (const button of document.querySelectorAll("[data-ms-action]")) button.disabled = working || !!error;
+}
+
+function saveMilestone(action) {
+  const draft = drafts(), {text} = draft;
+  // The quick-add field remains available even while another milestone's details are open.
+  const panel = action === "add" && draft.panel?.id !== 0 ? null : draft.panel;
+  const id = panel?.id, m = cur.milestones.find(m => m.id === id);
+  if (panel && ((id && !m) || msError(cur, m, panel))) return;
+  let body;
+  if (action === "submit" && canSubmit(m)) body = {evidence: panel.note.trim(), revision: m.revision};
+  else if ((action === "approve" || action === "changes") && canReview(m)) {
+    body = {approve: action === "approve", feedback: panel.note.trim(), revision: m.revision};
+  } else if (action === "add" || action === "save") {
+    if (!m && !text.trim()) return;
+    body = m ? {} : {text: text.trim()};
+    if (panel) Object.assign(body, {owner: panel.owner, reviewer: panel.reviewer, depends_on: panel.depends_on});
+  } else return;
+  const before = JSON.stringify(panel);
+  return goalAct(m ? `milestones/${id}` : "milestones", body, () => {
+    if (!m && draft.text === text) draft.text = "";
+    if (draft.panel === panel && JSON.stringify(panel) === before) draft.panel = null;
+  });
+}
+
 async function editGoal() {
-  goalDraft = cur ? cur.board.goal || "" : ""; actionError = "";
+  drafts().goal = cur.board.goal || ""; actionError = "";
   await render(true);
   const f = document.getElementById("goal-input");
   if (f) { f.focus(); f.setSelectionRange(f.value.length, f.value.length); }
@@ -612,6 +1341,20 @@ async function ask(next) {
 }
 
 document.addEventListener("click", e => {
+  if (e.target.id === "toggle-usage" && cur && cur.board.id === route().board) {
+    usage = usage ? null : {id: cur.board.id, open: new Set(), html: '<span role="status">loading usage…</span>'};
+    showUsage();
+    if (usage) refreshUsage();
+    return;
+  }
+  if (e.target.id === "copy-board-code") { copyBoardCode(); return; }
+  if (e.target.id === "pair-requests") { ask({type: "pair"}); return; }
+  const code = e.target.closest("[data-pair]")?.dataset.pair;
+  if (code && pending?.type === "pair") {
+    const panel = pending;
+    act(`/api/boards/${cur.board.id}/pair`, {code}, () => { panel.paired = code; });
+    return;
+  }
   if (e.target.id === "rename-board") { editBoardName(); return; }
   if (e.target.id === "cancel-rename") { cancelRename(); return; }
   if (e.target.id === "close-board") { ask({type: "close"}); return; }
@@ -619,10 +1362,32 @@ document.addEventListener("click", e => {
   if (e.target.id === "do-end") { endSession(); return; }
   if (e.target.id === "cancel") { pending = null; actionError = ""; render(true); return; }
   if (e.target.closest("#edit-me")) { editMe(); return; }
+  const fold = e.target.closest("[data-fold]"), reply = e.target.closest("[data-comment]");
+  if (fold) {
+    const id = Number(fold.dataset.fold);
+    if (folded.has(id)) folded.delete(id);
+    else {
+      folded.add(id);
+      if (replying && $("#m" + id).querySelector("#say")) replying = null;
+    }
+    showMain(board(cur));
+    $("#m" + id + " .branch-toggle")?.focus({preventScroll: true});
+    return;
+  }
+  if (reply) {
+    const id = Number(reply.dataset.comment);
+    folded.delete(id);
+    replying = id === replying ? null : id;
+    showMain(board(cur));
+    $("#say")?.focus();
+    return;
+  }
   if (e.target.id === "send") { say(); return; }
   if (e.target.id === "toggle-away") { showAway = !showAway; render(true); return; }
-  if (e.target.id === "edit-approvers") { approversDraft = cur.approvers.join(", "); render(true); return; }
-  if (e.target.id === "save-approvers") { saveApprovers(); return; }
+  if (e.target.dataset.copyGoal) { copyGoal(e.target); return; }
+  if (e.target.id === "edit-coordinators") { editCoordinators(true); return; }
+  if (e.target.id === "cancel-coordinators") { editCoordinators(false); return; }
+  if (e.target.id === "save-coordinators") { saveCoordinators(); return; }
   if (e.target.dataset.decide) { decide(e.target.dataset.id, e.target.dataset.decide === "1"); return; }
   const sa = e.target.closest("[data-sanswer]");
   if (sa) { const draft = (replyDrafts["s:" + sa.dataset.sanswer] || "").trim(); if (draft) answerSession(sa.dataset.sanswer, draft); return; }
@@ -631,16 +1396,29 @@ document.addEventListener("click", e => {
   const rp = e.target.closest("[data-reply]");
   if (rp) { answer(rp.dataset.reply, replyDrafts[rp.dataset.reply] || ""); return; }
   const dn = e.target.closest("[data-done]");
-  if (dn) { answer(dn.dataset.done, "marked answered"); return; }
+  if (dn) { answer(dn.dataset.done, "marked answered", "fyi"); return; }
   const pg = e.target.closest("[data-ping]");
   if (pg) { pingTo(pg.dataset.ping); return; }
   if (e.target.id === "edit-goal") { editGoal(); return; }
   if (e.target.id === "save-goal") { saveGoal(); return; }
-  if (e.target.id === "cancel-goal") { goalDraft = null; actionError = ""; render(true); return; }
+  if (e.target.id === "cancel-goal") { drafts().goal = null; actionError = ""; render(true); return; }
+  if (e.target.id === "add-ms") { saveMilestone("add"); return; }
+  if (e.target.hasAttribute("data-ms-details")) { toggleMilestone(Number(e.target.dataset.msDetails)); return; }
+  if (e.target.hasAttribute("data-ms-cancel")) { toggleMilestone(null); return; }
+  if (e.target.hasAttribute("data-ms-edit")) { toggleMilestone(drafts().panel.id, true); return; }
+  if (e.target.dataset.msAction) { saveMilestone(e.target.dataset.msAction); return; }
   const ms = e.target.closest("[data-ms]");
-  if (ms) { goalAct(`milestones/${ms.dataset.ms}`, {done: ms.dataset.done === "1"}, () => {}); return; }
+  if (ms) { goalAct(`milestones/${ms.dataset.ms}`, {done: ms.getAttribute("aria-pressed") === "false"}, () => {}); return; }
   const del = e.target.closest("[data-del]");
-  if (del) { goalAct(`milestones/${del.dataset.del}`, {delete: true}, () => {}); return; }
+  if (del) {
+    const draft = drafts(), topic = cur.topic, board = cur.board.id;
+    goalAct(`milestones/${del.dataset.del}`, {delete: true}, () => {
+      if (draft.panel?.id === Number(del.dataset.del)) draft.panel = null;
+      if (topic?.task === Number(del.dataset.del) && route().board === board && route().id === del.dataset.del)
+        location.hash = "/b/" + board + (topic.id ? "/thread/" + topic.id : "");
+    });
+    return;
+  }
   const x = e.target.closest("[data-end]");
   if (x) { ask({type: "end", agent: x.dataset.end, name: x.dataset.name}); return; }
   const r = e.target.closest("[data-ref]");
@@ -661,10 +1439,14 @@ document.addEventListener("keydown", e => {
     else if (e.key === "Enter" && !e.target.dataset.approval) answer(k, e.target.value);  // approvals take a click
     return;
   }
-  if (e.target.id === "approvers-input") { if (e.key === "Enter") saveApprovers(); else if (e.key === "Escape") { approversDraft = null; render(true); } return; }
+  if (e.target.closest(".coordinators")) {
+    if (e.key === "Escape") editCoordinators(false);
+    if (e.key === "Enter" && e.target.name === "coordinators") saveCoordinators();
+    return;
+  }
   if (e.target.id === "say") {
     if (e.key === "Enter") say();
-    if (e.key === "Escape") { sayDraft = ""; e.target.value = ""; }
+    if (e.key === "Escape") { messageDraft().say = ""; e.target.value = ""; }
     return;
   }
   if (e.target.id === "me-input") {
@@ -673,15 +1455,19 @@ document.addEventListener("keydown", e => {
     return;
   }
   if (e.target.id === "goal-input") {
-    if (e.key === "Enter") saveGoal();
-    if (e.key === "Escape") { goalDraft = null; actionError = ""; render(true); }
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) { e.preventDefault(); saveGoal(); }
+    if (e.key === "Escape") { drafts().goal = null; actionError = ""; render(true); }
     return;
   }
   if (e.target.id === "ms-input") {
-    if (e.key === "Enter") addMilestone();
-    if (e.key === "Escape") { msDraft = ""; e.target.value = ""; e.target.blur(); }
+    if (e.key === "Enter" && !e.isComposing) saveMilestone("add");
+    if (e.key === "Escape") {
+      if (drafts().panel?.id === 0) toggleMilestone(null);
+      else { drafts().text = ""; e.target.value = ""; e.target.blur(); validateMilestone(); }
+    }
     return;
   }
+  if (e.target.closest(".ms-panel")) { if (e.key === "Escape") toggleMilestone(null); return; }
   if (!pending) return;
   if (e.key === "Escape") { pending = null; actionError = ""; render(true); }
   if (e.key === "Enter" && e.target.id === "outcome") closeBoard();
@@ -689,21 +1475,57 @@ document.addEventListener("keydown", e => {
 document.addEventListener("input", e => {
   if (e.target.id === "outcome") { outcomeDraft = e.target.value; return; }
   if (e.target.id === "board-name") { boardNameDraft = e.target.value; return; }
-  if (e.target.id === "goal-input") { goalDraft = e.target.value; return; }
+  if (e.target.id === "goal-input") { drafts().goal = e.target.value; return; }
   if (e.target.id === "me-input") { meDraft = e.target.value; return; }
-  if (e.target.id === "say") { sayDraft = e.target.value; return; }
+  if (e.target.id === "say") { messageDraft().say = e.target.value; return; }
   if (e.target.dataset && e.target.dataset.replyInput) { replyDrafts[e.target.dataset.replyInput] = e.target.value; return; }
-  if (e.target.id === "ms-input") { msDraft = e.target.value; return; }
-  if (e.target.id === "approvers-input") { approversDraft = e.target.value; return; }
+  if (e.target.id === "ms-input") { drafts().text = e.target.value; validateMilestone(); return; }
+  if (e.target.id === "ms-note") { drafts().panel.note = e.target.value; validateMilestone(); return; }
   if (e.target.id !== "q") return;
   clearTimeout(window._t);
   window._t = setTimeout(() => { history.replaceState(null, "", `#/memory?q=${encodeURIComponent(e.target.value)}`); render(true); }, 250);
 });
-window.addEventListener("hashchange", () => { routeVersion++; last = ""; pending = null; actionError = ""; boardNameDraft = null; goalDraft = null; msDraft = ""; sayDraft = ""; render(true); scrollTo(0, 0); });
-render(true);
+document.addEventListener("change", e => {
+  const field = e.target;
+  if (field.name === "coordinators") {
+    const selected = drafts().coordinators?.selected;
+    if (field.checked) selected.add(field.value); else selected.delete(field.value);
+  } else if (field.id === "delivery") {
+    messageDraft().delivery = field.value;
+    $("#delivery-mode").textContent = deliveryHint(field.value);
+    $("#delivery-hint").className = "delivery-hint " + field.value;
+  } else if (field.dataset.role) {
+    const panel = drafts().panel;
+    panel[field.dataset.role] = field.value;
+    for (const option of $("#ms-reviewer").options) option.disabled = !!option.value &&
+      (option.value === panel.owner || departed(cur, option.value));
+    validateMilestone();
+  } else if (field.dataset.dep) {
+    drafts().panel.depends_on = Array.from(document.querySelectorAll("[data-dep]:checked"), el => Number(el.dataset.dep));
+    validateMilestone();
+  }
+});
+document.addEventListener("toggle", e => {
+  if (e.target.matches("details[data-goals]") && e.target.isConnected) {
+    if (e.target.id === "milestone-list") drafts().collapsed = !e.target.open;
+    else drafts()[e.target.id] = e.target.open;
+  }
+  if (e.target.id === "ms-history" && e.target.isConnected && drafts().panel) drafts().panel.history = e.target.open;
+}, true);
+async function navigate() {
+  const sameBoard = cur && cur.board.id === route().board;
+  routeVersion++; last = ""; replying = null; folded.clear(); pending = null; actionError = ""; boardNameDraft = null;
+  if (!sameBoard) { showAway = false; usage = null; }
+  await render(true);
+  if (cur?.topic && route().topic === "thread" && +route().id !== cur.topic.id && $("#m" + route().id)) goRef(route().id);
+  else if (route().topic || sameBoard) $(".stream")?.scrollIntoView({block: "start"});
+  else scrollTo(0, 0);
+}
+window.addEventListener("hashchange", navigate);
+navigate();
 renderMe();
 get("/api/me").then(d => { me = d.name; if (meDraft === null) renderMe(); }).catch(() => {});
-setInterval(() => { if (!document.hidden) render(); }, 4000);
+setInterval(() => { if (!document.hidden) { render(); refreshUsage(); } }, 4000);
 </script>
 </body>
 </html>

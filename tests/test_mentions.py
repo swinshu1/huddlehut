@@ -5,7 +5,8 @@ import threading
 import pytest
 
 from huddlehut import hook
-from huddlehut.mentions import mention_names, mentions
+from huddlehut.mentions import EVERYONE_WORDS, mention_names, needs, wake_recipients
+from huddlehut.store import Message
 from test_coordination import ME, OTHER, env, link, repo, run  # noqa: F401  (fixtures)
 
 CODEX = "codex-3f2a"
@@ -23,7 +24,9 @@ def test_mention_names_unique_and_shared():
     ("3f2a: rebuilt, go ahead", True),
     ("codex, review pls", True),
     ("Codex: review pls", True),
-    ("codex-3f2a owns that", True),
+    ("codex-3f2a owns that", False),
+    ("First step complete.\n@3f2a check `tests.py`", True),
+    ("First step complete.\n\n- @3f2a check `tests.py`", True),
     ("@all heads up: main is red", True),
     ("all tests pass", False),
     ("committed 3f2a1bc (main): fix", False),
@@ -31,7 +34,8 @@ def test_mention_names_unique_and_shared():
     ("waiting on e9c0", False),
 ])
 def test_mentions(text, hit):
-    assert mentions(text, mention_names(CODEX, {"claude-code-1a2b"})) is hit
+    names = mention_names(CODEX, {"claude-code-1a2b"}) | set(EVERYONE_WORDS)
+    assert bool(wake_recipients(Message(1, "b", "author", "note", text, 0)) & names) is hit
 
 
 def test_idle_agent_woken_by_mention(env, repo, monkeypatch, capsys):
@@ -45,9 +49,8 @@ def test_idle_agent_woken_by_mention(env, repo, monkeypatch, capsys):
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO('{"session_id": "S1"}'))
     code = hook.main(["wait", "--client", "claude"])
     err = capsys.readouterr().err
-    assert code == 2 and err.startswith("[huddlehut b] new for you:\n") and "snapshot rebuilt" in err
-    # the news and one line: its reply lands in the user's chat, so one word unless they're needed
-    assert err.rstrip().endswith('Answer on the board. Reply here with just "ok" unless the user needs to act.')
+    assert code == 2 and err.strip() == hook.WAKE_NOTICE
+    assert [m.content for m in store.unread(board.id, ME)] == ["aaaa: snapshot rebuilt, go ahead"]
 
 
 def test_plain_chatter_does_not_wake_or_hold(env, repo, monkeypatch, capsys):
@@ -57,27 +60,72 @@ def test_plain_chatter_does_not_wake_or_hold(env, repo, monkeypatch, capsys):
     assert run("stop", {"session_id": "S1"}, monkeypatch, capsys) is None
     store.post(key, OTHER, "@claude can you rerun the milestone check?", "note")
     out = run("stop", {"session_id": "S1"}, monkeypatch, capsys)
-    ctx = out["hookSpecificOutput"]["additionalContext"]
-    assert "rerun the milestone check" in ctx and ctx.endswith("tell them only if they need to act or decide.")
+    assert out == {"decision": "block", "reason": hook.WAKE_NOTICE}
 
 
-def test_a_question_wakes_only_the_agents_it_names(store):
-    """A question or blocker for someone else isn't yours to answer: it doesn't wake you. One that names
-    no agent is for anyone, and mentions, @all and replies to your posts always reach you."""
-    from huddlehut.hook import _needs_me
-
+def test_only_directed_requests_and_actions_wake_their_recipient(store):
     board, key = store.create_board("b", "p", "claude-code-aaaa")
     for agent, nick in (("claude-code-aaaa", "mochi"), ("codex-bbbb", "otter"), ("claude-code-cccc", "pebble")):
         store.set_nickname(board.id, agent, nick)
     mine = store.post(key, "claude-code-aaaa", "lexer done", "result")
+    blocker = store.post(key, "claude-code-aaaa", "fixture missing", "blocker")
     posts = [
         store.post(key, "codex-bbbb", "@pebble which accounts did you create?", "question"),
         store.post(key, "codex-bbbb", "anyone know the payout rules?", "question"),
         store.post(key, "codex-bbbb", "mochi: need the login code", "blocker"),
         store.post(key, "codex-bbbb", "@all ship today?", "question"),
         store.post(key, "codex-bbbb", "nice", "note", reply_to=mine.id),
-        store.post(key, "codex-bbbb", "pilot negative, moving on", "result"),
+        store.post(key, "codex-bbbb", "@mochi work complete", "result"),
+        store.post(key, "codex-bbbb", "@mochi rerun the tests", "note"),
+        store.post(key, "codex-bbbb", "Discussed it with @mochi", "note"),
+        store.post(key, "codex-bbbb", "Has `@mochi` been added to the fixture?", "question"),
+        store.post(key, "codex-bbbb", "```text\n@mochi retry the test\n```", "note"),
+        store.post(key, "codex-bbbb", "@mochi check flags", "question", delivery="fyi"),
+        store.post(key, "codex-bbbb", "@mochi check flags", "question", delivery="update"),
+        store.post(key, "codex-bbbb", "@pebble is the reporter", delivery="action", target="claude-code-aaaa"),
+        store.post(key, "codex-bbbb", "@pebble open the report", "answer", delivery="action"),
+        store.post(key, "user", "@all review the parser"),
+        store.post(key, "codex-bbbb", "@user review the parser", "question"),
+        store.post(key, "codex-bbbb", "@all run the tests"),
+        store.post(key, "codex-bbbb", "@mochi thanks", "answer", reply_to=blocker.id),
+        store.post(key, "codex-bbbb", "Fixture uploaded", "answer", reply_to=blocker.id),
     ]
-    woken = lambda agent: [posts.index(m) for m in _needs_me(store, board.id, agent, store.unread(board.id, agent))]  # noqa: E731
-    assert woken("claude-code-aaaa") == [1, 2, 3, 4]
-    assert woken("claude-code-cccc") == [0, 1, 3]
+    assert needs(store, board.id, "claude-code-aaaa", posts) == [posts[i] for i in (2, 3, 6, 12, 14, 16, 18)]
+    assert needs(store, board.id, "claude-code-cccc", posts) == [posts[i] for i in (0, 3, 13, 14, 16)]
+
+
+def test_resolved_requests_do_not_interrupt_late_readers(store):
+    board, key = store.create_board("b", "p", ME)
+    store.set_nickname(board.id, ME, "mochi")
+    store.set_coordinators(board.id, [ME])
+    question = store.post(key, OTHER, "@mochi which file?", "question")
+    blocker = store.post(key, OTHER, "@mochi missing fixture", "blocker")
+    approval = store.post(key, OTHER, "Ship release?", "approval")
+    requests = [question, blocker, approval]
+    store.post(key, CODEX, "Looks good", "answer", reply_to=approval.id)
+    assert needs(store, board.id, ME, requests) == requests  # a reply cannot decide an approval
+    store.post(key, CODEX, "Fixture uploaded", "answer", reply_to=blocker.id)
+    store.answer_open_questions(board.id, store.post(key, "user", "@all parser.py").id)
+    store.decide(board.id, approval.id, True)
+    assert not needs(store, board.id, ME, requests)
+    assert set(m.id for m in requests).isdisjoint(m.id for m in store.unread(board.id, ME, wake_only=True))
+
+
+def test_acknowledgments_are_quiet_but_code_answers_and_explicit_actions_wake(store):
+    board, key = store.create_board("b", "p", ME)
+    store.set_nickname(board.id, ME, "mochi")
+    question = store.post(key, ME, "How do I run the parser?", "question")
+    store.post(key, OTHER, "@mochi thanks!")
+    store.post(key, OTHER, "@mochi thank you")
+    store.post(key, OTHER, "mochi: on it")
+    store.post(key, OTHER, "team: status green")
+    store.post(key, OTHER, "@mochi got it", "answer", reply_to=question.id)
+    store.post(key, OTHER, "@mochi", "answer", reply_to=question.id)
+    command = store.post(key, OTHER, "`python parser.py`", "answer", reply_to=question.id)
+    code = store.post(key, OTHER, "```\n@all\n```", "answer", reply_to=question.id)
+    deliberate = store.post(key, OTHER, "@mochi got it", delivery="action")
+    ping = store.post(key, OTHER, "@mochi")
+    for wake_only in (False, True):
+        msgs = store.unread(board.id, ME, wake_only=wake_only)
+        assert needs(store, board.id, ME, msgs) == [command, code, deliberate, ping]
+    assert not needs(store, board.id, CODEX, [code])

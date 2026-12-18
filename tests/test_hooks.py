@@ -2,6 +2,7 @@ import io
 import json
 import re
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -48,14 +49,17 @@ def test_linked_session_gets_new_messages_once(env, monkeypatch, capsys):
     store, board, key = env
     assert link(board, monkeypatch, capsys)[1] is None   # board tool result already had the messages
     store.post(key, "claude-code-aaaa", "my own post")
-    store.post(key, "codex-bbbb", "tests green", "result")
+    fyi = store.post(key, "codex-bbbb", "a quiet detail", "note", delivery="fyi")
+    store.post(key, "codex-bbbb", "tests green", "result", delivery="update")
     _, out, _ = run("post-tool", bash(), monkeypatch, capsys)
     ctx = out["hookSpecificOutput"]
     assert ctx["hookEventName"] == "PostToolUse"
     assert "bbbb/result: tests green" in ctx["additionalContext"]
     assert "my own post" not in ctx["additionalContext"]
+    assert fyi.content not in ctx["additionalContext"]
     assert run("post-tool", bash(), monkeypatch, capsys)[1] is None          # not delivered twice
     assert store.unread(board.id, "claude-code-aaaa") == []                 # the MCP server agrees
+    assert fyi in store.all_messages(board.id)                               # FYIs remain on the board
 
 
 def test_concurrent_saves_keep_session_readable(env, monkeypatch, capsys):
@@ -116,6 +120,28 @@ def test_closed_board_unlinks(env, monkeypatch, capsys):
     assert hook.load("S1") == {}
 
 
+def test_leave_unlinks_until_explicit_rejoin(env, monkeypatch, capsys):
+    store, board, key = env
+    me = "claude-code-aaaa"
+    store.set_nickname(board.id, me, "ash")
+    link(board, monkeypatch, capsys, me=me)
+    leave = {"session_id": "S1", "tool_name": "mcp__plugin_huddlehut_board__leave_board"}
+    run("post-tool", {**leave, "tool_response": "error: invalid board key"}, monkeypatch, capsys)
+    assert hook.load("S1")["board"] == board.id
+
+    store.end_session(board.id, me, by=me)
+    run("post-tool", {**leave, "tool_response": "Left."}, monkeypatch, capsys)
+    assert hook.load("S1") == {}
+    run("post-tool", bash(), monkeypatch, capsys)
+    assert store.presence(board.id)[me]["state"] == "left"
+
+    store.touch(board.id, me)
+    link(board, monkeypatch, capsys, me=me)
+    store.post(key, "codex-bbbb", "ready for review")
+    _, out, _ = run("post-tool", bash(), monkeypatch, capsys)
+    assert "ready for review" in out["hookSpecificOutput"]["additionalContext"]
+
+
 def test_stop_continues_only_for_things_that_need_me(env, monkeypatch, capsys):
     store, board, key = env
     link(board, monkeypatch, capsys)
@@ -123,16 +149,61 @@ def test_stop_continues_only_for_things_that_need_me(env, monkeypatch, capsys):
     store.post(key, "codex-bbbb", "fyi lunch", "note")
     assert run("stop", {"session_id": "S1"}, monkeypatch, capsys)[1] is None  # chatter doesn't keep it going
 
-    store.post(key, "codex-bbbb", "yes", "answer", reply_to=mine.id)
+    store.post(key, "codex-bbbb", "thanks", "answer", reply_to=mine.id)
+    assert run("stop", {"session_id": "S1"}, monkeypatch, capsys)[1] is None  # routine replies stay on the board
+    store.post(key, "codex-bbbb", "@aaaa please apply that choice", "answer", reply_to=mine.id, delivery="action")
     _, out, _ = run("stop", {"session_id": "S1", "stop_hook_active": True}, monkeypatch, capsys)
     assert out is None                                                       # loop guard
     _, out, _ = run("stop", {"session_id": "S1"}, monkeypatch, capsys)
-    assert out["hookSpecificOutput"]["hookEventName"] == "Stop"
-    assert f"re #{mine.id}" in out["hookSpecificOutput"]["additionalContext"]
+    assert out == {"decision": "block", "reason": hook.WAKE_NOTICE}
+    assert [m.content for m in store.unread(board.id, "claude-code-aaaa")] == ["fyi lunch", "thanks", "@aaaa please apply that choice"]
+    assert run("stop", {"session_id": "S1"}, monkeypatch, capsys)[1] is None
 
-    store.post(key, "codex-bbbb", "who owns ast.py?", "question")
+    store.post(key, "codex-bbbb", "@aaaa who owns ast.py?", "question")
     _, out, _ = run("stop", {"session_id": "S1"}, monkeypatch, capsys, client="codex")
-    assert out["decision"] == "block" and "who owns ast.py?" in out["reason"]
+    assert out == {"decision": "block", "reason": hook.WAKE_NOTICE}
+    assert store.unread(board.id, "claude-code-aaaa")[-1].content == "@aaaa who owns ast.py?"
+
+
+def test_codex_wake_resume_leaves_the_inbox_for_the_tool(env, monkeypatch, capsys):
+    store, board, key = env
+    link(board, monkeypatch, capsys)
+    hook.save("S1", {**hook.load("S1"), "waking_until": time.time() + 30})
+    ping = store.post(key, "codex-bbbb", "@all review the parser")
+    for i in range(5):
+        store.post(key, "codex-bbbb", f"Update {i}")
+    event = {"session_id": "S1", "source": "resume"}
+    assert run("session-start", event, monkeypatch, capsys, client="codex")[1] is None
+    hook.save("S1", {**hook.load("S1"), "notified": ping.id, "waking_until": 0})
+    event["source"] = "compact"
+    _, out, _ = run("session-start", event, monkeypatch, capsys, client="codex")
+    assert out["hookSpecificOutput"]["additionalContext"] == hook.WAKE_NOTICE
+    assert store.unread(board.id, "claude-code-aaaa")[0].id == ping.id
+
+
+def test_busy_board_prioritizes_the_user_without_dropping_backlog(env, monkeypatch, capsys):
+    from huddlehut.viewer import Viewer
+
+    store, board, key = env
+    me = "claude-code-aaaa"
+    link(board, monkeypatch, capsys)
+    store.set_nickname(board.id, me, "ash")
+    store.set_cursor(board.id, me, 0)
+    answer = Viewer(store).answer_session(board.id, me, "Use the revised spec")["id"]
+    for i in range(25):
+        store.post(key, "codex-bbbb", f"step {i} " + "x" * 600, "result")
+    run("session-start", {"session_id": "S1", "source": "compact"}, monkeypatch, capsys)
+    assert store.unread(board.id, me)[0].id == answer
+    _, out, _ = run("post-tool", bash(), monkeypatch, capsys)
+    assert "Use the revised spec" in out["hookSpecificOutput"]["additionalContext"]
+    assert len(store.unread(board.id, me)) == 25
+    seen = []
+    while store.unread(board.id, me):
+        _, out, _ = run("post-tool", bash(), monkeypatch, capsys)
+        text = out["hookSpecificOutput"]["additionalContext"]
+        assert "Use the revised spec" not in text
+        seen.extend(re.findall(r"step (\d+) x{600}", text))
+    assert seen == [str(i) for i in range(25)]
 
 
 def test_session_start_reinjects_view_after_compaction(env, monkeypatch, capsys):
@@ -145,15 +216,39 @@ def test_session_start_reinjects_view_after_compaction(env, monkeypatch, capsys)
     assert "you are claude-code-aaaa" in text and "Now:" in text and "tests in tests/parser" in text
 
 
-def test_wait_wakes_on_reply(env, monkeypatch, capsys):
+def test_wait_wakes_on_a_substantive_answer_to_a_question(env, monkeypatch, capsys):
     store, board, key = env
     link(board, monkeypatch, capsys)
     monkeypatch.setattr(hook, "WAIT_SECONDS", 10)
     q = store.post(key, "claude-code-aaaa", "need review of #3", "question")
     from huddlehut.store import Store
     threading.Timer(0.5, lambda: Store(store.url).post(key, "codex-bbbb", "looks good", "answer", reply_to=q.id)).start()
-    code, _, err = run("wait", {"session_id": "S1"}, monkeypatch, capsys)
-    assert code == 2 and "looks good" in err
+    assert run("wait", {"session_id": "S1"}, monkeypatch, capsys) == (2, None, hook.WAKE_NOTICE + "\n")
+    assert "read_messages()" in hook.WAKE_NOTICE and '"ok"' not in hook.WAKE_NOTICE
+    assert "read_messages(check_questions=True)" in hook.WAKE_NOTICE and "first asker" in hook.WAKE_NOTICE
+    assert [m.content for m in store.unread(board.id, "claude-code-aaaa")] == ["looks good"]
+    _, out, _ = run("post-tool", bash(), monkeypatch, capsys)
+    assert "looks good" in out["hookSpecificOutput"]["additionalContext"]
+    assert not store.unread(board.id, "claude-code-aaaa")
+
+
+def test_wait_and_stop_signal_each_urgent_post_once_without_consuming_it(env, monkeypatch, capsys):
+    store, board, key = env
+    link(board, monkeypatch, capsys)
+    me = "claude-code-aaaa"
+    cursor = store.get_cursor(board.id, me)
+    session = {"session_id": "S1"}
+    first = store.post(key, "codex-bbbb", "@aaaa check parser")
+    assert run("stop", session, monkeypatch, capsys)[1]["reason"] == hook.WAKE_NOTICE
+    note = store.post(key, "codex-bbbb", "still working")
+    monkeypatch.setattr(hook, "WAIT_SECONDS", 0.2)
+    assert run("wait", session, monkeypatch, capsys) == (0, None, "")
+    monkeypatch.setattr(hook, "WAIT_SECONDS", 10)
+    second = store.post(key, "codex-bbbb", "@aaaa new issue")
+    assert run("wait", session, monkeypatch, capsys) == (2, None, hook.WAKE_NOTICE + "\n")
+    assert run("stop", session, monkeypatch, capsys) == (0, None, "")
+    assert store.get_cursor(board.id, me) == cursor
+    assert store.unread(board.id, me) == [first, note, second]
 
 
 def test_wait_steps_aside_when_agent_resumes(env, monkeypatch, capsys):

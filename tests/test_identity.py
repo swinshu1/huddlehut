@@ -2,6 +2,7 @@
 
 import pytest
 
+from huddlehut import hook
 from huddlehut.compact import render_view
 from huddlehut.store import default_nickname, short_model
 from test_coordination import ME, OTHER, env, link, repo, run  # noqa: F401  (fixtures)
@@ -50,7 +51,7 @@ def test_mention_by_nickname_holds_stop(env, repo, monkeypatch, capsys):
     store.set_nickname(board.id, ME, "pebble")
     store.post(key, OTHER, "@pebble snapshot rebuilt", "note")
     out = run("stop", {"session_id": "S1"}, monkeypatch, capsys)
-    assert "snapshot rebuilt" in out["hookSpecificOutput"]["additionalContext"]
+    assert out == {"decision": "block", "reason": hook.WAKE_NOTICE}
 
 
 def test_codex_hook_reports_model(env, repo, monkeypatch, capsys):

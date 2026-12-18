@@ -8,6 +8,8 @@ from http.server import ThreadingHTTPServer
 
 import pytest
 
+from huddlehut.mentions import wake_requests
+from huddlehut.store import CUTE_NAMES, BoardError
 from huddlehut.viewer import Viewer, make_handler
 
 
@@ -28,7 +30,10 @@ def get(url):
 def test_page_is_served(served):
     _, base = served
     page = get(base + "/")
-    assert "<title>Huddle Hut</title>" in page and "/api/boards" in page
+    assert "<title>huddle hut</title>" in page and "/api/boards" in page
+    avatars = re.findall(r'<(?:g|symbol)\b[^>]*\bid="avatar-([^"]+)"', page)
+    for name in CUTE_NAMES:
+        assert avatars.count(name) == 1, name
 
 
 def test_boards_board_and_transcript(served):
@@ -131,6 +136,26 @@ def test_markdown_stream_and_waiting_bodies_preserve_raw_content(served):
     assert "<code>make test</code>" in waiting["session"]["content_html"]
 
 
+def test_older_posts_with_joined_table_boundaries(served):
+    store, base = served
+    author = "codex-3f2a"
+    board, key = store.create_board("review", "parser", author)
+    table = "| Module | Result |\n|---|:---:|\n| Parser | **OK** |\n| Lexer | a\\|b |"
+    original = f"@mochi findings\n\n{table}\n\nNext: `build`."
+    joined = original.replace("\n\n", " ")
+    # Compare with a fresh post through the viewer. Older clients wrote both
+    # surrounding paragraphs on the same lines as the outer pipes.
+    for text in (original, joined, f"~~~text\n{joined}\n~~~", joined.replace("|---|", "|---|---|---|")):
+        store.post(key, author, text, "result")
+    fresh, old, code, invalid = get(f"{base}/api/boards/{board.id}")["stream"]
+    assert fresh["content"] == original and old["content"] == joined
+    assert old["content_html"] == fresh["content_html"]
+    assert "<th>Module</th>" in old["content_html"] and "<td>Lexer</td>" in old["content_html"]
+    assert "<p>Next: <code>build</code>.</p>" in old["content_html"]
+    assert joined in code["content_html"] and "<table>" not in code["content_html"]
+    assert "<table>" not in (invalid["content_html"] or "")
+
+
 def test_markdown_only_links_http_urls_and_keeps_raw_html_and_images_inert(served):
     store, base = served
     board, key = store.create_board("parser", "repo-x", "codex-3f2a")
@@ -182,6 +207,62 @@ def post(url, headers=None, body=None):
     req = urllib.request.Request(url, data=data, method="POST", headers=headers or {})
     with urllib.request.urlopen(req) as r:
         return json.loads(r.read())
+
+
+def test_discussion_comments_leave_requests_open_and_only_wake_mentions(served):
+    store, base = served
+    board, key = store.create_board("Release", "parser", "user")
+    url = f"{base}/api/boards/{board.id}"
+    headers = {"X-Huddlehut": "1"}
+    store.set_nickname(board.id, "codex-1111", "fig")
+    store.set_nickname(board.id, "codex-2222", "ash")
+    question = store.post(key, "codex-1111", "@user Which archive?", "question")
+    approval = store.post(key, "codex-1111", "Publish archive?", "approval")
+    note = post(url + "/post", headers, {"thread": approval.id, "content": "Checking release notes"})
+    ping = post(url + "/post", headers, {"thread": question.id, "content": "@fig verify checksum"})
+    feed = get(url + "?threads=1")
+    assert {m["id"] for m in feed["waiting"]} == {question.id, approval.id}
+    assert [m["id"] for m in feed["stream"]] == [approval.id, question.id]
+    assert all(m["open"] and m["replies"] == 1 for m in feed["stream"])
+    assert feed["stream"][0]["latest"]["content"] == "Checking release notes"
+    assert len(get(url)["stream"]) == 4
+    assert not wake_requests(store, {"board": board.id, "me": "codex-2222"})
+    request, = wake_requests(store, {"board": board.id, "me": "codex-1111"})
+    assert request.id == ping["id"]
+
+    topic = get(f"{url}?thread={note['id']}")
+    assert topic["topic"]["id"] == approval.id
+    assert [m["id"] for m in topic["stream"]] == [approval.id, note["id"]]
+    assert topic["stream"][1]["delivery"] == "update"
+    post(url + "/post", headers, {"reply_to": question.id, "content": "Use the signed archive"})
+    assert [m["id"] for m in get(url)["waiting"]] == [approval.id]
+
+
+def test_task_discussion_poll_and_older_replies(served):
+    store, base = served
+    board, key = store.create_board("Release", "parser", "user")
+    mid = store.add_milestone(board.id, "Publish archive", "user")["id"]
+    url = f"{base}/api/boards/{board.id}"
+    task = f"{url}?task={mid}"
+    with urllib.request.urlopen(task) as r:
+        assert json.load(r)["stream"] == []
+        poll = urllib.request.Request(task, headers={"If-None-Match": r.headers["ETag"]})
+    with pytest.raises(urllib.error.HTTPError) as e:
+        get(poll)
+    assert e.value.code == 304 and e.value.read() == b""
+
+    root = post(url + "/post", {"X-Huddlehut": "1"}, {"task": mid, "content": "Verify archive"})["id"]
+    assert get(poll)["topic"]["id"] == root
+    replies = [store.post(key, "codex-1111", f"Build {n}", task=mid).id for n in range(51)]
+    store.post(key, "codex-1111", "Separate work")
+    page = get(task)
+    assert page["topic"]["more"] and page["message_count"] == 1 + len(replies)
+    latest = [m["id"] for m in page["stream"]]
+    older = get(f"{url}?thread={root}&before={latest[1]}")
+    assert not older["topic"]["more"] and latest[0] == root
+    assert [m["id"] for m in older["stream"]] + latest[1:] == [root, *replies]
+    addressed = get(f"{url}?thread={replies[0]}")
+    assert [m["id"] for m in addressed["stream"]] == [root, replies[0]]
 
 
 def test_end_session_frees_files_and_tells_the_board(served):
@@ -266,12 +347,41 @@ def test_answering_an_ask_stops_it_waiting_on_the_user(store, monkeypatch):
     assert v.board(board.id)["waiting"] == []
     msgs = store.all_messages(board.id)
     assert msgs[-2].content == "@lark yes, run it" and msgs[-2].reply_to == a.id and msgs[-2].kind == "answer"
+    assert msgs[-2].delivery == "action" and msgs[-2].target == "codex-aaaa"
     assert msgs[-1].content.startswith("@pippin ")
-    with pytest.raises(Exception):
+    with pytest.raises(BoardError):
         v.post(board.id, "hi", reply_to=9999)
+    other, _ = store.create_board("other", "p", "codex-aaaa")
+    with pytest.raises(BoardError):
+        v.post(other.id, "hi", reply_to=a.id)
 
 
-def test_user_at_all_answers_every_open_question(store, monkeypatch):
+def test_old_questions_and_new_pings_survive_the_stream_limit(store):
+    agent = "codex-aaaa"
+    board, _ = store.create_board("parser", "repo", agent)
+    store.set_nickname(board.id, agent, "lark")
+    root = store.post_to(board, agent, "Check the lexer")
+    ask = store.post_to(board, agent, "@user review?", "question", reply_to=root.id)
+    approval = store.post_to(board, agent, "Approve the release?", "approval")
+    for _ in range(500):
+        store.post_to(board, "codex-bbbb", "@otter review the build")
+    ping = store.post_to(board, "codex-bbbb", "@lark check the lexer")
+    viewer = Viewer(store)
+    data = viewer.board(board.id)
+    assert data["message_count"] == 504 and len(data["stream"]) == 500
+    assert data["stream"][-1]["id"] == ping.id
+    assert {(w["id"], w["source"]) for w in data["waiting"]} == {(ask.id, "board"), (approval.id, "approval")}
+    assert next(w for w in data["waiting"] if w["id"] == ask.id)["reply_snippet"] == root.content
+    assert data["agents"][agent]["reach"]["waiting"] == 1
+
+    result = viewer.post(board.id, "marked answered", reply_to=ask.id, delivery="fyi")
+    reply = store.get_message(result["id"])
+    assert reply.delivery == "fyi" and reply.target is None and reply.reply_to == ask.id
+    assert [w["id"] for w in viewer.board(board.id)["waiting"]] == [approval.id]
+    assert reply not in store.unread(board.id, agent, active_only=True, limit=None)
+
+
+def test_broadcast_does_not_answer_any_open_question(store, monkeypatch):
     from huddlehut import wake_service
     monkeypatch.setattr(wake_service, "ensure", lambda: None)
     board, key = store.create_board("b", "p", "codex-aaaa")
@@ -284,11 +394,13 @@ def test_user_at_all_answers_every_open_question(store, monkeypatch):
     v.post(board.id, "status please")              # no typed @all: answers nothing
     assert {m.id for m in store.open_items(board.id)} == {q1.id, q2.id, bl.id}
 
+    v.post(board.id, "@all")
     v.post(board.id, "@all all confirmations are go")
-    assert {m.id for m in store.open_items(board.id)} == {bl.id}   # blockers close by the work
+    assert {m.id for m in store.open_items(board.id)} == {q1.id, q2.id, bl.id}
+    assert [w["id"] for w in v.board(board.id)["waiting"]] == [q1.id]
+    v.post(board.id, "yes", reply_to=q1.id)
+    assert {m.id for m in store.open_items(board.id)} == {q2.id, bl.id}
     assert v.board(board.id)["waiting"] == []
-    later = store.post(key, "codex-aaaa", "@user one more?", "question")
-    assert later.id in {m.id for m in store.open_items(board.id)}  # only questions asked before it
 
 
 def test_the_user_can_answer_or_clear_a_session_waiting_on_them(store, monkeypatch):
@@ -308,11 +420,17 @@ def test_the_user_can_answer_or_clear_a_session_waiting_on_them(store, monkeypat
     last = store.all_messages(board.id)[-1]
     assert (last.author, last.kind, last.content) == ("user", "answer", "@pippin yes, once, then clean up")
     assert len(store.all_messages(board.id)) == 1
+    table = "| Scope | Action |\n|---|---|\n| Docs | Review |"
+    v.answer_session(board.id, "codex-aaaa", table)
+    reply = v.board(board.id)["stream"][-1]
+    assert reply["content"] == "@pippin\n\n" + table
+    assert "<th>Scope</th>" in reply["content_html"]
     with pytest.raises(Exception):
         v.answer_session(board.id, "codex-zzzz", "hi")
 
 
-def test_writing_to_a_waiting_agent_clears_its_card(store, monkeypatch):
+def test_pings_reach_waiting_agents_and_preserve_their_cards(store, monkeypatch):
+    from huddlehut.mentions import wake_requests
     from huddlehut import wake_service
     monkeypatch.setattr(wake_service, "ensure", lambda: None)
     board, key = store.create_board("b", "p", "codex-aaaa")
@@ -320,9 +438,13 @@ def test_writing_to_a_waiting_agent_clears_its_card(store, monkeypatch):
         store.set_nickname(board.id, agent, nick)
         store.set_waiting(board.id, agent, "May I go ahead?")
     v = Viewer(store)
-    v.post(board.id, "@pippin yes")                                # names one: only its card clears
+    named = v.post(board.id, "@pippin")
+    everyone = v.post(board.id, "@all")
+    for agent in ("codex-aaaa", "codex-bbbb", "codex-cccc"):
+        wakes = wake_requests(store, {"me": agent, "board": board.id}, waiting=True)
+        assert [m.id for m in wakes] == ([named["id"]] if agent == "codex-aaaa" else []) + [everyone["id"]]
+    v.post(board.id, "quick status check")
+    v.post(board.id, "@all all confirmations are go")
+    assert len(v.board(board.id)["waiting"]) == 3
+    v.answer_session(board.id, "codex-aaaa", "yes")
     assert {w["author"] for w in v.board(board.id)["waiting"]} == {"codex-bbbb", "codex-cccc"}
-    v.post(board.id, "quick status check")                         # the viewer adds @all; not typed: nothing clears
-    assert len(v.board(board.id)["waiting"]) == 2
-    v.post(board.id, "@all all confirmations are go")              # typed @all answers everyone
-    assert v.board(board.id)["waiting"] == []

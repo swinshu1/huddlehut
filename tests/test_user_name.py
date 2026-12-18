@@ -87,7 +87,7 @@ def test_cli_sets_the_name(db_url, monkeypatch, capsys, tmp_path):
 
 def test_user_pings_agents_from_the_viewer(served):
     """A ping is a post from the user that mentions agents; the hooks' wake logic treats it like any mention."""
-    from huddlehut.hook import _needs_me
+    from huddlehut.mentions import needs
 
     store, base = served
     board, key = store.create_board("b", "p", "claude-code-1a2b")
@@ -112,7 +112,7 @@ def test_user_pings_agents_from_the_viewer(served):
         ("user", "note", "@3f2a rebase on main"),
         ("user", "note", "@all @bob owns the parser"),
     ]
-    woken = lambda agent: [m.id for m in _needs_me(store, board.id, agent, msgs)]  # noqa: E731
+    woken = lambda agent: [m.id for m in needs(store, board.id, agent, msgs)]  # noqa: E731
     assert woken("claude-code-1a2b") == [msgs[0].id, msgs[1].id, msgs[2].id, msgs[4].id]
     assert woken("codex-3f2a") == [msgs[1].id, msgs[2].id, msgs[3].id, msgs[4].id]
 
