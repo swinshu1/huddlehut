@@ -11,6 +11,8 @@ from .store import MAX_POST_CHARS, USER, BoardError, Store
 def _state(task: dict) -> str:
     if task["done_at"] is not None:
         return "done"
+    if task["vacated_owner"] or task["vacated_reviewer"]:
+        return "unassigned"
     if task["blocked_by"]:
         return "blocked"
     if task["feedback"] is not None:
@@ -27,7 +29,7 @@ def _required(text: str, field: str) -> str:
 
 
 def _action(task: dict | None) -> tuple | None:
-    if not task or not task["owner"] or task["state"] in ("done", "blocked"):
+    if not task or not task["owner"] or task["state"] in ("done", "blocked", "unassigned"):
         return None
     target = task["reviewer"] if task["state"] == "review" else task["owner"]
     return target, task["state"], task["revision"]
@@ -46,6 +48,10 @@ class Tasks:
         self.notices = {}
         for mid, task in self.items.items():
             self.notices[mid] = task.pop("notice_id")
+            # Keep the old SQL assignments as guards for clients that treat NULL as open to anyone.
+            for role in ("owner", "reviewer"):
+                if task[f"vacated_{role}"]:
+                    task[role] = None
             task["depends_on"] = json.loads(task["depends_on"])
             task["blocked_by"] = [d for d in task["depends_on"] if self.get(d)["done_at"] is None]
             task["state"] = _state(task)
@@ -75,7 +81,7 @@ class Tasks:
     def _plan(self, current: dict, owner, reviewer, depends_on) -> tuple:
         owner = current.get("owner") if owner is None else self._member(owner)
         reviewer = current.get("reviewer") if reviewer is None else self._member(reviewer)
-        if reviewer and not owner:
+        if (reviewer or current.get("vacated_reviewer")) and not (owner or current.get("vacated_owner")):
             raise BoardError("a reviewed milestone needs an owner")
         if reviewer and owner == reviewer:
             raise BoardError("owner and reviewer must be different")
@@ -113,13 +119,11 @@ class Tasks:
         members = self.store.presence(self.board_id)
         for role, new in (("owner", owner), ("reviewer", reviewer)):
             state = members.get(new, {}).get("state")
-            if state == "left":
-                raise BoardError("replace all departed roles together with current members")
             if new != task[role] and state != "active":
                 raise BoardError(f"coordinators must assign the {role} to a current board member")
         if reviewer != task["reviewer"]:
             # Earlier submissions still belong to their author after an ownership change.
-            if by in (task["owner"], owner) or self.store._one(
+            if by in (task["owner"], task["vacated_owner"], owner) or self.store._one(
                     "SELECT 1 FROM milestone_reviews WHERE milestone_id=? AND submitted_by=? LIMIT 1",
                     (task["id"], reviewer)):
                 raise BoardError("ask the user to select an independent reviewer for this work")
@@ -138,9 +142,32 @@ class Tasks:
         if delegated:
             self._check_handoff(task, by, *plan)
         self._invalidate(task)
-        self.store.db.execute("UPDATE milestones SET owner=?, reviewer=?, depends_on=?, configured_by=? WHERE id=?",
-                              (plan[0], plan[1], json.dumps(plan[2]), controller if delegated else by, mid))
+        owner, reviewer, deps = plan
+        former_owner = None if owner else task["vacated_owner"]
+        former_reviewer = None if reviewer else task["vacated_reviewer"]
+        self.store.db.execute("UPDATE milestones SET owner=?, reviewer=?, vacated_owner=?, vacated_reviewer=?,"
+                              " depends_on=?, configured_by=? WHERE id=?",
+                              (owner or former_owner, reviewer or former_reviewer, former_owner, former_reviewer,
+                               json.dumps(deps), controller if delegated else by, mid))
         return self._updated(mid, by)
+
+    def vacate(self, agent=None, *, reopening=None) -> list[int]:
+        """Release unfinished assignments without notifying anyone during upgrades or partial handoffs."""
+        left = {agent} if agent else {a for a, p in self.store.presence(self.board_id).items() if p["state"] == "left"}
+        candidates = [reopening] if reopening else (t for t in self.items.values() if t["done_at"] is None)
+        work = []
+        for task in candidates:
+            roles = [r for r in ("owner", "reviewer") if task[r] in left]
+            if not roles:
+                continue
+            mid = task["id"]
+            if not reopening:
+                self._invalidate(task)
+            self._retire(mid)
+            changes = ", ".join(f"vacated_{r}={r}" for r in roles)
+            self.store.db.execute(f"UPDATE milestones SET {changes}, notice_id=NULL WHERE id=?", (mid,))
+            work.append(mid)
+        return work
 
     def _invalidate(self, task):
         # Keep the revision number monotonic so delayed decisions cannot approve replacement work.
@@ -150,6 +177,8 @@ class Tasks:
 
     def submit(self, mid, by, evidence, revision=None) -> dict:
         task = self.get(mid)
+        if task["state"] == "unassigned":
+            raise BoardError("fill unassigned roles before submitting")
         if by != task["owner"] or not task["reviewer"]:
             raise BoardError("only the owner of a reviewed milestone can submit it")
         if revision is not None and (type(revision) is not int or revision != task["revision"]):
@@ -191,6 +220,8 @@ class Tasks:
     def set_done(self, mid, by, done) -> dict:
         task = self.get(mid)
         if done:
+            if task["state"] == "unassigned":
+                raise BoardError("fill unassigned roles before finishing")
             if task["blocked_by"]:
                 raise BoardError("milestone is blocked by unfinished prerequisites")
             if task["reviewer"]:
@@ -210,6 +241,8 @@ class Tasks:
                 raise BoardError("a dependent milestone has submitted or completed work")
             self._invalidate(task)
             self.store.db.execute("UPDATE milestones SET done_by=NULL, done_at=NULL WHERE id=?", (mid,))
+            if task["owner"]:
+                self.vacate(reopening=task)
         return self._updated(mid, by)
 
     def delete(self, mid):
@@ -218,6 +251,7 @@ class Tasks:
             raise BoardError("remove dependent milestones or their dependencies first")
         self._retire(mid)
         self.store.db.execute("DELETE FROM milestones WHERE id=?", (mid,))
+        self.store.notify_goal_change(self.board_id, USER)
 
     def _retire(self, mid):
         if notice_id := self.notices.get(mid):
@@ -227,6 +261,7 @@ class Tasks:
     def _updated(self, mid, by) -> dict:
         # Finishing one task can release several others. Notify only newly actionable transitions.
         after = Tasks(self.store, self.board_id)
+        notified = set()
         for key, task in after.items.items():
             action = _action(task)
             if action == _action(self.items.get(key)):
@@ -239,5 +274,7 @@ class Tasks:
                 msg = self.store.post_to(self.board_id, "huddlehut", f"m{key} r{revision} {label}. task(id={key})",
                                          "note", delivery="action", target=target)
                 notice = msg.id
+                notified.add(target)
             self.store.db.execute("UPDATE milestones SET notice_id=? WHERE id=?", (notice, key))
+        self.store.notify_goal_change(self.board_id, by, notified=notified)
         return after.get(mid)

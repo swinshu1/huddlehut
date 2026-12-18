@@ -8,7 +8,6 @@ import threading
 import time
 from pathlib import Path
 
-from .distill import distill
 from .store import Board, Store, env
 
 # Who is posting. Set per client in its MCP config (e.g. "claude-code", "codex").
@@ -30,6 +29,8 @@ def distill_in_background(db_path: Path | str, board_id: str) -> threading.Threa
 
     def run() -> None:
         try:
+            from .distill import distill
+
             lessons = distill(Store(db_path), board_id)
             print(f"[huddlehut] distilled {len(lessons)} lessons from {board_id}", file=sys.stderr)
         except Exception as e:  # status + error are recorded on the board

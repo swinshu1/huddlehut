@@ -95,7 +95,7 @@ def _notify(path: str, sid: str, still_due: Callable[[], bool]) -> str | None:
             })["queuedSubmission"]
             return "queued" if submission.get("id") else None
         thread = resumed["thread"]
-        if thread["id"] != sid or thread["status"]["type"] != "idle":
+        if thread["id"] != sid or thread["status"]["type"] != "idle" or not still_due():
             return None
         turn = _request(ws, 3, "turn/start", {
             "threadId": sid, "input": [], "toolOutput": {"name": "huddlehut", "output": hook.WAKE_NOTICE},

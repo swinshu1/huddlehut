@@ -13,8 +13,10 @@ from mcp import ClientSession
 from mcp.client.stdio import stdio_client
 
 from huddlehut import compact as C
-from huddlehut.store import BoardError
+from huddlehut.mentions import tags, wake_requests
+from huddlehut.store import BoardError, Store
 from huddlehut.viewer import Viewer, make_handler
+from test_conversations import call, codex_meta
 from test_mcp import _call, _params
 
 
@@ -140,6 +142,99 @@ def test_user_sets_goal_and_milestones_from_the_viewer(served):
     with pytest.raises(urllib.error.HTTPError) as e:              # closed boards are read-only
         send(url + "/goal", {"goal": "new"})
     assert e.value.code == 404
+
+
+def test_viewer_coalesces_unread_task_changes_per_coordinator(served):
+    store, base = served
+    board, _ = store.create_board("release", "parser", "user")
+    url = f"{base}/api/boards/{board.id}"
+    lead, migrated, owner = "codex-1111", "codex-2222", "codex-3333"
+    for agent, nick in ((lead, "ash"), (migrated, "fig"), (owner, "moss")):
+        store.set_nickname(board.id, agent, nick)
+    store.db.execute("INSERT INTO settings (key, value) VALUES (?, ?)",
+                     (f"approvers:{board.id}", json.dumps([migrated])))
+    reader = Store(store.url)
+    assert reader.presence(board.id)[migrated]["coordinator_notice"] == 0
+    send(url + "/coordinators", {"agents": [lead, migrated]})
+    C.take_inbox(reader, board.id, lead, 10, 4000)
+
+    def pending(agent):
+        return wake_requests(reader, {"board": board.id, "me": agent})
+
+    tasks = url + "/milestones"
+    build = send(tasks, {"text": "Build"})["id"]
+    ship = send(tasks, {"text": "Ship", "owner": "moss", "depends_on": [build]})["id"]
+    first, = pending(lead)
+    other, = pending(migrated)
+    post, = [p for p in board_json(base, board.id)["stream"] if p["author"] == "huddlehut"]
+    assert post["id"] == first.id == other.id and (first.target, other.target) == (lead, migrated)
+    assert tags(post["content"]) == {"ash", "fig"} and "task()" in first.content
+    assert not pending(owner)
+
+    # One lead gets the priority notice ahead of the backlog, the other has not read it yet.
+    assert C.take_inbox(reader, board.id, migrated, 1, 4000) == ([other], True)
+    send(f"{tasks}/{ship}", {"delete": True})
+    assert pending(lead) == [first]
+    fresh, = pending(migrated)
+    assert fresh.id > other.id and tags(fresh.content) == {"fig"}
+    send(url + "/coordinators", {"agents": [lead]})
+    assert not pending(migrated) and pending(lead) == [first]
+    C.take_inbox(reader, board.id, lead, 10, 4000)
+    send(f"{tasks}/{build}", {"done": True})
+    done, = pending(lead)
+    assert tags(done.content) == {"ash"} and not pending(migrated)
+    C.take_inbox(reader, board.id, lead, 10, 4000)
+    send(url + "/goal", {"goal": "Ship the parser"})
+    broadcast, = pending(lead)
+    assert "@all" in broadcast.content and pending(migrated) == pending(owner) == [broadcast]
+
+
+def test_huddlers_notify_other_coordinators_once_per_change(served):
+    store, base = served
+    board, key = store.create_board("release", "parser", "user")
+
+    async def run():
+        async with stdio_client(_params(store.url, "codex")) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            agents = {name: codex_meta("T-" + name) for name in ("ash", "fig", "moss")}
+            for name, actor in agents.items():
+                await call(s, "join_board", actor, key=key, nickname=name)
+            ids = {name: agent for agent, name in store.nicknames(board.id).items()}
+
+            async def notices(**expected):
+                for name, actor in agents.items():
+                    inbox = await call(s, "read_messages", actor)
+                    requests = [line for line in inbox.splitlines() if line.startswith("@you ")]
+                    assert len(requests) == int(name in expected), (name, inbox)
+                    if requests:
+                        assert expected[name] in requests[0]
+
+            send(f"{base}/api/boards/{board.id}/coordinators", {"agents": [ids["ash"], ids["fig"]]})
+            await notices(ash="coordinates", fig="coordinates")
+            await call(s, "goal", agents["moss"], add=["Build", "Publish"])
+            await notices(ash="task()", fig="task()")
+            mid = store.milestones(board.id)[0]["id"]
+            await call(s, "task", agents["ash"], action="configure", id=mid, owner="moss", reviewer="fig")
+            await notices(moss=f"task(id={mid})", fig="task()")
+            await call(s, "task", agents["moss"], action="submit", id=mid, evidence="Built")
+            await notices(ash="task()", fig="review requested")
+            await call(s, "task", agents["fig"], action="approve", id=mid, revision=1, evidence="Verified")
+            review, = wake_requests(store, {"board": board.id, "me": ids["ash"]})
+            assert tags(review.content) == {"ash"}
+            await notices(ash="task()")
+
+            await call(s, "goal", agents["ash"], agent="moss", objective="Check the release notes")
+            goal = store.presence(board.id)[ids["moss"]]["goal_notice"]
+            await notices(fig=f"#{goal} assigned", moss='goal(agent="me")')
+            await call(s, "goal", agents["moss"], complete=goal)
+            await notices(ash=f"#{goal} completed", fig=f"#{goal} completed")
+            await call(s, "goal", agents["ash"], agent="fig", objective="Check the release date")
+            goal = store.presence(board.id)[ids["fig"]]["goal_notice"]
+            await notices(fig='goal(agent="me")')
+            await call(s, "goal", agents["ash"], agent="fig", objective="", goal_id=goal)
+            await notices(fig=f"#{goal}")
+
+    anyio.run(run)
 
 
 def test_a_result_reminds_the_agent_of_open_milestones(db_url):

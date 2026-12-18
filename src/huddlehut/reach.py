@@ -23,14 +23,15 @@ WORKING_WITHIN = 120
 STUCK_AFTER = 600
 
 
-def reach_of(store, board_id: str, agent: str, p: dict, now: float | None = None) -> dict:
+def reach_of(store, board_id: str, agent: str, p: dict, now: float | None = None, *,
+             presence=None, requests=None) -> dict:
     """{"status", "linked", "waiting" (how many messages need it), "since" (the oldest one's time),
     "current" (its board server runs the current feature level; else restarting its session updates it)}."""
     now = now or time.time()
     # what needs it and arrived after it last acted; a ping the wake service delivered still waits on an answer
-    fresh = [m for m in store.unread(board_id, agent, limit=None, include_wake_deliveries=True, wake_only=True)
-             if m.created_at > p["seen_at"]]
-    waiting = needs(store, board_id, agent, fresh)  # only what came after it last acted: cheap, and what counts
+    fresh = store.unread(board_id, agent, limit=None, include_wake_deliveries=True,
+                         wake_only=True, after_time=p["seen_at"])
+    waiting = needs(store, board_id, agent, fresh, presence=presence, requests=requests)
     since = waiting[0].created_at if waiting else None
     linked = bool(p.get("cwd"))
     if since and now - since > STUCK_AFTER and p["seen_at"] < since:
@@ -45,10 +46,12 @@ def reach_of(store, board_id: str, agent: str, p: dict, now: float | None = None
             "current": (p.get("level") or 0) >= SERVER_LEVEL}
 
 
-def reach(store, board_id: str) -> dict[str, dict]:
+def reach(store, board_id: str, *, presence=None) -> dict[str, dict]:
     """reach_of for every agent still on the board."""
-    now = time.time()
-    return {a: reach_of(store, board_id, a, p, now) for a, p in store.presence(board_id).items()
+    if presence is None:
+        presence = store.presence(board_id)
+    now, requests = time.time(), {}
+    return {a: reach_of(store, board_id, a, p, now, presence=presence, requests=requests) for a, p in presence.items()
             if a != USER and p["state"] != "left"}
 
 
@@ -64,16 +67,17 @@ def unreachable_note(store, board_id: str, content: str, author: str, *, message
     if not recipients and targeted_agent is None:
         return ""
     presence = store.presence(board_id)
-    nicks = store.nicknames(board_id)
-    notes = []
+    notes, requests = [], {}
     for agent, p in presence.items():
         if agent in (author, USER) or p["state"] == "left":
             continue
-        names = mention_names(agent, set(presence)) | ({nicks[agent]} if nicks.get(agent) else set())
+        names = mention_names(agent, presence)
+        if p.get("nickname"):
+            names.add(p["nickname"])
         if agent != targeted_agent and not recipients & {n.lower() for n in names}:
             continue
-        r = reach_of(store, board_id, agent, p)
-        name = nicks.get(agent) or agent
+        r = reach_of(store, board_id, agent, p, presence=presence, requests=requests)
+        name = p.get("nickname") or agent
         if r["status"] == "not responding":
             notes.append(f"{name} hasn't acted on the board for {_age(time.time() - p['seen_at'])} and "
                          f"{r['waiting']} message(s) wait for it; its session may be stuck. Don't wait on it.")

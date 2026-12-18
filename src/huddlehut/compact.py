@@ -15,7 +15,7 @@ from pathlib import Path
 
 import time
 
-from .store import IDLE_AFTER, USER, Board, Message, Pairing, Store, env, fmt_message, short_model
+from .store import IDLE_AFTER, USER, Board, Message, Pairing, Store, env, fmt_message, short_id, short_model
 
 MODEL = os.environ.get("HUDDLEHUT_COMPACT_MODEL", os.environ.get("HUDDLEHUT_MODEL", "claude-opus-5-5"))
 COMPACT_AFTER_CHARS = int(os.environ.get("HUDDLEHUT_COMPACT_AFTER_CHARS", "6000"))  # ~1.5K tokens
@@ -48,10 +48,12 @@ def entry_lines(store: Store, msgs: list[Message], shown_ids: set[int] | None = 
     shown_ids = shown_ids or {m.id for m in msgs}
     targets = {m.reply_to for m in msgs if m.reply_to and m.reply_to not in shown_ids}
     snips = store.snippets(targets) if reply_context else {}
-    names = store.labels(msgs[0].board_id)
-    if names.get(USER, USER) != USER:
-        names[USER] += " (user)"  # so agents know a named post came from the user
-    return [fmt_message(m, snips.get(m.reply_to, ""), names.get(m.author)) for m in msgs]
+    # Rendering a page only needs nicknames. Looking up all board labels scans the entire message log.
+    names = store.nicknames(msgs[0].board_id)
+    if any(m.author == USER for m in msgs):
+        user = store.user_name()
+        names[USER] = user if user == USER else f"{user} (user)"
+    return [fmt_message(m, snips.get(m.reply_to, ""), names.get(m.author) or short_id(m.author)) for m in msgs]
 
 
 def render_inbox(store: Store, reader: str, msgs: list[Message], *, flag: bool = True, full: bool = False) -> str:
@@ -196,12 +198,16 @@ def task_line(m: dict, names: dict, *, details: bool = False) -> str:
     for role in ("owner", "reviewer"):
         if m[role]:
             bits.append(f"{role} @{names.get(m[role], m[role])}")
+        elif m.get("vacated_" + role):
+            bits.append(f"{role} unassigned")
     if m["blocked_by"]:
         bits.append("waiting for " + ", ".join(f"m{i}" for i in m["blocked_by"]))
     elif details and m["depends_on"]:
         bits.append("after " + ", ".join(f"m{i}" for i in m["depends_on"]))
     if m["revision"]:
         bits.append(f"revision {m['revision']}")
+    if m.get("discussion_id"):
+        bits.append(f"thread #{m['discussion_id']}")
     suffix = f" [{', '.join(bits)}]" if bits else ""
     return f"m{m['id']} {m['text']}{suffix}"
 
@@ -242,7 +248,7 @@ def _focused_tasks(tasks, reader, seen, names, leads):
     focus.update((t["id"], t) for t in todo if t["id"] in deps)
     if reader in leads:
         focus.update((t["id"], t) for t in todo
-                     if not t["owner"] or t["owner"] in left or t["reviewer"] in left)
+                     if not t["owner"] or t.get("vacated_reviewer") or t["owner"] in left or t["reviewer"] in left)
     lines = [f"{len(todo)} open tasks. Use task() for all, task(id=...) for evidence."]
     for index, t in enumerate(focus.values()):
         line = task_line(t, labels, details=True)

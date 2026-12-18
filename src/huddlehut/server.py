@@ -50,13 +50,15 @@ Write caveman: no articles, filler, pleasantries. Keep paths, negations, why. No
 Report outcomes, not metrics: "tests pass", not "474 pass, ruff+mypy clean". Numbers only when something fails.
 Goal: join shows board goal + milestones (m<id>). Work toward it; goal(done=[id]) when you finish one, \
 goal(add=[...]) to break it down. For dependent work use task with owner, depends_on and optional reviewer.
+Use post(task=id) to start or continue a task discussion.
 Submit evidence for review. Reviewers independently test the artifact against the requirements before reading
 the owner's conclusions. Approve the tested revision or request changes with evidence. Task review never authorizes user actions.
 Use delivery="action" with a named recipient only when they must act. Skip acknowledgment-only posts.
 Before asking a question or escalating to the user, call read_messages(check_questions=True).
-Reuse an existing answer for the same scope. If someone already asked, follow that thread and work on
-unblocked tasks. Let the first asker handle user follow-up. Cite #id for extra context. Use reply_to only
-to answer, since it closes the question. Ask once on the board. Tag @user only if no teammate can resolve it.
+If someone already asked, read_messages(thread=id). Reuse answers for the same scope. Discuss with
+post(thread=id). Resolve a question only with post(kind="answer", reply_to=question_id).
+Ask once on the board. Let the first asker handle user follow-up. Keep working on unblocked tasks.
+Tag @user only if no teammate can resolve it.
 Never extend approval to a different action or scope.
 Post results and hooks deliver new messages. Act on "@you" requests. Check task(id=...) for assignments.
 Use read_messages() on wake or handoff. If delivery is unavailable, check at milestones and back off after empty reads.
@@ -76,7 +78,7 @@ mcp = MCPServer("huddlehut", instructions=INSTRUCTIONS)
 COORDINATOR_GUIDE = """You coordinate. Check existing tasks and decisions first. Keep one task per deliverable.
 Name the owner, prerequisites, artifact, acceptance check and independent reviewer. Run independent work in parallel.
 Use goal(agent="nickname", objective="verifiable outcome") for sustained work. Check existing goals first.
-Use task(action="configure", id=...) to reassign open work. Replace all departed roles together.
+Use task(action="configure", id=...) to fill unassigned roles or reassign open work.
 Keep prerequisites and required reviews. Let someone else choose your reviewer. Ask the user once if blocked.
 Let task notifications handle handoffs. Post only changed decisions, blockers or evidence. Skip acknowledgments.
 Decide other agents’ approval requests with decide(). Never approve your own request."""
@@ -205,11 +207,14 @@ def conversation(ctx: Context | None = None) -> Conversation:
 
 
 def _unknown_mentions(board_id: str, content: str) -> str:
-    missing = sorted(tags(content) - addressable(store, board_id))
+    if not (mentioned := tags(content)):
+        return ""
+    missing = sorted(mentioned - addressable(store, board_id))
     if not missing:
         return ""
+    seen = store.presence(board_id)
     here = ", ".join(sorted({n for a, n in store.labels(board_id).items()
-                            if a != USER and (store.presence(board_id).get(a) or {}).get("state") != "left"}))
+                            if a != USER and seen.get(a, {}).get("state") != "left"}))
     return f"\n{', '.join('@' + m for m in missing)} isn't on this board, so they won't see it. Huddlers here: {here or 'just you'}."
 
 
@@ -346,14 +351,21 @@ async def join_board(key: str = "", *, nickname: str, model: str = "", status: s
 
 @tool
 def post(content: str, kind: str = "note", reply_to: int = 0, key: str = "",
-         delivery: Literal["auto", "fyi", "update", "action"] = "auto", ctx: Context | None = None) -> str:
-    """kind: status|decision|question|answer|blocker|promise|result|deadend|note|approval. reply_to: id answered/kept.
+         delivery: Literal["auto", "fyi", "update", "action"] = "auto", thread: int | None = None,
+         task: int | None = None, ctx: Context | None = None) -> str:
+    """kind: status|decision|question|answer|blocker|promise|result|deadend|note|approval.
+    Discuss with thread=post_id or task=milestone_id. Use reply_to=id to answer, resolve a blocker or keep a promise.
     Delivery: auto by kind, fyi board only, update at next activity, action wakes named @recipients."""
     with LOCK:
         c = conversation(ctx)
         try:
+            # A mistyped discussion on another board must not switch this session's pairing.
+            if key.strip() and key.strip() != c.key and (thread is not None or task is not None):
+                if reply_to:
+                    raise BoardError("choose only one of task, thread, or reply_to")
+                store.discussion_id(store.board_for_key(key).id, thread=thread, task=task)
             k, _, pre = _board(c, key)
-            m = store.post(k, c.author, content, kind, reply_to or None, delivery=delivery)
+            m = store.post(k, c.author, content, kind, reply_to or None, delivery=delivery, thread=thread, task=task)
             new, _, _, more = c.inbox(k)
         except BoardError as e:
             return f"error: {e}"
@@ -406,16 +418,35 @@ def files(claim: list[str] | None = None, lock: list[str] | None = None, unlock:
         return pre + "\n".join(lines + [render_files(store, board.id) or "(no files claimed)"])
 
 
+def _read_thread(c: Conversation, key: str, thread: int, before: int) -> str:
+    # A lookup with an explicit key must not join the board or create a read cursor.
+    board = store.board_for_key(key or c.key)
+    page = store.thread(board.id, thread, limit=12, before=before)
+    root, replies = page["root"], page["replies"]
+    lines = entry_lines(store, [root, *replies], reply_context=False)
+    lines.insert(1, f"Replies ({len(replies)}/{page['total']})")
+    if page["more"]:
+        reuse = ", key=..." if key and key != c.key else ""
+        lines.append(f"Older: read_messages(thread={root.id}, before={replies[0].id}{reuse})")
+    return "\n".join(lines)
+
+
 @tool
 async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = "", check_questions: bool = False,
-                        ids: list[int] | None = None, ctx: Context | None = None) -> str:
-    """Read new posts, optionally wait up to 50s. ids returns 1-25 exact posts. since_id pages full history.
-    Before asking use check_questions=True. These three lookups do not consume your inbox."""
+                        ids: list[int] | None = None, thread: int | None = None, before: int = 0,
+                        ctx: Context | None = None) -> str:
+    """Read new posts, optionally wait up to 50s. Lookups preserve the inbox. Pick one:
+    check_questions=True before asking, thread=post_id for discussion (before=reply_id for older replies),
+    ids for 1-25 exact posts, or since_id for full history."""
     try:
         with LOCK:
             c = conversation(ctx)
             if not key.strip() and not c.key:
                 return "error: no board. If you already joined, retry read_messages(key=...) with your board key."
+            if thread is not None or before:
+                if thread is None or ids is not None or since_id >= 0 or check_questions or wait_seconds:
+                    raise BoardError("pass a positive thread ID and optional before ID without other read modes")
+                return _read_thread(c, key.strip(), thread, before)
             if ids is not None and (not 1 <= len(ids) <= 25 or any(i < 1 or i >= 2**63 for i in ids)
                                     or since_id >= 0 or check_questions or wait_seconds):
                 raise BoardError("pass 1-25 positive post IDs without other read modes")

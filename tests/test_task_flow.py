@@ -123,6 +123,14 @@ def test_coordinator_replaces_departed_reviewer(served):
             assert "revision 1" in await call(s, "task", owner, **submit, evidence="First build")
             await call(s, "leave_board", creator)
             assert "no board" in await call(s, "read_messages", creator)
+            _, check, ship = board_json(base, board.id)["milestones"]
+            assert check["state"] == "unassigned" and check["reviewer"] is None
+            assert check["submission"] is None and check["history"][0]["invalidated_at"]
+            assert check["history"][0]["submission"] == "First build" and ship["blocked_by"] == [mid]
+            await call(s, "join_board", creator, key=key, nickname="fig")
+            assert "reviewer unassigned" in await call(s, "task", creator, id=mid)
+            assert "unassigned" in await call(s, "goal", owner, done=[mid])
+            assert "unassigned" in await call(s, "task", owner, **submit, evidence="No review")
             await call(s, "join_board", lead, key=key, nickname="pebble")
             await call(s, "join_board", backup, key=key, nickname="ash")
             configure = dict(action="configure", id=mid)
@@ -138,10 +146,10 @@ def test_coordinator_replaces_departed_reviewer(served):
             for actor in (lead, backup):
                 assert "@you" in await call(s, "read_messages", actor)
                 guide = await call(s, "task", actor)
-                assert "You coordinate" in guide and "decide(" in guide and "@fig (left)" in guide
+                assert "You coordinate" in guide and "decide(" in guide and "reviewer unassigned" in guide
                 assert "You coordinate" not in await call(s, "task", actor)
             assert "You coordinate" not in await call(s, "task", owner)
-            assert "error:" in await call(s, "task", lead, **configure, reviewer="")
+            assert "reviewer unassigned" in await call(s, "task", lead, **configure, reviewer="")
             assert "error:" in await call(s, "task", lead, **configure, reviewer="pebble", depends_on=[])
             assert "ready" in await call(s, "task", lead, **configure, reviewer="pebble")
             assert "@you" in await call(s, "read_messages", owner)

@@ -11,7 +11,6 @@ import os
 import sys
 
 from .compact import compact, join_board
-from .distill import distill
 from .service import DEFAULT_AGENT, board_summary
 from .store import MESSAGE_KINDS, USER, BoardError, Store, fmt_messages, setting
 
@@ -22,6 +21,8 @@ def _print_msgs(msgs) -> None:
 
 def _distill(store: Store, board_id: str) -> int:
     try:
+        from .distill import distill
+
         lessons = distill(store, board_id)
     except Exception as e:
         print(f"distillation failed: {type(e).__name__}: {e}\nretry with: huddlehut distill {board_id}", file=sys.stderr)

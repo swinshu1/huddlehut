@@ -90,13 +90,15 @@ TICKET_TTL = 3600  # how long a wake ticket stays good
 # 7: viewer pairing, role-specific handoffs and cursor-safe message lookups.
 # 8: one list of coordinators for handoffs, goals and approvals.
 # 9: coordinators can reassign open work before an agent departs.
-SERVER_LEVEL = 9
+# 10: vacant assignments, shared coordinator notices and task discussions.
+SERVER_LEVEL = 10
 SESSION_TIMEOUT = float(os.environ.get("HUDDLEHUT_SESSION_TIMEOUT_DAYS", "3")) * 86400  # then it's ended
 
 CUTE_NAMES = ("mochi", "pebble", "sprout", "biscuit", "dumpling", "noodle", "pickle", "waffle", "acorn", "button",
               "pudding", "peanut", "clover", "maple", "tofu", "fig", "nugget", "bean", "muffin", "sesame", "truffle",
               "pumpkin", "marble", "puffin", "otter", "bramble", "cocoa", "juniper", "kiwi", "toffee", "pretzel", "minnow")
 USER = "user"  # author id of everything the human posts (from the viewer, or as the user)
+COORDINATORS = "@coordinators"
 RESERVED_NICKNAMES = {"all", "everyone", "everybody", "agents", "team", "agent", "user", "me", "you",
                       "codex", "claude", "claude-code"}
 
@@ -187,6 +189,10 @@ _WAKE_DELIVERIES = """CREATE TABLE IF NOT EXISTS wake_deliveries (
     board_id TEXT NOT NULL, reader TEXT NOT NULL, message_id BIGINT NOT NULL,
     PRIMARY KEY (board_id, reader, message_id))"""
 
+_COORDINATOR_INBOX = """CREATE TABLE IF NOT EXISTS coordinator_inbox (
+    board_id TEXT NOT NULL, agent TEXT NOT NULL, message_id BIGINT NOT NULL, reminder INTEGER NOT NULL,
+    PRIMARY KEY (board_id, agent, message_id))"""
+
 _PAIRINGS = """CREATE TABLE IF NOT EXISTS pairings (
     client TEXT PRIMARY KEY, agent TEXT NOT NULL, nickname TEXT NOT NULL, code TEXT UNIQUE,
     expires_at DOUBLE PRECISION NOT NULL, board_id TEXT REFERENCES boards(id))"""
@@ -194,10 +200,14 @@ _PAIRINGS = """CREATE TABLE IF NOT EXISTS pairings (
 _INVITES = """CREATE TABLE IF NOT EXISTS board_invites (
     code_hash TEXT PRIMARY KEY, board_id TEXT NOT NULL REFERENCES boards(id))"""
 
-_DELIVERY_COLS = ("delivery TEXT NOT NULL DEFAULT 'auto'", "target TEXT")
+_DELIVERY_COLS = ("delivery TEXT NOT NULL DEFAULT 'auto'", "target TEXT", "thread_id BIGINT", "parent_id BIGINT")
+_THREAD_INDEX = "CREATE INDEX IF NOT EXISTS messages_thread ON messages(board_id, thread_id, id) WHERE thread_id IS NOT NULL"
+_OLD_REPLY = "reply_to IS NOT NULL AND thread_id IS NULL AND (author<>'huddlehut' OR target IS NULL)"
+_OLD_REPLY_INDEX = ("CREATE INDEX IF NOT EXISTS messages_unthreaded ON messages(reply_to)"
+                    " WHERE reply_to IS NOT NULL AND thread_id IS NULL")
 _AGENT_COLS = ("coordinator_notice BIGINT", "objective TEXT", "goal_notice BIGINT", "goal_read_at DOUBLE PRECISION")
-_TASK_COLS = ("owner TEXT", "reviewer TEXT", "configured_by TEXT", "depends_on TEXT NOT NULL DEFAULT '[]'",
-              "revision INTEGER NOT NULL DEFAULT 0", "notice_id BIGINT")
+_TASK_COLS = ("owner TEXT", "reviewer TEXT", "configured_by TEXT", "depends_on TEXT NOT NULL DEFAULT '[]'", "discussion_id BIGINT",
+              "revision INTEGER NOT NULL DEFAULT 0", "notice_id BIGINT", "vacated_owner TEXT", "vacated_reviewer TEXT")
 _REVIEWS = """CREATE TABLE IF NOT EXISTS milestone_reviews (
     milestone_id BIGINT NOT NULL REFERENCES milestones(id) ON DELETE CASCADE, revision INTEGER NOT NULL,
     submitted_by TEXT NOT NULL, submitted_at DOUBLE PRECISION NOT NULL, submission TEXT NOT NULL,
@@ -223,6 +233,7 @@ CREATE TABLE IF NOT EXISTS cursors (
     PRIMARY KEY (board_id, reader)
 );
 {_WAKE_DELIVERIES};
+{_COORDINATOR_INBOX};
 {_PAIRINGS};
 {_INVITES};
 CREATE TABLE IF NOT EXISTS presence (
@@ -281,10 +292,12 @@ POSTGRES_SCHEMA = [
     "CREATE INDEX IF NOT EXISTS messages_reply ON messages(reply_to)",
     "ALTER TABLE messages ADD COLUMN IF NOT EXISTS answered_by BIGINT",
     *(f"ALTER TABLE messages ADD COLUMN IF NOT EXISTS {col}" for col in _DELIVERY_COLS),
+    _THREAD_INDEX, _OLD_REPLY_INDEX,
     """CREATE TABLE IF NOT EXISTS cursors (
         board_id TEXT NOT NULL, reader TEXT NOT NULL, last_id BIGINT NOT NULL DEFAULT 0,
         PRIMARY KEY (board_id, reader))""",
     _WAKE_DELIVERIES,
+    _COORDINATOR_INBOX,
     _PAIRINGS,
     _INVITES,
     """CREATE TABLE IF NOT EXISTS presence (
@@ -384,6 +397,8 @@ class _Sqlite:
                     if "duplicate column" not in str(e):
                         raise
         self.conn.execute("CREATE INDEX IF NOT EXISTS messages_reply ON messages(reply_to)")
+        self.conn.execute(_THREAD_INDEX)
+        self.conn.execute(_OLD_REPLY_INDEX)
         self._rebuild_claims_if_stale()
 
     def _rebuild_claims_if_stale(self) -> None:
@@ -515,12 +530,16 @@ class Message:
     reply_to: int | None = None
     delivery: str = "auto"
     target: str | None = None
+    thread_id: int | None = None
+    parent_id: int | None = None
 
 
 def fmt_message(m: Message, context: str = "", name: str | None = None) -> str:
     """One line per message; `note` is the unmarked default kind. name: the author's nickname."""
     kind = "" if m.kind == "note" else "/" + m.kind
     reply = f" re #{m.reply_to}" + (f" ({context})" if context else "") if m.reply_to else ""
+    if m.thread_id and m.thread_id != m.reply_to:
+        reply += f" in #{m.thread_id}"
     return f"#{m.id} {name or m.author}{kind}{reply}: {m.content}"
 
 
@@ -553,6 +572,23 @@ class Store:
         self.path = self.url  # older name; threads pass this to open their own connection
         self.db = _Postgres(self.url) if is_postgres(self.url) else _Sqlite(self.url)
         self._upgrade_coordinators()
+        self._upgrade_vacancies()
+        self._upgrade_threads()
+
+    def _upgrade_threads(self):
+        if not self._one(f"SELECT 1 FROM messages WHERE {_OLD_REPLY} LIMIT 1"):
+            return
+        # Walk each missing reply once. Increasing IDs rule out cycles. A handoff starts its own
+        # discussion because its link to a coordinator appointment only manages notifications.
+        self.db.execute(
+            f"WITH RECURSIVE old AS NOT MATERIALIZED (SELECT id, board_id, reply_to FROM messages WHERE {_OLD_REPLY}),"
+            " tree(id, board_id, root) AS ("
+            " SELECT m.id, m.board_id, COALESCE(p.thread_id, p.id) FROM old m JOIN messages p ON p.id=m.reply_to"
+            " WHERE p.board_id=m.board_id AND p.id<m.id AND (p.reply_to IS NULL OR p.thread_id IS NOT NULL"
+            " OR (p.author='huddlehut' AND p.target IS NOT NULL))"
+            " UNION ALL SELECT m.id, m.board_id, t.root FROM tree t JOIN old m ON m.reply_to=t.id"
+            " WHERE m.board_id=t.board_id AND m.id>t.id)"
+            " UPDATE messages AS m SET thread_id=t.root FROM tree t WHERE m.id=t.id AND m.thread_id IS NULL")
 
     def _one(self, sql: str, args=()):
         return self.db.execute(sql, args).fetchone()
@@ -693,17 +729,59 @@ class Store:
 
     # ---- messages ---------------------------------------------------------
 
+    def discussion_id(self, board_id, *, thread=None, task=None):
+        """Resolve a comment to its root. A task may not have a discussion yet."""
+        if thread is not None and task is not None:
+            raise BoardError("choose a thread or a task")
+        if task is not None:
+            if type(task) is not int or not 0 < task < 2**63:
+                raise BoardError("expected a positive milestone id")
+            row = self._one("SELECT discussion_id FROM milestones WHERE board_id=? AND id=?", (board_id, task))
+            if not row:
+                raise BoardError(f"no milestone m{task} on this board")
+            return row["discussion_id"]
+        if type(thread) is not int or not 0 < thread < 2**63:
+            raise BoardError("expected a positive message id")
+        sql = f"SELECT id, thread_id, ({_OLD_REPLY}) AS legacy FROM messages WHERE board_id=? AND id=?"
+        row = self._one(sql, (board_id, thread))
+        if not row:
+            raise BoardError(f"no message #{thread} on this board")
+        # An older process can still post an answer. Never make that answer a second root.
+        if row["legacy"]:
+            self._upgrade_threads()
+            row = self._one(sql, (board_id, thread))
+        return row["thread_id"] or row["id"]
+
     def post(self, key: str | Pairing, author: str, content: str, kind: str = "note", reply_to: int | None = None, *,
-             delivery: str = "auto", target: str | None = None) -> Message:
-        return self.post_to(self.board_for_key(key), author, content, kind, reply_to, delivery=delivery, target=target)
+             delivery: str = "auto", target: str | None = None, thread=None, task=None) -> Message:
+        return self.post_to(self.board_for_key(key), author, content, kind, reply_to, delivery=delivery,
+                            target=target, thread=thread, task=task)
 
     def post_to(self, board: Board | str, author: str, content: str, kind: str = "note",
-                reply_to: int | None = None, *, delivery: str = "auto", target: str | None = None) -> Message:
+                reply_to: int | None = None, *, delivery: str = "auto", target: str | None = None,
+                thread: int | None = None, task: int | None = None) -> Message:
         """Post to a board you already resolved (hooks know the board id, not the key)."""
         if isinstance(board, str):
             board = self.get_board(board)
         if board.status != "open":
             raise BoardError(f"board {board.id} is closed; it is read-only")
+        if sum(x is not None for x in (thread, task, reply_to)) > 1:
+            raise BoardError("choose only one of task, thread, or reply_to")
+        if task is not None:
+            # Two agents starting the same discussion must agree on its first post.
+            with self._edit_board(board.id):
+                root = self.discussion_id(board.id, task=task)
+                msg = self.post_to(board, author, content, kind, thread=root, delivery=delivery, target=target)
+                if not root:
+                    self.db.execute("UPDATE milestones SET discussion_id=? WHERE id=?", (msg.id, task))
+                return msg
+        parent = thread if thread is not None else reply_to
+        if parent is not None:
+            thread = self.discussion_id(board.id, thread=parent)
+            if reply_to is not None and author == "huddlehut" and target is not None:
+                thread = None  # Legacy appointment link, not a discussion reply.
+        # A nested comment keeps its direct parent without resolving the parent's request.
+        parent_id = parent if reply_to is None and parent != thread else None
         kind = KIND_ALIASES.get(kind.strip().lower(), kind.strip().lower())
         if kind not in MESSAGE_KINDS:
             kind = "note"
@@ -716,7 +794,8 @@ class Store:
         if target is not None:
             if delivery != "action" or not isinstance(target, str) or not target:
                 raise BoardError("target requires an action and a board member id")
-            if target not in (USER, board.created_by) and target not in self.labels(board.id):
+            group = target == COORDINATORS and author == "huddlehut"
+            if not group and target not in (USER, board.created_by) and target not in self.labels(board.id):
                 raise BoardError("target is not on this board")
         elif delivery == "action":
             from .mentions import has_action_recipient
@@ -740,14 +819,10 @@ class Store:
                 f"{len(content)} chars, max {MAX_POST_CHARS}. Every agent rereads posts: "
                 "write caveman, point to files instead of pasting."
             )
-        if reply_to:
-            row = self._one("SELECT board_id FROM messages WHERE id=?", (reply_to,))
-            if not row or row["board_id"] != board.id:
-                raise BoardError(f"reply_to #{reply_to} is not on this board")
         row = self._one(
-            "INSERT INTO messages (board_id, author, kind, content, created_at, reply_to, delivery, target)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-            (board.id, author, kind, content, time.time(), reply_to or None, delivery, target),
+            "INSERT INTO messages (board_id, author, kind, content, created_at, reply_to, delivery, target, thread_id, parent_id)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            (board.id, author, kind, content, time.time(), reply_to, delivery, target, thread, parent_id),
         )
         m = self.get_message(row["id"])
         m.conflicts = conflicts  # files named in a status that someone else holds
@@ -808,6 +883,46 @@ class Store:
             rows = self._all(f"SELECT * FROM messages WHERE board_id=? AND id IN ({marks})", (board_id, *batch))
             found.update((row["id"], _message(row)) for row in rows)
         return [found[mid] for mid in ordered if mid in found]
+
+    def thread(self, board_id: str, message_id: int, *, limit: int = 50, before: int = 0) -> dict:
+        """Read a discussion from any member post. The cursor is exclusive and never marks messages read."""
+        if type(message_id) is not int or not 0 < message_id < 2**63:
+            raise BoardError("expected a positive message id")
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise BoardError("limit must be between 1 and 100")
+        if type(before) is not int or not 0 <= before < 2**63:
+            raise BoardError("before must be a nonnegative message id")
+        self._upgrade_threads()
+        # One snapshot keeps the full count and the page consistent if a reply arrives during the read.
+        cutoff = " AND id<?" if before else ""
+        rows = self._all(
+            "WITH root AS (SELECT r.* FROM messages m JOIN messages r ON r.id=COALESCE(m.thread_id,m.id)"
+            " WHERE m.board_id=? AND m.id=? AND r.board_id=m.board_id AND r.thread_id IS NULL),"
+            " page AS (SELECT * FROM messages WHERE board_id=? AND thread_id=(SELECT id FROM root)"
+            f"{cutoff} ORDER BY id DESC LIMIT ?)"
+            " SELECT r.*, (SELECT COUNT(*) FROM messages WHERE board_id=r.board_id AND thread_id=r.id) AS total"
+            " FROM root r UNION ALL SELECT page.*, NULL AS total FROM page ORDER BY total DESC NULLS LAST, id",
+            (board_id, message_id, board_id, *((before,) if before else ()), limit + 1))
+        if not rows:
+            raise BoardError(f"no message #{message_id} on this board")
+        root, *replies = rows
+        return {"root": _message(root), "replies": [_message(r) for r in replies[-limit:]],
+                "total": root["total"], "more": len(replies) > limit}
+
+    def thread_summaries(self, board_id: str, messages: list[Message]) -> dict[int, dict]:
+        """Summarize only discussions represented by replies in this stream page."""
+        known = {m.id: m for m in messages if m.board_id == board_id}
+        roots = {m.thread_id for m in known.values() if m.thread_id is not None}
+        stats = {}
+        for batch in batched(roots, 500):
+            marks = ",".join("?" * len(batch))
+            rows = self._all("SELECT thread_id, COUNT(*) AS total, MAX(id) AS latest FROM messages"
+                             f" WHERE board_id=? AND thread_id IN ({marks}) GROUP BY thread_id", (board_id, *batch))
+            stats.update((r["thread_id"], r) for r in rows)
+        missing = (set(stats) | {r["latest"] for r in stats.values()}) - known.keys()
+        known.update((m.id, m) for m in self.messages_by_id(board_id, missing))
+        return {mid: {"root": known[mid], "total": r["total"], "latest": known[r["latest"]]}
+                for mid, r in stats.items() if mid in known and known[mid].thread_id is None}
 
     def max_message_id(self, board_id: str) -> int:
         return self._one("SELECT COALESCE(MAX(id), 0) AS n FROM messages WHERE board_id=?", (board_id,))["n"]
@@ -944,6 +1059,7 @@ class Store:
         return [_message(r) for r in self._all("SELECT * FROM messages WHERE board_id=? ORDER BY id", (board_id,))]
 
     def recent_messages(self, board_id: str, limit: int) -> tuple[list[Message], int]:
+        self._upgrade_threads()
         rows = self._all("SELECT * FROM messages WHERE board_id=? ORDER BY id DESC LIMIT ?", (board_id, limit))
         total = len(rows) if len(rows) < limit else self._one(
             "SELECT COUNT(*) AS n FROM messages WHERE board_id=?", (board_id,))["n"]
@@ -991,18 +1107,29 @@ class Store:
 
     def unread(self, board_id: str, reader: str, limit: int | None = 500, *,
                include_wake_deliveries: bool = False,
-               active_only: bool = False, after_id: int = 0, wake_only: bool = False) -> list[Message]:
+               active_only: bool = False, after_id: int = 0, wake_only: bool = False,
+               after_time: float | None = None) -> list[Message]:
         """Others' messages after the cursor. Explicit rereads can include posts already queued as wakes."""
-        cursor = max(self.get_cursor(board_id, reader) or 0, after_id)
-        sql = "SELECT * FROM messages m WHERE m.board_id=? AND m.id>? AND m.author<>?"
-        params = [board_id, cursor, reader]
+        sql = ("SELECT * FROM messages m WHERE m.board_id=? AND m.author<>?"
+               " AND m.id>COALESCE((SELECT last_id FROM cursors WHERE board_id=? AND reader=?), 0)")
+        params = [board_id, reader, board_id, reader]
+        if after_id:
+            sql += " AND m.id>?"
+            params.append(after_id)
+        if after_time is not None:
+            sql += " AND m.created_at>?"
+            params.append(after_time)
         if not include_wake_deliveries:
             sql += (" AND NOT EXISTS (SELECT 1 FROM wake_deliveries w"
                     " WHERE w.board_id=m.board_id AND w.reader=? AND w.message_id=m.id)")
             params.append(reader)
         if active_only or wake_only:
-            sql += " AND m.delivery != 'fyi' AND (m.target IS NULL OR (m.target=? AND m.delivery='action'))"
-            params.append(reader)
+            sql += (" AND m.delivery != 'fyi' AND (m.target IS NULL OR (m.delivery='action' AND (m.target=?"
+                    " OR (m.target=? AND EXISTS (SELECT 1 FROM coordinator_inbox i"
+                    " JOIN presence p ON p.board_id=i.board_id AND p.agent=i.agent"
+                    " WHERE i.board_id=m.board_id AND i.agent=? AND i.message_id=m.id"
+                    " AND i.message_id>p.coordinator_notice AND p.state='active')))))")
+            params.extend((reader, COORDINATORS, reader))
         if wake_only:
             # Discard passive traffic before loading message bodies on every idle poll. Bare
             # nickname prefixes use ':' or ',' and answers may have no addressee in their text.
@@ -1017,7 +1144,12 @@ class Store:
         if limit is not None:
             sql += " LIMIT ?"
             params.append(limit)
-        return [_message(r) for r in self._all(sql, params)]
+        messages = [_message(r) for r in self._all(sql, params)]
+        if active_only or wake_only:
+            for m in messages:
+                if m.target == COORDINATORS:
+                    m.target = reader
+        return messages
 
     # ---- presence (who is around, and where they work) --------------------
 
@@ -1045,14 +1177,25 @@ class Store:
 
     def mark_left(self, board_id: str, agent: str) -> bool:
         """Return whether the session just left, so repeated end signals need no new handoff."""
+        with self._edit_board(board_id, require_open=False):
+            return self._mark_left(board_id, agent) is not None
+
+    def _mark_left(self, board_id: str, agent: str) -> list[int] | None:
         self.db.execute("DELETE FROM pairings WHERE board_id=? AND agent=?", (board_id, agent))
         self._retire_appointment(board_id, agent)
-        return self._one(
+        departed = self._one(
             "INSERT INTO presence (board_id, agent, seen_at, state) VALUES (?, ?, ?, 'left')"
             " ON CONFLICT (board_id, agent) DO UPDATE SET state='left', seen_at=excluded.seen_at, coordinator_notice=NULL"
             " WHERE presence.state<>'left' RETURNING agent",
             (board_id, agent, time.time()),
-        ) is not None
+        )
+        if not departed:
+            return None
+        if not self._one("SELECT 1 FROM milestones WHERE board_id=? AND done_at IS NULL AND"
+                         " ((owner=? AND vacated_owner IS NULL) OR (reviewer=? AND vacated_reviewer IS NULL)) LIMIT 1",
+                         (board_id, agent, agent)):
+            return []
+        return self._tasks(board_id).vacate(agent)
 
     def end_session(self, board_id: str, agent: str, by: str = "user", reason: str | None = None,
                     announce: bool = True) -> Message | None:
@@ -1063,13 +1206,17 @@ class Store:
         with self._edit_board(board_id, require_open=False):
             board = self.get_board(board_id)
             name = self.labels(board_id).get(agent) or short_id(agent)
-            departed = self.mark_left(board_id, agent)
+            work = self._mark_left(board_id, agent)
             self.release(board_id, agent, ["*"])
             self.set_waiting(board_id, agent, None)
-            if board.status != "open":
+            if board.status != "open" or work is None:
                 return None
-            if departed and (leads := self.coordinators(board_id)):
-                self._notify_handoff(board_id, agent, name, leads)
+            items = [f"m{mid}" for mid in work[:10]]
+            if goal := self._one("SELECT goal_notice FROM presence WHERE board_id=? AND agent=?"
+                                 " AND goal_notice IS NOT NULL", (board_id, agent)):
+                items.append(f"agent goal #{goal['goal_notice']}")
+            if items:
+                self.notify_goal_change(board_id, agent, f"{name} left. Check handoffs including {', '.join(items)}.")
         promises = [m for m in self.open_items(board_id) if m.kind == "promise" and m.author == agent]
         why = reason or f"was ended by the {by}"
         if promises:
@@ -1217,13 +1364,14 @@ class Store:
 
     def labels(self, board_id: str) -> dict[str, str]:
         """Display name per agent: its nickname, else its 4-char tag. The user shows by their name."""
-        names = self.nicknames(board_id)
+        presence = self.presence(board_id)
+        claims = self.claims(board_id)
         authors = {r["author"] for r in self._all("SELECT DISTINCT author FROM messages WHERE board_id=?", (board_id,))}
-        holders = {c["agent"] for c in self.claims(board_id)}
-        everyone = {*names, *self.presence(board_id), *authors, *holders}
-        if USER in everyone:
+        everyone = set(presence) | authors | {c["agent"] for c in claims}
+        names = {a: presence.get(a, {}).get("nickname") or short_id(a) for a in everyone}
+        if USER in names:
             names[USER] = self.user_name()
-        return {a: names.get(a) or short_id(a) for a in everyone}
+        return names
 
     # ---- the user's name ----------------------------------------------------
     # The human's posts are always authored "user" (that's what @user, pins and agents key on); this is
@@ -1346,27 +1494,45 @@ class Store:
         with self._edit_board(board_id):
             yield self._tasks(board_id)
 
-    def _notify_handoff(self, board_id, agent, name, leads):
-        members = self.presence(board_id)
-        work = self._all("SELECT id FROM milestones WHERE board_id=? AND done_at IS NULL"
-                         " AND (owner=? OR reviewer=?) ORDER BY id LIMIT 10", (board_id, agent, agent))
-        items = [f"m{r['id']}" for r in work]
-        if goal := members[agent]["goal_notice"]:
-            items.append(f"agent goal #{goal}")
-        if items:
-            for lead in leads:
-                notice = members[lead]["coordinator_notice"]
-                msg = self.post_to(board_id, "huddlehut", f"{name} left. Check handoffs including {', '.join(items)}.",
-                                   reply_to=notice or None, delivery="action", target=lead)
-                if not notice:
-                    self.db.execute("UPDATE presence SET coordinator_notice=? WHERE board_id=? AND agent=?",
-                                    (msg.id, board_id, lead))
+    def _upgrade_vacancies(self):
+        """Release assignments left behind by older servers, including their stale action notices."""
+        rows = self._all("SELECT DISTINCT m.board_id FROM milestones m JOIN presence p ON m.board_id=p.board_id"
+                         " WHERE m.done_at IS NULL AND p.state='left' AND ((m.owner=p.agent AND m.vacated_owner IS NULL)"
+                         " OR (m.reviewer=p.agent AND m.vacated_reviewer IS NULL))")
+        for row in rows:
+            with self._edit_board(row["board_id"], require_open=False):
+                self._tasks(row["board_id"]).vacate()
+
+    def notify_goal_change(self, board_id, by, detail=None, *, notified=()):
+        """One outstanding task-list wake per coordinator. Handoffs and agent goals carry their own details."""
+        sql = ("SELECT p.agent, p.nickname FROM presence p WHERE p.board_id=? AND p.state='active'"
+               " AND p.coordinator_notice IS NOT NULL AND p.agent<>?")
+        if not detail:
+            sql += (" AND NOT EXISTS (SELECT 1 FROM coordinator_inbox i"
+                    " LEFT JOIN wake_deliveries w ON w.board_id=i.board_id AND w.reader=i.agent AND w.message_id=i.message_id"
+                    " WHERE i.board_id=p.board_id AND i.agent=p.agent AND i.reminder=1 AND i.message_id>p.coordinator_notice"
+                    " AND i.message_id>COALESCE((SELECT last_id FROM cursors WHERE board_id=p.board_id"
+                    " AND reader=p.agent),0) AND w.message_id IS NULL)")
+        leads = {r["agent"]: r["nickname"] or short_id(r["agent"])
+                 for r in self._all(sql + " ORDER BY p.coordinator_notice, p.agent", (board_id, by))
+                 if r["agent"] not in notified}
+        if not leads:
+            return
+        text = detail or "Goals changed. Check task() for current assignments."
+        names = ", ".join("@" + name for name in leads.values())
+        if len(names) + 1 + len(text) > MAX_POST_CHARS:
+            names = COORDINATORS
+        msg = self.post_to(board_id, "huddlehut", f"{names} {text}", delivery="action", target=COORDINATORS)
+        for lead in leads:
+            self.db.execute("INSERT INTO coordinator_inbox (board_id, agent, message_id, reminder) VALUES (?, ?, ?, ?)",
+                            (board_id, lead, msg.id, int(not detail)))
 
     def _retire_appointment(self, board_id, agent) -> None:
         row = self._one("SELECT coordinator_notice FROM presence WHERE board_id=? AND agent=?", (board_id, agent))
         if not row or row["coordinator_notice"] is None:
             return
         notice = row["coordinator_notice"]
+        self.db.execute("DELETE FROM coordinator_inbox WHERE board_id=? AND agent=?", (board_id, agent))
         self.db.execute("UPDATE messages SET delivery='update' WHERE board_id=? AND target=? AND delivery='action'"
                         " AND (id=? OR (author='huddlehut' AND reply_to=?))", (board_id, agent, notice, notice))
         self.db.execute("UPDATE presence SET coordinator_notice=NULL WHERE board_id=? AND agent=?", (board_id, agent))
@@ -1438,6 +1604,8 @@ class Store:
                 elif member["state"] == "active":
                     self.post_to(board_id, by, f"Withdrew board goal #{current}. Check for new instructions.",
                                  "decision", delivery="action", target=target)
+                action = "completed" if complete else "withdrawn"
+                self.notify_goal_change(board_id, by, f"Agent goal #{current} {action}.", notified=(target,))
                 return {"agent": target, "goal_notice": None}
             if current or goal_id is not None:
                 raise BoardError("an existing goal must be completed or withdrawn by ID before assigning another")
@@ -1450,6 +1618,8 @@ class Store:
                                   "decision", delivery="action", target=target)
             self.db.execute("UPDATE presence SET objective=?, goal_notice=? WHERE board_id=? AND agent=?",
                             (objective.strip(), notice.id, board_id, target))
+            self.notify_goal_change(board_id, by, f'Agent goal #{notice.id} assigned. Check goal(agent="{name}").',
+                                    notified=(target,))
             return {"agent": target, "objective": objective.strip(), "goal_notice": notice.id}
 
     def milestones(self, board_id: str) -> list[dict]:
@@ -1508,10 +1678,20 @@ class Store:
 
     # ---- viewer -------------------------------------------------------------
 
-    def board_stats(self) -> dict[str, dict]:
-        """Per board: message count and last activity, for the viewer's board list."""
-        rows = self._all("SELECT board_id, COUNT(*) AS n, MAX(created_at) AS last_at FROM messages GROUP BY board_id")
-        return {r["board_id"]: {"messages": r["n"], "last_at": r["last_at"]} for r in rows}
+    def board_stats(self, active_since: float | None = None) -> dict[str, dict]:
+        """Aggregate messages and presence separately so each board's counts stay independent."""
+        if active_since is None:
+            active_since = time.time() - IDLE_AFTER
+        rows = self._all(
+            "SELECT b.id, b.name, b.project, b.goal, b.status, b.created_at, b.closed_at,"
+            " COALESCE(m.messages, 0) AS messages, COALESCE(m.last_at, b.created_at) AS last_at,"
+            " COALESCE(p.agents, 0) AS agents, COALESCE(p.active_agents, 0) AS active_agents FROM boards b"
+            " LEFT JOIN (SELECT board_id, COUNT(*) AS messages, MAX(created_at) AS last_at"
+            " FROM messages GROUP BY board_id) m ON m.board_id=b.id"
+            " LEFT JOIN (SELECT board_id, COUNT(*) AS agents,"
+            " COUNT(*) FILTER (WHERE state='active' AND seen_at>=?) AS active_agents"
+            " FROM presence GROUP BY board_id) p ON p.board_id=b.id ORDER BY b.created_at DESC", (active_since,))
+        return {r["id"]: dict(r) for r in rows}
 
     def list_memories(self, project: str | None = None, board_id: str | None = None, limit: int = 200) -> list[dict]:
         sql, args = "SELECT * FROM memories WHERE 1=1", []

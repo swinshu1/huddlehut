@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .store import CONFIG_FILE, database_url, is_postgres
 
@@ -85,16 +86,48 @@ def install_codex(dry_run: bool = False) -> list[str]:
     return steps
 
 
+def _stage_claude_plugin(destination: Path) -> None:
+    # Claude can cache the entire marketplace root, including a checkout's .venv and local settings.
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    marker = ".huddlehut-managed"
+    if destination.exists() and not (destination / marker).is_file():
+        raise RuntimeError(f"refusing to replace an unmanaged directory at {destination}")
+    with TemporaryDirectory(dir=destination.parent) as tmp:
+        staged, previous = Path(tmp) / "plugin", Path(tmp) / "previous"
+        for path in (".claude-plugin/marketplace.json", ".claude-plugin/plugin.json", ".mcp.json",
+                     "hooks/hooks.json", "scripts/hook", ".python-version", "pyproject.toml",
+                     "uv.lock", "README.md", "LICENSE"):
+            (staged / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / path, staged / path)
+        package = Path("src/huddlehut")
+        shutil.copytree(ROOT / package, staged / package,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.py[co]", ".venv", ".env*"))
+        (staged / marker).touch()
+        if destination.exists():
+            destination.rename(previous)
+        try:
+            staged.rename(destination)
+        except OSError:
+            if previous.exists():
+                previous.rename(destination)
+            raise
+
+
 def install_claude(dry_run: bool = False) -> list[str]:
+    marketplace = CONFIG_FILE.parent / "claude-plugin"
     cmds = [
-        ["claude", "plugin", "marketplace", "add", str(ROOT)],
+        ["claude", "plugin", "marketplace", "add", str(marketplace)],
         ["claude", "plugin", "install", "huddlehut@huddlehut"],
+        ["claude", "plugin", "update", "huddlehut@huddlehut", "--scope", "user"],
     ]
     if not dry_run:
         if not shutil.which("claude"):
             raise RuntimeError("claude CLI not found on PATH")
+        _stage_claude_plugin(marketplace)
         for c in cmds:
             subprocess.run(c, check=True)
-    return [" ".join(c) for c in cmds] + [
-        "set the database URL / API key when prompted, or later in /plugin (empty = local SQLite)"
+    return [
+        f"stage Claude plugin files in {marketplace}",
+        *(" ".join(c) for c in cmds),
+        "set the database URL / API key when prompted, or later in /plugin (empty = local SQLite)",
     ]

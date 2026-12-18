@@ -100,16 +100,22 @@ def due(store, links, busy=frozenset()) -> list[tuple[str, dict, list]]:
     from .store import BoardError
 
     out, now = [], time.time()
+    # Share a board snapshot only for this pass. A worker checks again before signalling.
+    departed: dict[str, set[str] | None] = {}
     for key, state in links:
         if key in busy:
             continue
         if max(state.get("waking_until", 0), state.get("retry_after", 0)) > now:
             continue
-        try:
-            board = store.get_board(state["board"])
-        except BoardError:
-            continue
-        if board.status != "open" or (store.presence(board.id).get(state["me"]) or {}).get("state") == "left":
+        board = state["board"]
+        if board not in departed:
+            departed[board] = None
+            try:
+                if store.get_board(board).status == "open":
+                    departed[board] = {a for a, p in store.presence(board).items() if p["state"] == "left"}
+            except BoardError:
+                continue
+        if departed[board] is None or state["me"] in departed[board]:
             continue
         # A Stop hook can request a continuation that exits before reading. Allow one
         # external wake for the still-unread work, even if that hook already signalled it.
@@ -142,10 +148,10 @@ def _job(url: str, key: str, busy: set) -> None:
         busy.discard(key)
 
 
-def tick(store, busy: set, pool: Executor) -> list[str]:
+def tick(store, busy: set, pool: Executor, links=None) -> list[str]:
     """One look at every linked Codex thread; wakes the ones that are due. Returns their link keys."""
     started = []
-    for key, _, _ in due(store, codex_threads(), busy):
+    for key, _, _ in due(store, codex_threads() if links is None else links, busy):
         busy.add(key)
         pool.submit(_job, store.url, key, busy)
         started.append(key)
@@ -168,11 +174,11 @@ def serve() -> int:
     with ThreadPoolExecutor(CONCURRENCY) as pool:
         while True:
             try:
-                if codex_threads():
+                if links := codex_threads():
                     quiet_since = time.time()
+                    tick(store, busy, pool, links)
                 elif time.time() - quiet_since > LINGER:
                     break
-                tick(store, busy, pool)
             except Exception as e:  # keep serving: one bad link or a database hiccup isn't fatal
                 codex_wake.log("service", f"{type(e).__name__}: {e}")
             time.sleep(POLL)

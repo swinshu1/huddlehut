@@ -7,6 +7,7 @@ import time
 from concurrent.futures import Executor, Future
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from websockets.exceptions import ConnectionClosedError
@@ -40,7 +41,7 @@ def codex_link(board, me, monkeypatch, capsys, sid="C1", key="", transcript_path
 @pytest.fixture
 def app_server(tmp_path, monkeypatch):
     """Capture requests to a fixture daemon without starting Codex or opening a socket."""
-    daemon = SimpleNamespace(mode="idle", calls=[], connections=[], while_listing=None)
+    daemon = SimpleNamespace(mode="idle", calls=[], connections=[], before_reply={})
     socket = str(tmp_path / "codex.sock")
     monkeypatch.setattr(install, "CONFIG_FILE", tmp_path / "config.json")
     monkeypatch.setattr("huddlehut.store.CONFIG_FILE", install.CONFIG_FILE)
@@ -53,6 +54,8 @@ def app_server(tmp_path, monkeypatch):
             request = json.loads(data)
             daemon.calls.append(request)
             method = request["method"]
+            if method in daemon.before_reply:
+                daemon.before_reply[method]()
             if method == "initialized" or (method == "thread/resume" and daemon.mode == "eof"):
                 return
             reply = {"jsonrpc": "2.0", "id": request["id"]}
@@ -62,8 +65,6 @@ def app_server(tmp_path, monkeypatch):
                 message = "invalid thread" if daemon.mode == "rejected" else "thread C1 already has an active writer"
                 reply["error"] = {"code": -32600, "message": message}
             elif method == "thread/queue/list":
-                if daemon.while_listing:
-                    daemon.while_listing()
                 reply["result"] = {"data": [{"id": "pending"}] if daemon.mode == "queued" else []}
             elif method == "thread/queue/add":
                 reply["result"] = {"queuedSubmission": {"id": "submission-1"}}
@@ -154,7 +155,7 @@ def test_one_service_per_machine(env, monkeypatch):
     assert not wake_service.ensure() and len(started) == 1
 
 
-def test_due_picks_idle_codex_threads_whose_agent_is_needed(env, tmp_path):
+def test_due_picks_idle_codex_threads_whose_agent_is_needed(env, tmp_path, monkeypatch):
     store, board, key = env
     done = transcript(tmp_path / "done", "task_started", "task_complete")
     busy = transcript(tmp_path / "busy", "task_complete", "task_started")
@@ -174,11 +175,22 @@ def test_due_picks_idle_codex_threads_whose_agent_is_needed(env, tmp_path):
         hook.save(k, {"board": board.id, **state})
         store.touch(board.id, state["me"])
     store.mark_left(board.id, "codex-0008")
-    assert {k for k, _ in wake_service.codex_threads()} == set(links) - {"subagent", "claude"}
-    assert wake_service.due(store, wake_service.codex_threads()) == []      # nothing needs anyone yet
+    threads = wake_service.codex_threads()
+    assert {k for k, _ in threads} == set(links) - {"subagent", "claude"}
+    # A quiet tick has the links from the service's linger check. Load their shared board once.
+    monkeypatch.setattr(wake_service, "codex_threads", Mock(wraps=wake_service.codex_threads))
+    monkeypatch.setattr(store, "get_board", Mock(wraps=store.get_board))
+    monkeypatch.setattr(store, "presence", Mock(wraps=store.presence))
+    assert wake_service.tick(store, set(), Inline(), threads) == []
+    wake_service.codex_threads.assert_not_called()
+    store.get_board.assert_called_once_with(board.id)
+    store.presence.assert_called_once_with(board.id)
 
     store.post(key, "user", "@all rebase on main", "note")
     assert sorted(k for k, _, _ in wake_service.due(store, wake_service.codex_threads())) == ["idle", "older", "stopped"]
+    store.mark_left(board.id, "codex-0006")
+    assert sorted(k for k, _, _ in wake_service.due(store, threads)) == ["idle", "older"]
+    store.touch(board.id, "codex-0006")
     assert [k for k, _, _ in wake_service.due(store, wake_service.codex_threads(), busy={"idle", "older"})] == ["stopped"]
 
 
@@ -313,16 +325,18 @@ def test_visible_reminder_only_for_an_opted_in_thread_owned_elsewhere(env, app_s
     assert tick("owned") == resume
 
 
-def test_no_reminder_if_owner_reads_during_resume(env, app_server):
+@pytest.mark.parametrize("mode, step", [("idle", "thread/resume"), ("owned", "thread/queue/list")])
+def test_no_reminder_if_owner_reads_during_resume(env, app_server, mode, step):
     store, board, key = env
     me = "codex-cccc"
     hook.save("C1", {"board": board.id, "client": "codex", "me": me, "active": 1, "stopped_at": 2})
     ping = store.post(key, "user", "@cccc check the calendar")
-    install.set_setting("codex_fallback", "queue")
-    app_server.mode = "owned"
-    app_server.while_listing = lambda: store.set_cursor(board.id, me, ping.id)
+    if mode == "owned":
+        install.set_setting("codex_fallback", "queue")
+    app_server.mode = mode
+    app_server.before_reply[step] = lambda: store.set_cursor(board.id, me, ping.id)
     assert wake_service.tick(store, set(), Inline()) == ["C1"]
-    assert app_server.calls[-1]["method"] == "thread/queue/list"
+    assert app_server.calls[-1]["method"] == step
     assert not store.unread(board.id, me)
     assert "woken" not in hook.load("C1")
 

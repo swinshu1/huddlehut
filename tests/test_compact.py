@@ -76,6 +76,7 @@ def test_long_running_board_gives_each_role_a_handoff_without_a_model(store):
     dep = store.add_milestone(board.id, "Export grammar", "user", owner="fig")
     store.add_milestone(board.id, "Update parser", "user", owner="bean", reviewer="fig", depends_on=[dep["id"]])
     store.add_milestone(board.id, "Publish documentation", "user", owner="fern")
+    store.add_milestone(board.id, "Check archive", "user", owner="bean", reviewer="fern")
     store.add_milestone(board.id, "Unassigned cleanup", "user")
     store.end_session(board.id, "old")
     store.post(key, "user", "Use the stable ABI only", "decision")
@@ -95,6 +96,7 @@ def test_long_running_board_gives_each_role_a_handoff_without_a_model(store):
     assert "Ship the parser" in text and "Prepare Unicode release" in text
     assert "Coordinators: @ash, @fig" in text
     assert "Update parser" in text and "Export grammar" in text and "reviewer @fig" in text
+    assert "Check archive" in text and "reviewer unassigned" in text
     assert "Use the stable ABI only" in text and "freeze binary size" in text
     assert "Can we update downstream callers?" in text
     assert ask.content in text and f"APPROVED #{ask.id}" in text and "only after tests" in text
@@ -104,7 +106,8 @@ def test_long_running_board_gives_each_role_a_handoff_without_a_model(store):
 
     for agent in ("lead", "review"):
         lead, _ = C.render_view(store, board, reader=agent)
-        assert "Unassigned cleanup" in lead and "Publish documentation" in lead and "@fern (left)" in lead
+        assert "Unassigned cleanup" in lead and "Publish documentation" in lead and "owner unassigned" in lead
+        assert "Check archive" in lead and "reviewer unassigned" in lead and "@fern (left)" not in lead
         assert "Prepare Unicode release" not in lead and "APPROVED" not in lead
 
 

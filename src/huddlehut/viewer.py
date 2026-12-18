@@ -7,6 +7,7 @@ Binds to localhost and reads whichever database the boards use.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -51,7 +52,36 @@ def _addressed(content: str, name: str) -> str:
 def _msg(m: Message, snippets: dict[int, str], names: dict[str, str]) -> dict:
     return {"id": m.id, "author": m.author, "name": names.get(m.author) or short_id(m.author),
             "kind": m.kind, "delivery": m.delivery, "target": m.target, **_body(m.content), "at": m.created_at,
-            "reply_to": m.reply_to, "reply_snippet": snippets.get(m.reply_to) if m.reply_to else None}
+            "parent_id": m.parent_id or m.reply_to, "reply_to": m.reply_to,
+            "reply_snippet": snippets.get(m.reply_to) if m.reply_to else None}
+
+
+def _feed(store, board_id, messages, names, open_ids):
+    """One row per discussion, ordered by the newest post. Leave full replies for the thread view."""
+    summaries = store.thread_summaries(board_id, messages)
+    rows = {}
+    for m in messages:
+        mid = m.thread_id or m.id
+        rows.pop(mid, None)
+        rows[mid] = summaries[mid]["root"] if mid in summaries else m
+    feed = []
+    for mid, m in rows.items():
+        item = dict(_msg(m, {}, names), open=mid in open_ids)
+        if info := summaries.get(mid):
+            last = info["latest"]
+            item["replies"] = info["total"]
+            item["latest"] = {"author": last.author, "name": names.get(last.author), "at": last.created_at,
+                              "content": " ".join(last.content.split())[:140]}
+        # Older versions saved one copy per coordinator. Preserve references to every original ID.
+        prev = feed[-1] if feed else None
+        if (prev and m.author == prev["author"] == "huddlehut" and m.target and prev["target"]
+                and m.target != prev["target"] and m.content == prev["content"] and m.created_at - prev["at"] < 1
+                and not item.get("replies") and not prev.get("replies")):
+            prev.setdefault("copies", []).append(m.id)
+            prev.setdefault("recipients", [prev["target"]]).append(m.target)
+        else:
+            feed.append(item)
+    return feed
 
 
 class Viewer:
@@ -64,34 +94,40 @@ class Viewer:
     def boards(self) -> list[dict]:
         with self.lock:
             sweep_stale_sessions(self.store)  # sessions silent for 3+ days are ended
-            stats = self.store.board_stats()
-            now, out = time.time(), []
-            for b in self.store.list_boards(status=None):
-                seen = self.store.presence(b.id)
-                active = [a for a, p in seen.items() if p["state"] == "active" and now - p["seen_at"] <= IDLE_AFTER]
-                st = stats.get(b.id, {})
-                out.append({"id": b.id, "name": b.name, "project": b.project, "goal": b.goal, "status": b.status,
-                            "created_at": b.created_at, "closed_at": b.closed_at, "messages": st.get("messages", 0),
-                            "last_at": st.get("last_at") or b.created_at, "active_agents": len(active),
-                            "agents": len(seen)})
-        return sorted(out, key=lambda b: (b["status"] != "open", -b["last_at"]))
+            stats = self.store.board_stats(time.time() - IDLE_AFTER)
+        return sorted(stats.values(), key=lambda b: (b["status"] != "open", -b["last_at"]))
 
-    def board(self, board_id: str, limit: int = 500, *, pairing_requests: bool = False) -> dict:
+    def board(self, board_id: str, limit: int = 500, *, pairing_requests: bool = False,
+              threads=False, thread=None, task=None, before=0) -> dict:
         """One stream (newest last; the page reverses it) plus what's waiting on the user."""
         with self.lock:
             s = self.store
             b = s.get_board(board_id)
             seen = s.presence(b.id)
-            names = s.labels(b.id)
-            msgs, total = s.recent_messages(b.id, limit)
+            claims = s.claims(b.id)
+            names = {a: p["nickname"] or short_id(a) for a, p in seen.items()}
+            names[USER] = s.user_name()
+            topic = None
+            if thread is not None or task is not None:
+                root = s.discussion_id(b.id, task=task, thread=thread)
+                page = s.thread(b.id, root, before=before) if root else None
+                if thread and thread != root and not before and page["more"] and thread < page["replies"][0].id:
+                    before = thread + 1
+                    page = s.thread(b.id, root, before=before)
+                msgs = [page["root"], *page["replies"]] if page else []
+                total = page["total"] + 1 if page else 0
+                topic = {"id": root, "task": task, "more": bool(page and page["more"]), "before": before}
+            else:
+                msgs, total = s.recent_messages(b.id, limit)
             opened = s.open_items(b.id)
-            snippets = s.snippets({m.reply_to for m in msgs + opened if m.reply_to})
-            open_ids = {m.id for m in opened}
-            asks_user = _asks_user(s.user_name())
+            grouped = threads and not topic
+            snippets = s.snippets({m.reply_to for m in (opened if grouped else msgs + opened) if m.reply_to})
+            open_ids = {(m.thread_id or m.id) if grouped else m.id for m in opened}
+            asks_user = _asks_user(names[USER])
             files: dict[str, list[dict]] = {}
-            for c in s.claims(b.id):
+            for c in claims:
                 files.setdefault(c["agent"], []).append({"path": c["path"], "locked": bool(c.get("locked"))})
-            reachable = reach(s, b.id) if b.status == "open" else {}
+            reachable = reach(s, b.id, presence=seen) if b.status == "open" else {}
             agents = {a: {"name": names.get(a) or short_id(a), "model": short_model(p.get("model")),
                           "tag": presence_tag(p).strip(" ()"), "state": p["state"], "seen_at": p["seen_at"],
                           "objective": p.get("objective"), "goal_notice": p.get("goal_notice"),
@@ -105,11 +141,8 @@ class Viewer:
                         for m in opened if m.kind == "approval" or (m.delivery != "fyi" and asks_user.search(m.content))]
             if b.status != "open":
                 waiting = []  # a closed board has nothing left to answer
-            stream = []
-            for m in msgs:
-                d = _msg(m, snippets, names)
-                d["open"] = m.id in open_ids
-                stream.append(d)
+            stream = (_feed(s, b.id, msgs, names, open_ids) if grouped else
+                      [dict(_msg(m, snippets, names), open=m.id in open_ids) for m in msgs])
             histories = s.milestone_histories(b.id)
             return {
                 "board": {"id": b.id, "name": b.name, "project": b.project, "goal": b.goal, "status": b.status,
@@ -117,6 +150,7 @@ class Viewer:
                 "agents": agents,
                 "waiting": sorted(waiting, key=lambda w: w["at"] or 0, reverse=True),
                 "stream": stream,
+                "topic": topic, "older": 0 if topic else total - len(msgs),
                 "milestones": [{**m, "done": bool(m["done_at"]), "history": histories.get(m["id"], []),
                                 "done_by_name": names.get(m["done_by"]) or m["done_by"]}
                                for m in s.milestones(b.id)],
@@ -150,7 +184,8 @@ class Viewer:
             raise BoardError("this board is closed; reopen it first")
         return b
 
-    def post(self, board_id: str, content: str, reply_to: int | None = None, delivery: str = "auto") -> dict:
+    def post(self, board_id: str, content: str, reply_to: int | None = None, delivery: str = "auto", *,
+             thread=None, task=None) -> dict:
         """The user says something on the board. It's for everyone (posted as @all, which wakes every agent)
         unless it @-names agents, and then it's for them. A bare ping asks them to look at the board.
         With reply_to, it answers that post: addressed to its author, and the ask stops waiting on the user."""
@@ -161,6 +196,8 @@ class Viewer:
         with self.lock:
             b = self._open_board(board_id)
             if reply_to is not None:
+                if thread is not None or task is not None:
+                    raise BoardError("answer a request or add a comment, separately")
                 asked = self.store.get_message(reply_to)
                 if asked.board_id != b.id:
                     raise BoardError(f"no message #{reply_to} on this board")
@@ -178,12 +215,16 @@ class Viewer:
             # Addressing controls delivery. Only a card action resolves a specific request.
             to_all = delivery in ("auto", "action") and "all" in tags(content)
             if delivery == "auto" and not names_agents(self.store, b.id, content):
-                content = _addressed(content, "all")
+                if thread is not None or task is not None:
+                    delivery = "update"
+                else:
+                    content = _addressed(content, "all")
             elif delivery in ("auto", "action") and PING_ONLY.fullmatch(content):
                 content += " take a look at the board"
             m = self.store.post_to(b, USER, content, kind="question" if content.rstrip().endswith("?") else "note",
-                                   delivery="action" if to_all else delivery)
-        wake_service.ensure()  # idle Codex agents get woken by it
+                                   delivery="action" if to_all else delivery, thread=thread, task=task)
+        if delivery in ("auto", "action"):
+            wake_service.ensure()
         return {"ok": True, "id": m.id}
 
     def set_coordinators(self, board_id: str, body: dict) -> dict:
@@ -204,11 +245,12 @@ class Viewer:
         goal = " ".join(goal.split())[:1000]
         with self.lock:
             b = self._open_board(board_id)
-            if goal != b.goal:
-                self.store.set_goal(b.id, goal)
-                # @all wakes every agent on the board: a new goal changes what they should be doing
-                text = f"@all new goal: {goal}" if goal else "@all goal cleared"
-                self.store.post_to(b, "user", text[:MAX_POST_CHARS], kind="decision")
+            if goal == b.goal:
+                return {"ok": True}
+            self.store.set_goal(b.id, goal)
+            text = f"@all new goal: {goal}" if goal else "@all goal cleared"
+            self.store.post_to(b, USER, text[:MAX_POST_CHARS], kind="decision")
+        wake_service.ensure()
         return {"ok": True}
 
     def add_milestone(self, board_id: str, text: str, *, owner=None, reviewer=None, depends_on=None) -> dict:
@@ -310,10 +352,13 @@ def make_handler(viewer: Viewer):
         def log_message(self, *args) -> None:  # keep the terminal quiet
             pass
 
-        def _send(self, code: int, body: bytes, ctype: str) -> None:
+        def _send(self, code: int, body: bytes, ctype: str, etag=None) -> None:
             self.send_response(code)
+            if etag:
+                self.send_header("ETag", etag)
             self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
+            if code != 304:
+                self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
@@ -351,7 +396,7 @@ def make_handler(viewer: Viewer):
                     case ["api", "boards", b, "post"]:
                         self._json(viewer.post(b, str(body.get("content") or ""),
                                                int(body["reply_to"]) if body.get("reply_to") is not None else None,
-                                               body.get("delivery", "auto")))
+                                               body.get("delivery", "auto"), thread=body.get("thread"), task=body.get("task")))
                     case ["api", "boards", b, "rename"]:
                         name = body["name"]
                         if not isinstance(name, str):
@@ -397,11 +442,19 @@ def make_handler(viewer: Viewer):
                             " WHERE p.board_id=? GROUP BY p.agent, p.state, p.seen_at", (board.id,))}
                     self._json({"sessions": board_usage(board.id, members)})
                 elif url.path.startswith("/api/boards/"):
-                    self._json(viewer.board(url.path.rsplit("/", 1)[-1], pairing_requests=q.get("pair") == "1"))
+                    params = {k: int(q[k]) for k in ("thread", "task", "before") if k in q}
+                    data = viewer.board(url.path.rsplit("/", 1)[-1], pairing_requests=q.get("pair") == "1",
+                                        threads=q.get("threads") == "1", **params)
+                    body = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode()
+                    tag = '"' + hashlib.sha256(body).hexdigest() + '"'
+                    unchanged = self.headers.get("If-None-Match") == tag
+                    self._send(304 if unchanged else 200, b"" if unchanged else body, "application/json", tag)
                 elif url.path == "/api/memory":
                     self._json(viewer.memory(q.get("q", ""), q.get("project", "")))
                 else:
                     self._json({"error": "not found"}, 404)
+            except ValueError:
+                self._json({"error": "invalid message or task ID"}, 400)
             except BoardError as e:
                 self._json({"error": str(e)}, 404)
 

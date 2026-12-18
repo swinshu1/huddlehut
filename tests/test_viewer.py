@@ -8,6 +8,7 @@ from http.server import ThreadingHTTPServer
 
 import pytest
 
+from huddlehut.mentions import wake_requests
 from huddlehut.store import BoardError
 from huddlehut.viewer import Viewer, make_handler
 
@@ -203,6 +204,62 @@ def post(url, headers=None, body=None):
     req = urllib.request.Request(url, data=data, method="POST", headers=headers or {})
     with urllib.request.urlopen(req) as r:
         return json.loads(r.read())
+
+
+def test_discussion_comments_leave_requests_open_and_only_wake_mentions(served):
+    store, base = served
+    board, key = store.create_board("Release", "parser", "user")
+    url = f"{base}/api/boards/{board.id}"
+    headers = {"X-Huddlehut": "1"}
+    store.set_nickname(board.id, "codex-1111", "fig")
+    store.set_nickname(board.id, "codex-2222", "ash")
+    question = store.post(key, "codex-1111", "@user Which archive?", "question")
+    approval = store.post(key, "codex-1111", "Publish archive?", "approval")
+    note = post(url + "/post", headers, {"thread": approval.id, "content": "Checking release notes"})
+    ping = post(url + "/post", headers, {"thread": question.id, "content": "@fig verify checksum"})
+    feed = get(url + "?threads=1")
+    assert {m["id"] for m in feed["waiting"]} == {question.id, approval.id}
+    assert [m["id"] for m in feed["stream"]] == [approval.id, question.id]
+    assert all(m["open"] and m["replies"] == 1 for m in feed["stream"])
+    assert feed["stream"][0]["latest"]["content"] == "Checking release notes"
+    assert len(get(url)["stream"]) == 4
+    assert not wake_requests(store, {"board": board.id, "me": "codex-2222"})
+    request, = wake_requests(store, {"board": board.id, "me": "codex-1111"})
+    assert request.id == ping["id"]
+
+    topic = get(f"{url}?thread={note['id']}")
+    assert topic["topic"]["id"] == approval.id
+    assert [m["id"] for m in topic["stream"]] == [approval.id, note["id"]]
+    assert topic["stream"][1]["delivery"] == "update"
+    post(url + "/post", headers, {"reply_to": question.id, "content": "Use the signed archive"})
+    assert [m["id"] for m in get(url)["waiting"]] == [approval.id]
+
+
+def test_task_discussion_poll_and_older_replies(served):
+    store, base = served
+    board, key = store.create_board("Release", "parser", "user")
+    mid = store.add_milestone(board.id, "Publish archive", "user")["id"]
+    url = f"{base}/api/boards/{board.id}"
+    task = f"{url}?task={mid}"
+    with urllib.request.urlopen(task) as r:
+        assert json.load(r)["stream"] == []
+        poll = urllib.request.Request(task, headers={"If-None-Match": r.headers["ETag"]})
+    with pytest.raises(urllib.error.HTTPError) as e:
+        get(poll)
+    assert e.value.code == 304 and e.value.read() == b""
+
+    root = post(url + "/post", {"X-Huddlehut": "1"}, {"task": mid, "content": "Verify archive"})["id"]
+    assert get(poll)["topic"]["id"] == root
+    replies = [store.post(key, "codex-1111", f"Build {n}", task=mid).id for n in range(51)]
+    store.post(key, "codex-1111", "Separate work")
+    page = get(task)
+    assert page["topic"]["more"] and page["message_count"] == 1 + len(replies)
+    latest = [m["id"] for m in page["stream"]]
+    older = get(f"{url}?thread={root}&before={latest[1]}")
+    assert not older["topic"]["more"] and latest[0] == root
+    assert [m["id"] for m in older["stream"]] + latest[1:] == [root, *replies]
+    addressed = get(f"{url}?thread={replies[0]}")
+    assert [m["id"] for m in addressed["stream"]] == [root, replies[0]]
 
 
 def test_end_session_frees_files_and_tells_the_board(served):

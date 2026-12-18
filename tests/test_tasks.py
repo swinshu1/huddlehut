@@ -5,7 +5,7 @@ from threading import Barrier
 
 import pytest
 
-from huddlehut.store import USER, BoardError, Store
+from huddlehut.store import IDLE_AFTER, USER, BoardError, Store
 
 OWNER, REVIEWER, NEXT = "codex-1a2b", "claude-code-3c4d", "codex-5e6f"
 
@@ -133,38 +133,105 @@ def test_handoffs_are_scoped_to_each_appointment_and_departed_roles(store, board
         store.configure_milestone(board, mid, NEXT, owner="birch")
     store.set_coordinators(board, [NEXT, "backup"])
     store.end_session(board, OWNER)
+    missing = store._milestone(board, mid)
+    assert missing["owner"] is None and missing["reviewer"] == REVIEWER
+    assert missing["state"] == "unassigned"
     store.end_session(board, OWNER)
     store.end_session(board, REVIEWER)
+    posted = [m for m in store.all_messages(board) if "left. Check handoffs" in m.content]
+    assert len(posted) == 2
+    assert all(m.content.startswith("@pebble, @birch ") for m in posted)
     for agent in (NEXT, "backup"):
-        appointment, *handoffs = store.unread(board, agent, wake_only=True)
+        _, *handoffs = store.unread(board, agent, wake_only=True)
         assert len(handoffs) == 2
-        assert all(n.target == agent and n.reply_to == appointment.id and f"m{mid}" in n.content for n in handoffs)
+        assert [n.id for n in handoffs] == [m.id for m in posted]
+        assert all(n.target == agent and f"m{mid}" in n.content for n in handoffs)
     store.set_coordinators(board, [NEXT])
     assert not store.unread(board, "backup", wake_only=True)
     notices = store.unread(board, NEXT, wake_only=True)
     assert len(notices) == 3
     unrelated = store.post_to(board, USER, "Check the release notes", reply_to=notices[0].id,
                               delivery="action", target=NEXT)
-    with pytest.raises(BoardError, match="together"):
-        store.configure_milestone(board, mid, NEXT, reviewer=NEXT)
     with pytest.raises(BoardError, match="independent"):
         store.configure_milestone(board, mid, NEXT, owner=NEXT, reviewer="birch")
-    task = store.configure_milestone(board, mid, NEXT, owner="birch", reviewer=NEXT)
+    partial = store.configure_milestone(board, mid, NEXT, reviewer=NEXT)
+    assert partial["state"] == "unassigned" and partial["owner"] is None and partial["reviewer"] == NEXT
+    task = store.configure_milestone(board, mid, NEXT, owner="birch")
+    assert task["state"] == "ready" and task["reviewer"] == NEXT
     assert task["configured_by"] == USER and task["owner"] == "backup"
     with pytest.raises(BoardError):
         store.configure_milestone(board, mid, NEXT, reviewer="")
     store.end_session(board, NEXT)
     store.touch(board, NEXT)
     assert store.coordinators(board) == []
+    assert store._milestone(board, mid)["reviewer"] is None
     assert store.unread(board, NEXT, wake_only=True) == [unrelated]
+    assert not store.unread(board, "backup", wake_only=True)
+    store.add_milestone(board, "Prepare release notes", USER, owner="birch")
     owner_action, = store.unread(board, "backup", wake_only=True)
     store.set_coordinators(board, ["backup"])
     store.end_session(board, NEXT)
     store.set_coordinators(board, ["backup"])
-    assert len(store.unread(board, "backup", wake_only=True)) == 3
+    assert len(store.unread(board, "backup", wake_only=True)) == 2
     store.set_coordinators(board, [])
     assert store.unread(board, "backup", wake_only=True) == [owner_action]
     assert store.coordinators(board) == []
+
+
+def test_only_departure_vacates_open_work_and_rejoining_does_not_reclaim_it(store, board):
+    store.set_coordinators(board, [NEXT])
+    build = store.add_milestone(board, "Build", USER, owner=OWNER, reviewer=REVIEWER)["id"]
+    store.submit_milestone(board, build, OWNER, "Build succeeded")
+    approved = store.review_milestone(board, build, REVIEWER, True, "Verified", 1)
+    ship = store.add_milestone(board, "Ship", USER, owner=OWNER, depends_on=[build])["id"]
+    store.db.execute("UPDATE presence SET seen_at=seen_at-? WHERE board_id=? AND agent=?",
+                     (IDLE_AFTER + 60, board, OWNER))
+    assert not store.end_stale_sessions()
+    assert store._milestone(board, ship)["owner"] == OWNER
+
+    store.end_session(board, OWNER)
+    assert store._milestone(board, build) == approved
+    assert store.milestone_history(board, build)[0]["approved"]
+    with pytest.raises(BoardError, match="unassigned"):
+        store.set_milestone_done(board, ship, USER)
+    reopened = store.set_milestone_done(board, build, USER, False)
+    assert reopened["owner"] is None and reopened["reviewer"] == REVIEWER
+    store.touch(board, OWNER)
+    unclaimed = store._milestone(board, ship)
+    assert unclaimed["owner"] is None and unclaimed["state"] == "unassigned"
+    assert unclaimed["blocked_by"] == [build]
+    assigned = store.configure_milestone(board, ship, NEXT, owner=NEXT)
+    assert assigned["state"] == "blocked" and assigned["depends_on"] == [build]
+
+
+def test_upgrade_vacates_both_roles_and_preserves_the_pending_review_history(store, board):
+    store.set_nickname(board, "backup", "birch")
+    store.set_coordinators(board, [NEXT])
+    mid = store.add_milestone(board, "Verify release", USER, owner=OWNER, reviewer=REVIEWER)["id"]
+    store.submit_milestone(board, mid, OWNER, "Artifact built")
+    notice, = store.unread(board, REVIEWER, wake_only=True)
+    last = store.max_message_id(board)
+    # Older boards kept the departed members assigned, including during review.
+    store.db.execute("UPDATE presence SET state='left' WHERE board_id=? AND agent IN (?, ?)",
+                     (board, OWNER, REVIEWER))
+    for column in ("vacated_owner", "vacated_reviewer"):
+        store.db.execute(f"ALTER TABLE milestones DROP COLUMN {column}")
+    upgraded = Store(store.url)
+    task = upgraded._milestone(board, mid)
+    assert task["owner"] is None and task["reviewer"] is None and task["state"] == "unassigned"
+    assert task["submission"] is None
+    assert upgraded.get_message(notice.id).delivery == "update"
+    assert upgraded.max_message_id(board) == last
+    old, = upgraded.milestone_history(board, mid)
+    assert old["invalidated_at"] and old["submission"] == "Artifact built"
+    assert old["submitted_by"] == OWNER and old["reviewer"] == REVIEWER
+    partial = upgraded.configure_milestone(board, mid, NEXT, owner="birch")
+    assert partial["state"] == "unassigned" and partial["reviewer"] is None
+    assert Store(store.url)._milestone(board, mid) == partial
+    with pytest.raises(BoardError, match="unassigned"):
+        upgraded.set_milestone_done(board, mid, "backup")
+    assert upgraded.configure_milestone(board, mid, NEXT, reviewer=NEXT)["state"] == "ready"
+    assert upgraded.submit_milestone(board, mid, "backup", "Fresh artifact")["revision"] == 2
 
 
 def test_reusing_a_name_cannot_inherit_another_boards_goals_or_coordinator(store, board):

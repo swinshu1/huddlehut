@@ -94,8 +94,7 @@ def has_action_recipient(store, board_id: str, content: str) -> bool:
     return bool(recipients and (recipients.intersection(EVERYONE_WORDS) or recipients & addressable(store, board_id)))
 
 
-def _aliases(store, board_id: str, me: str, msgs) -> set[str]:
-    presence = store.presence(board_id)
+def _aliases(presence, me: str, msgs) -> set[str]:
     names = mention_names(me, set(presence) | {m.author for m in msgs})
     nick = (presence.get(me) or {}).get("nickname")
     if nick:
@@ -166,13 +165,17 @@ def wake_requests(store, state, *, waiting=False, after_id: int | None = None) -
     return needs(store, board, me, msgs)
 
 
-def needs(store, board_id: str, me: str, msgs) -> list:
+def needs(store, board_id: str, me: str, msgs, *, presence=None, requests=None) -> list:
     """Only deliberate requests for this agent can interrupt it or start an idle turn."""
     names = None
     coordinator = None
     ids = {m.id for m in msgs if m.kind in ("approval", "question", "blocker")}
     ids.update(m.reply_to for m in msgs if m.kind == "answer" and m.reply_to and m.delivery == "auto")
-    requests = store.request_statuses(board_id, ids)
+    # A single reach report often checks the same requests for many readers.
+    if requests is None:
+        requests = {}
+    if missing := ids - requests.keys():
+        requests.update(store.request_statuses(board_id, missing))
     urgent = []
     for message in msgs:
         if message.author == me or message.delivery in ("fyi", "update"):
@@ -185,7 +188,11 @@ def needs(store, board_id: str, me: str, msgs) -> list:
             continue
         if message.kind == "approval":
             if coordinator is None:
-                coordinator = me in store.coordinators(board_id)
+                if presence is None:
+                    coordinator = me in store.coordinators(board_id)
+                else:
+                    member = presence.get(me, {})
+                    coordinator = member.get("state") == "active" and member.get("coordinator_notice") is not None
             if coordinator:
                 urgent.append(message)
             continue
@@ -199,7 +206,9 @@ def needs(store, board_id: str, me: str, msgs) -> list:
         if not recipients:
             continue
         if names is None:
-            names = _aliases(store, board_id, me, msgs) | set(EVERYONE_WORDS)
+            if presence is None:
+                presence = store.presence(board_id)
+            names = _aliases(presence, me, msgs) | set(EVERYONE_WORDS)
         if recipients & names:
             urgent.append(message)
     return urgent

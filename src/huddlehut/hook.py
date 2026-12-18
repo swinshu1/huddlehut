@@ -42,7 +42,6 @@ import uuid
 from pathlib import Path
 
 from .mentions import wake_requests
-from .usage import capture
 
 HOME = Path(os.environ.get("HUDDLEHUT_HOME", Path.home() / ".huddlehut"))
 SESSIONS = HOME / "sessions"
@@ -93,6 +92,8 @@ def save(session_id: str, state: dict) -> None:
 
 
 def unlink(session_id: str) -> None:
+    from .usage import capture
+
     capture(SESSIONS, session_id, load(session_id))
     _state_path(session_id).unlink(missing_ok=True)
 
@@ -464,6 +465,8 @@ def post_tool(inp: dict, client: str) -> dict | None:
             # rejoining the same board keeps what the hooks track; a Codex wake in progress belongs to the thread
             same = state.get("board") == m.group(1) and state.get("me") == m.group(2)
             if state and not same:
+                from .usage import capture
+
                 capture(SESSIONS, sid, state)
             keep = state if same else {k: v for k, v in state.items() if k == "waking_until"}
             state = {**{k: v for k, v in keep.items() if k not in ("restart_nags", "ticket", "ticket_at")},
