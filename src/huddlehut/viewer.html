@@ -123,9 +123,9 @@ main { padding: 44px clamp(20px, 5vw, 64px) 96px; max-width: 820px; }
 .usage-label small { color: var(--sub); font-size: 12px; font-weight: 400; }
 #usage .chevron { color: var(--sub); width: 12px; height: 12px; transform: rotate(-90deg); }
 #usage details[open] > summary .chevron { transform: none; }
-.usage-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
-.usage-tags .who { display: inline-flex; align-items: center; }
-.usage-tags .portrait { flex: none; }
+.usage-identity .who { display: inline-flex; align-items: center; justify-self: start; max-width: 100%; }
+.usage-identity .portrait { flex: none; }
+.usage-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 4px; }
 .usage-tags .session-id { background: var(--hover); color: var(--sub); }
 .usage-group { background: color-mix(in srgb, var(--hover) 50%, var(--bg)); }
 .usage-group .usage-session { background: var(--bg); }
@@ -137,7 +137,8 @@ main { padding: 44px clamp(20px, 5vw, 64px) 96px; max-width: 820px; }
   .usage-row { grid-template-columns: minmax(0, 1fr) repeat(2, max(48px, 15%)) max(68px, 19%); font-size: 12px; }
   .usage-head, .usage-label small { font-size: 11px; }
   .usage-label { gap: 3px; white-space: nowrap; }
-  .usage-tags { gap: 4px; }
+  .usage-identity { display: contents; }
+  .usage-tags { grid-column: 1 / -1; grid-row: 2; }
   .usage-totals { padding-block: 15px; grid-template-columns: minmax(max-content, 1.4fr) 1fr 1fr; }
   .usage-totals > span + span { padding-left: 10%; }
   .usage-totals strong { font-size: clamp(16px, 5.6cqi, 23px); }
@@ -147,8 +148,6 @@ main { padding: 44px clamp(20px, 5vw, 64px) 96px; max-width: 820px; }
 @container (max-width: 310px) {
   #usage > * { --pad: 8px; }
   .usage-row { grid-template-columns: minmax(0, 1fr) 44px 44px 62px; font-size: 11px; }
-  .usage-tags { grid-column: 1 / -1; margin-bottom: 5px; }
-  .usage-tags + span { grid-column: 2; }
 }
 #usage-info-button { display: grid; place-items: center; width: 24px; height: 24px; margin: -4px; border-radius: 50%; }
 #usage-info-button:hover { background: var(--line); }
@@ -257,6 +256,7 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
   display: inline-block; font-weight: 600; font-size: 13px; line-height: 1.5; padding: 0 8px; border-radius: var(--button-radius);
   color: hsl(var(--hue) 45% var(--chip-fg)); background: hsl(var(--hue) 70% var(--chip-bg));
 }
+.usage-tags > span { font-size: 11px; padding-inline: 6px; }
 .dim { color: var(--muted); }
 .clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .more { color: var(--muted); font-size: 13px; margin-top: 2px; }
@@ -408,7 +408,7 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 .sha { background: none; padding: 0; }
 .ref { color: var(--muted); text-decoration: underline dotted; text-underline-offset: 3px; }
 .ref:hover { color: var(--fg); }
-.who .portrait { width: 18px; height: 18px; vertical-align: -4px; margin: 0 3px 0 -5px; pointer-events: none;
+.who .portrait { width: 15.3px; height: 15.3px; vertical-align: -2.5px; margin: 0 3px 0 -4px; overflow: visible; pointer-events: none;
   stroke: #503833; stroke-width: 1.55; stroke-linecap: round; stroke-linejoin: round; fill: hsl(var(--hue) 65% 78%); }
 .log li[id] { scroll-margin: 80px; transition: background-color .6s; }
 .log li.flash { background: var(--hover); }
@@ -459,13 +459,18 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const hue = n => { let h = 0; for (const c of n) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
 function short(name) { const i = name.lastIndexOf("-"); return i > 0 && /^[0-9a-f]{4}$/.test(name.slice(i + 1)) ? name.slice(i + 1) : name; }
-const portraits = new Set([...document.querySelectorAll("#portraits > g")].map(g => g.id));
+const portraitIds = group => Array.from(document.querySelectorAll(`#${group} > g`), g => g.id);
+const variants = portraitIds("variants");
+const portraits = new Set([...portraitIds("portraits"), ...variants]);
 function who(id, name) {
   const label = name || short(id);
   let portrait = "";
   if (!label.startsWith("@") && id !== "user" && id !== "huddlehut") {
-    const key = "avatar-" + label.toLowerCase().replace(/\d+$/, "");
-    portrait = `<svg class="portrait" viewBox="0 0 24 24" aria-hidden="true"><use href="#${portraits.has(key) ? key : "avatar-cat"}"/></svg>`;
+    // The nickname bank adds a number when all its names are taken.
+    const nick = label.toLowerCase().replace(/\d+$/, "");
+    const key = "avatar-" + nick;
+    const shape = portraits.has(key) ? key : variants[hue(nick) % variants.length];
+    portrait = `<svg class="portrait" viewBox="0 0 24 24" aria-hidden="true"><use href="#${shape}"/></svg>`;
   }
   return `<span class="who" style="--hue:${hue(id)}" title="${esc(id)}">${portrait}${esc(label)}</span>`;
 }
@@ -916,7 +921,7 @@ function usageTotal(rows) {
   return total;
 }
 
-function usageTags(d, s) {
+function usageTags(s) {
   const tag = (text, color) => `<span style="--hue:${color}">${esc(text)}</span>`;
   const client = s.client?.toLowerCase();
   const models = s.models.map(raw => {
@@ -925,7 +930,7 @@ function usageTags(d, s) {
     return tag(label, hue(label));
   });
   const warning = s.input == null ? "counts unavailable" : s.incomplete ? "partial counts" : s.usd == null ? "rate unavailable" : "";
-  return `<span class="usage-tags">${member(d, s.agent)}${client ? tag(client, client === "claude" ? 20 : 219) : ""}
+  return `<span class="usage-tags">${client ? tag(client, client === "claude" ? 20 : 219) : ""}
     ${models.join("")}${s.session ? `<span class="session-id">${esc(s.session)}</span>` : ""}
     ${warning ? `<small class="missing">${warning}</small>` : ""}</span>`;
 }
@@ -936,7 +941,8 @@ function usageTable(d, sessions) {
   const info = `<button id="usage-info-button" popovertarget="usage-info" aria-label="about usage and billing">${icon('<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.2"/>')}</button>
     <span id="usage-info" popover>token counts cover full local sessions, including work before joining. input includes cache reads and writes. usd estimates use standard short-context api rates. subscription billing is separate.</span>`;
   const amounts = s => `<span>${tokens(s.input)}</span><span>${tokens(s.output)}</span><b>${usd(s.usd)}</b>`;
-  const session = s => `<div class="usage-row usage-session">${usageTags(d, s)}${amounts(s)}</div>`;
+  const session = s => `<div class="usage-row usage-session">
+    <span class="usage-identity">${member(d, s.agent)}${usageTags(s)}</span>${amounts(s)}</div>`;
   const group = (state, label) => {
     const rows = sessions.filter(s => s.state === state);
     if (!rows.length) return "";
