@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
+from markdown_it.tree import SyntaxTreeNode
 
 
 class PostMarkdown(MarkdownIt):
@@ -96,6 +97,49 @@ def render_post(content: str) -> str | None:
 def has_structured_markdown(content: str) -> bool:
     """Whether prose cleanup could change Markdown structure."""
     return _post_format(content)[1]
+
+
+@lru_cache(maxsize=128)
+def question_choices(content: str, *, session: bool = False) -> tuple[str, list[dict]] | None:
+    """Recognize a question followed by one flat list. Keep ambiguous Markdown as a normal post."""
+    if "?" not in content or content.count("\n") < 2:
+        return None
+    blocks = SyntaxTreeNode(_MARKDOWN.parse(content)).children
+    if len(blocks) < 2 or (session and len(blocks) != 2):
+        return None
+    stem, options = blocks[-2:]
+    if stem.type != "paragraph" or not stem.children[0].content.rstrip("*_").endswith("?"):
+        return None
+    if options.type not in {"ordered_list", "bullet_list"} or not 2 <= len(options.children) <= 6:
+        return None
+    choices = []
+    bold = True
+    for item in options.children:
+        if len(item.children) != 1 or item.children[0].type != "paragraph":
+            return None
+        inline = item.children[0].children[0]
+        nodes = list(inline.walk())
+        if any(t.type not in {"inline", "text", "strong", "em"} for t in nodes):
+            return None
+        first = next((t for t in inline.children if t.type != "text" or t.content), None)
+        if not first:
+            return None
+        bold &= first.type == "strong"
+        # A dash inside a bold label is part of the answer, even if a detail follows it.
+        prefix = "".join(t.content for t in first.walk() if t.type == "text") if first.type == "strong" else ""
+        text = "".join(t.content for t in nodes if t.type == "text")
+        rest, _, detail = text[len(prefix):].partition(" — ")
+        label, recommended = re.subn(r"\s*\(recommended\)$", "", prefix + rest, flags=re.I)
+        if not label or label.startswith("[") or "@" in label:
+            return None
+        choices.append({"label": label, "detail": detail, "recommended": bool(recommended)})
+    if len({c["label"].casefold() for c in choices}) != len(choices):
+        return None
+    recommendations = sum(c["recommended"] for c in choices)
+    # A chat reply lacks the board's explicit question kind. Never pin routine numbered steps.
+    if recommendations > 1 or (session and not (recommendations or bold)):
+        return None
+    return "".join(content.splitlines(keepends=True)[:options.map[0]]).rstrip(), choices
 
 
 def post_prose(content: str, *, keep_lines: bool = False) -> str:

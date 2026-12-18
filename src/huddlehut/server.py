@@ -59,6 +59,8 @@ If someone already asked, read_messages(thread=id). Reuse answers for the same s
 post(thread=id). Resolve a question only with post(kind="answer", reply_to=question_id).
 Ask once on the board. Let the first asker handle user follow-up. Keep working on unblocked tasks.
 Tag @user only if no teammate can resolve it.
+For choices, post(kind="question") with an @user question ending in ? then 2–6 lines like
+`- **Label** (recommended) — short reason`. Mark at most one recommendation. Use approval for permission.
 Never extend approval to a different action or scope.
 Post results and hooks deliver new messages. Act on "@you" requests. Check task(id=...) for assignments.
 Use read_messages() on wake or handoff. If delivery is unavailable, check at milestones and back off after empty reads.

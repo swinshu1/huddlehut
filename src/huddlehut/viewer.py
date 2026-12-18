@@ -21,7 +21,7 @@ from .compact import presence_tag
 from .graph import board_graph
 from .reach import reach
 from .mentions import names_agents, tags
-from .post_markdown import has_structured_markdown, render_post
+from .post_markdown import has_structured_markdown, question_choices, render_post
 from . import pairing, wake_service
 from .service import distill_in_background, sweep_stale_sessions
 from .usage import board_usage, capture_links
@@ -141,6 +141,12 @@ class Viewer:
                         for m in opened if m.kind == "approval" or (m.delivery != "fyi" and asks_user.search(m.content))]
             if b.status != "open":
                 waiting = []  # a closed board has nothing left to answer
+            for item in waiting:
+                session = item["source"] == "session"
+                if session or item["kind"] == "question":
+                    if parsed := question_choices(item["content"], session=session):
+                        prompt, item["choices"] = parsed
+                        item["prompt"] = _body(prompt)
             stream = (_feed(s, b.id, msgs, names, open_ids) if grouped else
                       [dict(_msg(m, snippets, names), open=m.id in open_ids) for m in msgs])
             histories = s.milestone_histories(b.id)
@@ -291,20 +297,20 @@ class Viewer:
         distill_in_background(self.store.url, board.id)  # lessons, as when an agent closes it
         return {"ok": True}
 
-    def answer_session(self, board_id: str, agent: str, content: str) -> dict:
+    def answer_session(self, board_id: str, agent: str, content: str, waiting_at: float | None = None) -> dict:
         """The user answers a session that's waiting on them (it asked in its own chat). An answer is posted
         to it on the board as an @mention, which wakes it; either way its card clears."""
         if not has_structured_markdown(content):
             content = " ".join(content.split())
-        with self.lock:
+        with self.lock, self.store.db.tx():
             b = self._open_board(board_id)
             if agent not in self.store.presence(b.id):
                 raise BoardError(f"no agent {agent} on this board")
+            self.store.set_waiting(b.id, agent, None, waiting_at=waiting_at)
             mid = None
             if content:
                 name = self.store.labels(b.id).get(agent) or agent
                 mid = self.store.post_to(b, USER, _addressed(content, name), "answer", delivery="action", target=agent).id
-            self.store.set_waiting(b.id, agent, None)
         if mid:
             wake_service.ensure()
         return {"ok": True, "id": mid}
@@ -378,7 +384,9 @@ def make_handler(viewer: Viewer):
                     case ["api", "me"]:
                         self._json(viewer.set_me(str(body.get("name") or "")))
                     case ["api", "boards", b, "agents", agent, "answer"]:
-                        self._json(viewer.answer_session(b, agent, str(body.get("content") or "")))
+                        stamp = body.get("waiting_at")
+                        self._json(viewer.answer_session(b, agent, str(body.get("content") or ""),
+                                                         float(stamp) if stamp is not None else None))
                     case ["api", "boards", b, "agents", agent, "end"]:
                         self._json(viewer.end_session(b, agent))
                     case ["api", "boards", b, "coordinators"]:
