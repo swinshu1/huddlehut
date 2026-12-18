@@ -108,18 +108,21 @@ class Tasks:
         return self._updated(row["id"], by)
 
     def _check_handoff(self, task, by, owner, reviewer, deps):
-        members = self.store.presence(self.board_id)
         if deps != task["depends_on"]:
             raise BoardError("a handoff cannot change prerequisites")
+        members = self.store.presence(self.board_id)
         for role, new in (("owner", owner), ("reviewer", reviewer)):
-            old = task[role]
-            if members.get(old, {}).get("state") == "left":
-                if members.get(new, {}).get("state") != "active":
-                    raise BoardError("replace all departed roles together with current members")
-            elif old != new:
-                raise BoardError("coordinators can only replace departed owners or reviewers")
-        if by == owner and reviewer != task["reviewer"]:
-            raise BoardError("ask the user to select an independent reviewer for your own work")
+            state = members.get(new, {}).get("state")
+            if state == "left":
+                raise BoardError("replace all departed roles together with current members")
+            if new != task[role] and state != "active":
+                raise BoardError(f"coordinators must assign the {role} to a current board member")
+        if reviewer != task["reviewer"]:
+            # Earlier submissions still belong to their author after an ownership change.
+            if by in (task["owner"], owner) or self.store._one(
+                    "SELECT 1 FROM milestone_reviews WHERE milestone_id=? AND submitted_by=? LIMIT 1",
+                    (task["id"], reviewer)):
+                raise BoardError("ask the user to select an independent reviewer for this work")
 
     def configure(self, mid, by, owner, reviewer, depends_on) -> dict:
         task = self.get(mid)
@@ -128,7 +131,7 @@ class Tasks:
         controller = task["configured_by"] or task["created_by"]
         delegated = by not in (USER, controller)
         if delegated and by not in self.store.coordinators(self.board_id):
-            raise BoardError("ask the user or current assigner to configure it. A coordinator can replace departed agents")
+            raise BoardError("ask the user, current assigner or a coordinator to reassign this milestone")
         plan = self._plan(task, owner, reviewer, depends_on)
         if plan == (task["owner"], task["reviewer"], task["depends_on"]):
             return task

@@ -89,7 +89,8 @@ TICKET_TTL = 3600  # how long a wake ticket stays good
 # 6: coordinator handoffs, agent goals and replacement of pending submissions.
 # 7: viewer pairing, role-specific handoffs and cursor-safe message lookups.
 # 8: one list of coordinators for handoffs, goals and approvals.
-SERVER_LEVEL = 8
+# 9: coordinators can reassign open work before an agent departs.
+SERVER_LEVEL = 9
 SESSION_TIMEOUT = float(os.environ.get("HUDDLEHUT_SESSION_TIMEOUT_DAYS", "3")) * 86400  # then it's ended
 
 CUTE_NAMES = ("mochi", "pebble", "sprout", "biscuit", "dumpling", "noodle", "pickle", "waffle", "acorn", "button",

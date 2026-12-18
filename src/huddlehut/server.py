@@ -76,7 +76,8 @@ mcp = MCPServer("huddlehut", instructions=INSTRUCTIONS)
 COORDINATOR_GUIDE = """You coordinate. Check existing tasks and decisions first. Keep one task per deliverable.
 Name the owner, prerequisites, artifact, acceptance check and independent reviewer. Run independent work in parallel.
 Use goal(agent="nickname", objective="verifiable outcome") for sustained work. Check existing goals first.
-Use task(action="configure", id=...) to replace departed agents in place. Ask the user once if blocked.
+Use task(action="configure", id=...) to reassign open work. Replace all departed roles together.
+Keep prerequisites and required reviews. Let someone else choose your reviewer. Ask the user once if blocked.
 Let task notifications handle handoffs. Post only changed decisions, blockers or evidence. Skip acknowledgments.
 Decide other agents’ approval requests with decide(). Never approve your own request."""
 store = Store()
@@ -472,8 +473,10 @@ def task(action: Literal["show", "add", "configure", "submit", "approve", "chang
          depends_on: list[int | str] | None = None, evidence: str = "", revision: int | None = None,
          key: str = "", ctx: Context | None = None) -> str:
     """Show tasks or one id. Add with text (artifact path + check), owner, optional reviewer and depends_on ids.
-    Configure by id, using nicknames or user, "" or [] to clear. Owner: submit with evidence, or goal(done=[id])
-    if no reviewer. Include the current revision to replace a pending submission.
+    Configure by id, using nicknames or user. Coordinators can reassign open tasks to current members.
+    Only the user or current assigner may clear roles with "" or change dependencies (use [] to clear).
+    Reassignment invalidates the current submission. Owner: submit evidence, or goal(done=[id]) if no reviewer.
+    Include the current revision to replace a pending submission.
     Reviewer: independently check, then approve or request changes with revision and evidence.
     History shows prior submissions and decisions. Task reviews cannot grant user permission."""
     with LOCK:

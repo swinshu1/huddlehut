@@ -54,6 +54,54 @@ def test_review_and_handoff(served):
     anyio.run(run)
 
 
+def test_coordinator_assigns_and_reassigns_active_work(served):
+    store, base = served
+    board, key = store.create_board("release", "parser", "user")
+    url = f"{base}/api/boards/{board.id}"
+    tasks = url + "/milestones"
+
+    async def run():
+        async with stdio_client(_params(store.url, "codex")) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            actors = {name: codex_meta(f"T-{name}") for name in ("ash", "acorn", "fig", "maple", "pine")}
+            for name, actor in actors.items():
+                await call(s, "join_board", actor, key=key, nickname=name)
+            ids = {name: agent for agent, name in store.nicknames(board.id).items()}
+            lead = actors["ash"]
+            build = send(tasks, {"text": "Build"})["id"]
+            mid = send(tasks, {"text": "Verify build", "depends_on": [build]})["id"]
+            send(tasks, {"text": "Ship", "depends_on": [mid]})
+            configure = dict(action="configure", id=mid)
+            send(url + "/coordinators", {"agents": [ids["ash"]]})
+            assert "error:" in await call(s, "task", lead, **configure, owner="acorn", depends_on=[])
+            assert "blocked" in await call(s, "task", lead, **configure, owner="acorn", reviewer="pine")
+            send(f"{tasks}/{build}", {"done": True})
+            assigned = await call(s, "task", lead, **configure, owner="maple", reviewer="fig")
+            assert "ready" in assigned and "owner @maple" in assigned and "reviewer @fig" in assigned
+            assert "@you" not in await call(s, "read_messages", actors["acorn"])
+            assert "@you" in await call(s, "read_messages", actors["maple"])
+
+            submit = dict(action="submit", id=mid)
+            assert "revision 1" in await call(s, "task", actors["maple"], **submit, evidence="First build")
+            assert "error:" in await call(s, "task", actors["acorn"], **configure, reviewer="pine")
+            assert "ready" in await call(s, "task", lead, **configure, reviewer="pine")
+            send(url + "/coordinators", {"agents": []})
+            assert "error:" in await call(s, "task", lead, **configure, reviewer="fig")
+            _, check, ship = board_json(base, board.id)["milestones"]
+            assert check["owner"] == ids["maple"] and check["reviewer"] == ids["pine"]
+            assert check["configured_by"] == "user" and check["depends_on"] == [build]
+            assert check["history"][0]["invalidated_at"] and ship["blocked_by"] == [mid]
+
+            assert "revision 2" in await call(s, "task", actors["maple"], **submit, evidence="Rebuilt")
+            approve = dict(action="approve", id=mid, evidence="Verified build")
+            assert "independent reviewer" in await call(s, "task", actors["fig"], **approve, revision=2)
+            assert "stale" in await call(s, "task", actors["pine"], **approve, revision=1)
+            assert "done" in await call(s, "task", actors["pine"], **approve, revision=2)
+            assert board_json(base, board.id)["milestones"][-1]["state"] == "ready"
+
+    anyio.run(run)
+
+
 def test_coordinator_replaces_departed_reviewer(served):
     store, base = served
     board, key = store.create_board("release", "parser", "user")

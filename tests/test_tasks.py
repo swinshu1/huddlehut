@@ -93,12 +93,45 @@ def test_owner_replaces_pending_submission_once(store, board):
     assert third["submission"] == "Added Unicode"
 
 
+def test_coordinator_replaces_pending_owner_without_weakening_review(store, board):
+    store.set_nickname(board, "backup", "birch")
+    store.set_coordinators(board, [NEXT, OWNER])
+    mid = store.add_milestone(board, "Check build", USER, owner=OWNER, reviewer=REVIEWER)["id"]
+    pending = store.submit_milestone(board, mid, OWNER, "First build")
+    review, = store.unread(board, REVIEWER, wake_only=True)
+    with pytest.raises(BoardError, match="independent"):
+        store.configure_milestone(board, mid, OWNER, reviewer="birch")
+    with pytest.raises(BoardError, match="independent"):
+        store.configure_milestone(board, mid, OWNER, owner="birch", reviewer=OWNER)
+    with pytest.raises(BoardError):
+        store.configure_milestone(board, mid, NEXT, reviewer="")
+    assert store.configure_milestone(board, mid, NEXT, owner=OWNER) == pending
+
+    reset = store.configure_milestone(board, mid, NEXT, owner="birch")
+    assert reset["state"] == "ready" and reset["submission"] is None
+    assert reset["owner"] == "backup" and reset["reviewer"] == REVIEWER
+    assert reset["configured_by"] == USER
+    assert store.get_message(review.id).delivery == "update"
+    assignment, = store.unread(board, "backup", wake_only=True)
+    assert assignment.target == "backup"
+    with pytest.raises(BoardError, match="independent"):
+        store.configure_milestone(board, mid, OWNER, reviewer=OWNER)
+    with pytest.raises(BoardError, match="stale"):
+        store.review_milestone(board, mid, REVIEWER, True, "First build passed", 1)
+    with pytest.raises(BoardError, match="independent review"):
+        store.set_milestone_done(board, mid, "backup")
+    assert store.submit_milestone(board, mid, "backup", "Rebuilt")["revision"] == 2
+    first, second = store.milestone_history(board, mid)
+    assert first["invalidated_at"] and first["submitted_by"] == OWNER
+    assert second["submitted_by"] == "backup" and second["reviewer"] == REVIEWER
+
+
 def test_handoffs_are_scoped_to_each_appointment_and_departed_roles(store, board):
     store.set_nickname(board, "backup", "birch")
     mid = store.add_milestone(board, "Release", USER, owner=OWNER, reviewer=REVIEWER)["id"]
-    store.set_coordinators(board, [NEXT, "backup"])
-    with pytest.raises(BoardError, match="departed"):
+    with pytest.raises(BoardError):
         store.configure_milestone(board, mid, NEXT, owner="birch")
+    store.set_coordinators(board, [NEXT, "backup"])
     store.end_session(board, OWNER)
     store.end_session(board, OWNER)
     store.end_session(board, REVIEWER)
