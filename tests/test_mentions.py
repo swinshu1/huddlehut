@@ -90,8 +90,36 @@ def test_only_directed_requests_and_actions_wake_their_recipient(store):
         store.post(key, "codex-bbbb", "@mochi thanks", "answer", reply_to=blocker.id),
         store.post(key, "codex-bbbb", "Fixture uploaded", "answer", reply_to=blocker.id),
     ]
-    assert needs(store, board.id, "claude-code-aaaa", posts) == [posts[i] for i in (2, 3, 6, 12, 14, 16, 18)]
-    assert needs(store, board.id, "claude-code-cccc", posts) == [posts[i] for i in (0, 3, 13, 14, 16)]
+    assert needs(store, board.id, "claude-code-aaaa", posts) == [posts[i] for i in (2, 6, 12, 18)]
+    assert needs(store, board.id, "claude-code-cccc", posts) == [posts[i] for i in (0, 13)]
+
+
+def test_finished_worker_skips_broadcasts_until_new_assignment(store):
+    from huddlehut.compact import take_inbox
+    from huddlehut.mentions import wake_requests
+    from huddlehut.viewer import Viewer
+
+    board, key = store.create_board("work", "p", "user")
+    store.set_nickname(board.id, ME, "ash")
+    state = {"board": board.id, "me": ME}
+    task = store.add_milestone(board.id, "Build", "user", owner=ME)
+    store.set_milestone_done(board.id, task["id"], ME)
+    viewer = Viewer(store)
+    viewer.post(board.id, "@all", delivery="action")
+    viewer.post(board.id, "Board update")
+    store.post(key, OTHER, "@ash released", delivery="update")
+    assert not wake_requests(store, state)
+    own = store.add_milestone(board.id, "Check", ME, owner=ME)
+    assert not wake_requests(store, state)  # self-assigning doesn't revive earlier broadcasts
+    store.set_milestone_done(board.id, own["id"], ME)
+    store.add_milestone(board.id, "Deploy", "user", owner=ME)
+    assigned, = wake_requests(store, state)
+    assert assigned.target == ME and "ready" in assigned.content
+    ping = viewer.post(board.id, "@all", delivery="action")
+    assert [m.id for m in wake_requests(store, state)] == [assigned.id, ping["id"]]
+    inbox, more = take_inbox(store, board.id, ME, 10, 4000)
+    assert not more and [m.content for m in inbox] == ["@ash released", assigned.content, "@all take a look at the board"]
+    assert not wake_requests(store, state)
 
 
 def test_resolved_requests_do_not_interrupt_late_readers(store):

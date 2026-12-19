@@ -97,7 +97,7 @@ def test_long_running_board_gives_each_role_a_handoff_without_a_model(store):
     assert "Coordinators: @ash, @fig" in text
     assert "Update parser" in text and "Export grammar" in text and "reviewer @fig" in text
     assert "Check archive" in text and "reviewer unassigned" in text
-    assert "Use the stable ABI only" in text and "freeze binary size" in text
+    assert "Use the stable ABI only" not in text and "freeze binary size" not in text
     assert "Can we update downstream callers?" in text
     assert ask.content in text and f"APPROVED #{ask.id}" in text and "only after tests" in text
     assert "Publish documentation" not in text and "Unassigned cleanup" not in text

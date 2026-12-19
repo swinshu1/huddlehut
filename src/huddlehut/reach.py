@@ -24,14 +24,14 @@ STUCK_AFTER = 600
 
 
 def reach_of(store, board_id: str, agent: str, p: dict, now: float | None = None, *,
-             presence=None, requests=None) -> dict:
+             presence=None, routing=None) -> dict:
     """{"status", "linked", "waiting" (how many messages need it), "since" (the oldest one's time),
     "current" (its board server runs the current feature level; else restarting its session updates it)}."""
     now = now or time.time()
     # what needs it and arrived after it last acted; a ping the wake service delivered still waits on an answer
     fresh = store.unread(board_id, agent, limit=None, include_wake_deliveries=True,
                          wake_only=True, after_time=p["seen_at"])
-    waiting = needs(store, board_id, agent, fresh, presence=presence, requests=requests)
+    waiting = needs(store, board_id, agent, fresh, presence=presence, routing=routing)
     since = waiting[0].created_at if waiting else None
     linked = bool(p.get("cwd"))
     if since and now - since > STUCK_AFTER and p["seen_at"] < since:
@@ -50,8 +50,8 @@ def reach(store, board_id: str, *, presence=None) -> dict[str, dict]:
     """reach_of for every agent still on the board."""
     if presence is None:
         presence = store.presence(board_id)
-    now, requests = time.time(), {}
-    return {a: reach_of(store, board_id, a, p, now, presence=presence, requests=requests) for a, p in presence.items()
+    now, routing = time.time(), {}
+    return {a: reach_of(store, board_id, a, p, now, presence=presence, routing=routing) for a, p in presence.items()
             if a != USER and p["state"] != "left"}
 
 
@@ -67,7 +67,7 @@ def unreachable_note(store, board_id: str, content: str, author: str, *, message
     if not recipients and targeted_agent is None:
         return ""
     presence = store.presence(board_id)
-    notes, requests = [], {}
+    notes, routing = [], {}
     for agent, p in presence.items():
         if agent in (author, USER) or p["state"] == "left":
             continue
@@ -76,7 +76,7 @@ def unreachable_note(store, board_id: str, content: str, author: str, *, message
             names.add(p["nickname"])
         if agent != targeted_agent and not recipients & {n.lower() for n in names}:
             continue
-        r = reach_of(store, board_id, agent, p, presence=presence, requests=requests)
+        r = reach_of(store, board_id, agent, p, presence=presence, routing=routing)
         name = p.get("nickname") or agent
         if r["status"] == "not responding":
             notes.append(f"{name} hasn't acted on the board for {_age(time.time() - p['seen_at'])} and "

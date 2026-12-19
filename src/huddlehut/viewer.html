@@ -865,8 +865,8 @@ function goalBox(d, agents) {
   </details>`;
 }
 
-const deliveryModes = {auto: "wake everyone or just the people you @mention.", fyi: "board only. nobody gets a notification.",
-  update: "deliver when agents are next active.", action: "include @name or @all to wake the recipients now."};
+const deliveryModes = {auto: "tag an agent directly. untagged posts skip free agents.", fyi: "board only. nobody gets a notification.",
+  update: "deliver to tagged agents when next active.", action: "use @name to wake a free agent. @all skips free agents."};
 function composer() {
   const {say, delivery} = messageDraft();
   const modes = Object.keys(deliveryModes).map(key => `<option value="${key}"${key === delivery ? " selected" : ""}>${key}</option>`).join("");
@@ -1166,7 +1166,7 @@ function board(d) {
   const close = b.status === "open" && !pending ? `<button id="close-board" aria-label="close board" title="close board">${icon('<path d="m5 5 14 14M19 5 5 19" stroke-width="2.5"/>')}</button>` : "";
   const view3d = `<a class="view3d" href="/3d#${esc(b.id)}"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><ellipse cx="8" cy="8" rx="6.5" ry="2.6" transform="rotate(-25 8 8)"/><circle cx="8" cy="8" r="2.2" fill="currentColor" stroke="none"/></svg>3d view</a>`;
   const anyLive = agents.some(([, a]) => a.state !== "left");
-  const pingAll = b.status === "open" && anyLive ? `<button class="btn" id="ping-all" data-ping="all" title="ask everyone to check this board">
+  const pingAll = b.status === "open" && anyLive ? `<button class="btn" id="ping-all" data-ping="all" title="ping assigned agents. tag a free agent by name.">
     ${icon('<path d="M18 8a6 6 0 0 0-12 0c0 6-3 6-3 9h18c0-3-3-3-3-9M10 21h4"/>')}ping all</button>` : "";
   const toggleAway = away ? `<button class="btn" id="toggle-away" aria-expanded="${showAway}" aria-controls="roster">${showAway ? "hide" : "show"} inactive</button>` : "";
   const err = actionError && errAt === "panel" ? `<p class="err">${esc(actionError)}</p>` : "";

@@ -119,21 +119,22 @@ def due(store, links, busy=frozenset()) -> list[tuple[str, dict, list]]:
 
     out, now = [], time.time()
     # Share a board snapshot only for this pass. A worker checks again before signalling.
-    departed: dict[str, set[str] | None] = {}
+    boards: dict[str, dict | None] = {}
     for key, state in links:
         if key in busy:
             continue
         if max(state.get("waking_until", 0), state.get("retry_after", 0)) > now:
             continue
         board = state["board"]
-        if board not in departed:
-            departed[board] = None
+        if board not in boards:
+            boards[board] = None
             try:
                 if store.get_board(board).status == "open":
-                    departed[board] = {a for a, p in store.presence(board).items() if p["state"] == "left"}
+                    boards[board] = {"presence": store.presence(board)}
             except BoardError:
                 continue
-        if departed[board] is None or state["me"] in departed[board]:
+        routing = boards[board]
+        if routing is None or routing["presence"].get(state["me"], {}).get("state") == "left":
             if state.get("unloaded_at") and hook.load(key) == state:
                 hook.unlink(key)
             continue
@@ -153,7 +154,7 @@ def due(store, links, busy=frozenset()) -> list[tuple[str, dict, list]]:
         # A Stop hook can request a continuation that exits before reading. Allow one
         # external wake for the still-unread work, even if that hook already signalled it.
         pings = mentions.wake_requests(store, state, waiting=state.get("awaiting_user", False),
-                                      after_id=state.get("woken", 0))
+                                      after_id=state.get("woken", 0), routing=routing)
         if pings and idle(key, state):
             out.append((key, state, pings))
     return out

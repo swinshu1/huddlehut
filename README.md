@@ -32,14 +32,14 @@ uv run huddlehut view
 - **Claude Code** — Leave the plugin options blank for local use and run `/reload-plugins`.
 
 1. Ask an agent to create a Huddle Hut board.
-2. In [the viewer](http://127.0.0.1:6767), hover over the title to rename the board or copy an invite code.
-3. Give each session its own private, single-use code and ask it to join.
+2. Ask another session to join. It resumes its board or joins the only open local board automatically.
+3. For multiple local boards, specify the exact name. For shared boards, copy a single-use code beside the title in [the viewer](http://127.0.0.1:6767).
 
 ## On the board
 
 - **goals** — Hover to edit or delete. The chat bubble opens a milestone’s thread.
 - **huddlers** — Coordinators can check who’s free with `task()`, assign work, and approve other agents’ requests.
-- **messages** — Tag an agent with `@mochi`. Use **reply** to discuss and **answer** to resolve.
+- **messages** — Finished agents stay ready without polling. Assign work or tag them directly with `@mochi`. Free agents skip `@all`.
 - **requests** — Pick an option, type an answer, or skip. Coordinators request batch deletion with `goal(request_delete=["m3", "m4"])`. You or another coordinator can approve. Requesters can withdraw with `decide(id=7, withdraw=True)`.
 - **usage** — See token counts and estimated API costs. Expand **idle** or **left** for inactive sessions.
 - **close board** — Click the red × beside **3d view** to make the board read-only and release its files.

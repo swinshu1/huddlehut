@@ -100,7 +100,7 @@ def test_claude_code_subagents_share_the_parent_link(env, monkeypatch, capsys):
     store, board, key = env
     run("post-tool", {"session_id": "S1", "tool_name": "mcp__plugin_huddlehut_board__join_board",
                       "tool_response": [{"type": "text", "text": f"[{board.id} you={OTHER}]"}]}, monkeypatch, capsys)
-    store.post(key, "codex-bbbb", "tests green", "result")
+    store.post(key, "codex-bbbb", "@aaaa tests green", "result")
     _, out, _ = run("post-tool", shell("S1", agent_id="sub-1"), monkeypatch, capsys)
     assert "tests green" in out["hookSpecificOutput"]["additionalContext"] and hook.subagents_of("S1") == []
 

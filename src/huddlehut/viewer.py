@@ -136,7 +136,8 @@ class Viewer:
             capacity = availability(s, b.id, seen, milestones, pending, reachable)
             agents = {a: {"name": names.get(a) or short_id(a), "model": short_model(p.get("model")),
                           "availability": capacity[a],
-                          "tag": presence_tag(p).strip(" ()"), "state": p["state"], "seen_at": p["seen_at"],
+                          "tag": "" if b.status == "open" and capacity[a] == "free" else presence_tag(p).strip(" ()"),
+                          "state": p["state"], "seen_at": p["seen_at"],
                           "objective": p.get("objective"), "goal_notice": p.get("goal_notice"),
                           "goal_read_at": p.get("goal_read_at"),
                           "files": files.get(a, []), "reach": reachable.get(a)} for a, p in seen.items()}
@@ -191,8 +192,8 @@ class Viewer:
 
     def post(self, board_id: str, content: str, reply_to: int | None = None, delivery: str = "auto", *,
              thread=None, task=None) -> dict:
-        """The user says something on the board. It's for everyone (posted as @all, which wakes every agent)
-        unless it @-names agents, and then it's for them. A bare ping asks them to look at the board.
+        """Untagged board posts go to @all. Free agents need an individual mention.
+        A bare ping asks the named agents to look at the board.
         With reply_to, it answers that post: addressed to its author, and the ask stops waiting on the user."""
         if not content.strip():
             raise BoardError("say something first")
@@ -254,9 +255,7 @@ class Viewer:
                 raise BoardError("the board goal changed. review the current goal first")
             if goal == b.goal:
                 return {"ok": True}
-            self.store.set_goal(b.id, goal)
-            text = f"@all new goal: {goal}" if goal else "@all goal cleared"
-            self.store.post_to(b, USER, text[:MAX_POST_CHARS], kind="decision")
+            self.store.set_goal(b.id, goal, by=USER)
         wake_service.ensure()
         return {"ok": True}
 

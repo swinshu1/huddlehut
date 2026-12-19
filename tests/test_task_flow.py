@@ -1,5 +1,6 @@
 """Drive a shared board across real MCP conversations and the viewer's HTTP API."""
 
+import time
 from urllib.error import HTTPError
 
 import anyio
@@ -84,7 +85,12 @@ def test_coordinator_assigns_and_reassigns_active_work(served):
 
             for name in ("maple", "fig"):
                 store.set_working(board.id, ids[name], False)
+            # A stopped, linked agent can take the next assignment even after an hour of silence.
+            store.touch(board.id, ids["maple"], cwd="/work")
+            store.db.execute("UPDATE presence SET seen_at=? WHERE board_id=? AND agent=?",
+                             (time.time() - 3600, board.id, ids["maple"]))
             await check_availability(maple="free", fig="free")
+            assert not board_json(base, board.id)["agents"][ids["maple"]]["tag"]
             assert "error:" in await call(s, "task", lead, **configure, owner="acorn", depends_on=[])
             assert "blocked" in await call(s, "task", lead, **configure, owner="acorn", reviewer="pine")
             send(f"{tasks}/{build}", {"done": True})
@@ -300,8 +306,8 @@ def test_passive_posts_and_user_review(served):
             observer = codex_meta("T-reader")
             assert "(no tasks)" in await call(s, "task", observer, key=key)
             send(url + "/post", {"content": "@all new work"})
-            assert "new work" in await call(s, "read_messages", observer)
-            assert "new work" in await call(s, "read_messages", actor)
+            assert "nothing new" in await call(s, "read_messages", observer)
+            assert "nothing new" in await call(s, "read_messages", actor)
             await call(s, "post", actor, content="@user which calendar?", kind="question")
             question = store.open_items(board.id)[0]
             assert "which calendar?" in await call(s, "read_messages", observer, check_questions=True)
@@ -309,7 +315,7 @@ def test_passive_posts_and_user_review(served):
             context = await call(s, "read_messages", observer, check_questions=True)
             assert "Open requests:\n(none)" in context and "Use the warehouse calendar" in context
             assert "which calendar?" in context
-            assert "which calendar?" in await call(s, "read_messages", observer)
+            assert "nothing new" in await call(s, "read_messages", observer)
             assert "Use the warehouse calendar" in await call(s, "read_messages", actor)
             send(url + "/post", {"content": "@mochi archived", "delivery": "fyi"})
             send(url + "/post", {"content": "@mochi news", "delivery": "update"})
@@ -352,7 +358,7 @@ def test_answer_survives_rejoin_and_a_full_page_of_updates(served):
                 reply = await call(s, "read_messages", actor)
                 assert "@you" in reply and "use the revised plan" in reply
                 next_page = await call(s, "read_messages", actor)
-                assert "update 0" in next_page and "revised plan" not in next_page
+                assert "nothing new" in next_page
                 history = await call(s, "read_messages", actor, since_id=0)
                 assert "read_messages(since_id=500)" in history
                 assert "revised plan" in await call(s, "read_messages", actor, since_id=500)

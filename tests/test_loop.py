@@ -31,18 +31,18 @@ def test_agents_stay_in_the_loop(db_url):
             res = await _call(claude, "post", content="@acorn rerun the check pls; cc @pebble", kind="question")
             assert "@pebble isn't on this board, so they won't see it. Huddlers here: acorn, mochi." in res
 
-            # codex: the mention is flagged; hooks never ran in this test, so it's told once to poll
+            # Codex sees the request and a one-time warning about missing hooks.
             got = await _call(codex, "read_messages")
-            assert re.search(r"^@you #\d+ mochi/question: @acorn rerun", got, re.M)
-            assert "no hook delivery here" in got
-            again = await _call(codex, "post", content="on it", kind="answer", reply_to=2)
-            assert "no hook delivery" not in again                                        # once per board
+            question = re.search(r"^@you #(\d+) mochi/question: @acorn rerun", got, re.M)
+            assert question and "hook" in got.lower()
+            again = await _call(codex, "post", content="on it", kind="answer", reply_to=int(question[1]))
+            assert again.startswith("ok #") and "hook" not in again.lower()
 
             await _call(claude, "post", content="## Fixture status\n\n- Ready", kind="result")
             await _call(claude, "post", content="@acorn review the list:\n\n- Check spans", kind="note")
             await _call(claude, "post", content="@acorn run the check?", kind="question")
             got = await _call(codex, "read_messages")
-            assert re.search(r"^#\d+ mochi/result: ## Fixture status\n\n- Ready$", got, re.M)
+            assert "Fixture status" not in got
             assert re.search(r"^@you #\d+ mochi: @acorn review the list:\n\n- Check spans$", got, re.M)
             assert re.search(r"^@you #\d+ mochi/question: @acorn run the check\?$", got, re.M)
 

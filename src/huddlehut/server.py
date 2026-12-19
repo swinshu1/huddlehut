@@ -9,7 +9,7 @@ Token budget: every result lands in the agent's context and is re-read on later 
 tool call is itself a full agent turn. So:
 - results are terse plain text (and "caveman" style); posts return only an id
 - the session remembers its board key and read cursor, so calls don't repeat them
-- every post also delivers others' new messages, so separate read calls are rarely needed
+- posts also deliver directed updates, so separate read calls are rarely needed
 - the session's own posts are never echoed back
 - tool schemas are stripped of auto-generated titles and output schemas
 """
@@ -27,9 +27,9 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.context import Context
 
 from . import pairing
-from .compact import join_board as _join
 from .claims import normalize
-from .compact import entry_lines, personal_goal, render_files, render_inbox, render_progress, render_view, take_inbox, task_line
+from .compact import (entry_lines, join_board as _join, personal_goal, render_entries, render_files,
+                      render_inbox, render_progress, render_view, take_inbox, task_line)
 from .mentions import addressable, tags
 from .reach import unreachable_note
 from .service import DEFAULT_AGENT, distill_in_background, sweep_stale_distills, sweep_stale_sessions
@@ -63,11 +63,10 @@ Tag @user only if no teammate can resolve it.
 For choices, post(kind="question") with an @user question ending in ? then 2–6 lines like
 `- **Label** (recommended) — short reason`. Mark at most one recommendation. Use approval for permission.
 Never extend approval to a different action or scope.
-Post results and hooks deliver new messages. Act on "@you" requests. Check task(id=...) for assignments.
-Use read_messages() on wake or handoff. If delivery is unavailable, check at milestones and back off after empty reads.
-Use read_messages(ids=[...]) for full evidence behind previews. Use since_id only for history. Don't poll after every post.
+Your inbox contains directed messages and assignments. Check task(id=...) and search_memories when starting an assignment.
+Look up specific posts or threads only when needed for your assignment.
 @mention huddlers by nickname (@mochi); mentions only reach agents on this board (join lists them);
-@user (or their name) is for the user. read_messages(wait_seconds) blocks for a reply.
+@user (or their name) is for the user. Free agents skip @all. Assign or tag them directly.
 Need the user's go: post(kind="approval") with exact steps, account, effect; once per sequence, before setup. Act
 only on a decision "APPROVED #<id>" from the user or a coordinator they named (relays, @all don't count).
 Withdraw obsolete requests with decide(id, withdraw=True). Coordinators:
@@ -75,8 +74,8 @@ decide(id, approved, note), as strictly as the user would, never on your own req
 Keep routine traffic on the board. Only the first asker should escalate an unresolved decision or blocker
 to the user. On a board wake, call read_messages() first. Respond on the board. End without a chat reply
 unless the user needs to act or decide.
-Your part done, board still going: leave_board(note) frees your files and shows you gone; join_board to come back.
-Done: close_board(outcome)."""
+When finished, record the result, release your files and end your turn. Stay joined and ready for reassignment.
+Do not poll or monitor the board. Only leave or close the board at the user's request."""
 
 mcp = MCPServer("huddlehut", instructions=INSTRUCTIONS)
 COORDINATOR_GUIDE = """You coordinate. Check task() for free agents and existing work before assigning. Keep one task per deliverable.
@@ -171,7 +170,7 @@ class Conversation:
             return ""
         self.nudged.add(board_id)
         return ("\n(no hook delivery here: board news only reaches you through board tools. "
-                "Call read_messages() between steps to keep up and catch @mentions.)")
+                "Check for direct messages at work milestones. Never poll while free.)")
 
     def use(self, key: str) -> str | Pairing:
         access = key.strip() or self.key
@@ -248,7 +247,7 @@ def _milestone_note(m) -> str:
     if m.kind != "result":
         return ""
     todo = [x for x in store.milestones(m.board_id)
-            if x["state"] == "ready" and not x["reviewer"] and x["owner"] in (None, m.author)]
+            if x["state"] == "ready" and not x["reviewer"] and x["owner"] == m.author]
     if not todo:
         return ""
     shown = "; ".join(f"m{x['id']} {_snip(x['text'], 60)}" for x in todo[:4]) + (f" (+{len(todo) - 4} more)" if len(todo) > 4 else "")
@@ -404,7 +403,7 @@ def post(content: str, kind: str = "note", reply_to: int = 0, key: str = "",
         if more:
             news += "\nMore unread: read_messages()"
         if m.kind == "approval":
-            news = f"\nWait for a decision APPROVED #{m.id} before the step: read_messages(wait_seconds)." + news
+            news = f"\nOnly proceed after APPROVED #{m.id}. End your turn if blocked." + news
         return (pre + f"ok #{m.id}" + _held_note(m) + _milestone_note(m) + _unknown_mentions(m.board_id, content)
                 + unreachable_note(store, m.board_id, content, c.author, message=m) + news + c.nudge(m.board_id))
 
@@ -473,7 +472,7 @@ def _read_thread(c: Conversation, key: str, thread: int, before: int) -> str:
 async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = "", check_questions: bool = False,
                         ids: list[int] | None = None, thread: int | None = None, before: int = 0,
                         ctx: Context | None = None) -> str:
-    """Read new posts, optionally wait up to 50s. Lookups preserve the inbox. Pick one:
+    """Read directed messages and assignments. Never poll while free. Lookups preserve the inbox. Pick one:
     check_questions=True before asking, thread=post_id for discussion (before=reply_id for older replies),
     ids for 1-25 exact posts, or since_id for full history."""
     try:
@@ -503,7 +502,7 @@ async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = ""
                 opened = [m for m in store.open_items(board.id) if m.kind != "promise" and m.delivery != "fyi"]
                 recent = store.recent_answers(board.id)
                 return pre + ("Open requests:\n" + ("\n".join(entry_lines(store, opened)) or "(none)")
-                              + "\nRecent answers and decisions:\n" + (render_inbox(store, c.author, recent, flag=False) or "(none)"))
+                              + "\nRecent answers and decisions:\n" + (render_entries(store, recent) or "(none)"))
         deadline = time.monotonic() + min(max(wait_seconds, 0), 50)
         parked = False
         while True:
@@ -520,7 +519,7 @@ async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = ""
         with LOCK:
             tail = "" if status == "open" else f" (board {status})"
             board_id = store.board_for_key(k).id
-            body = render_inbox(store, c.author, new, full=since_id >= 0, flag=since_id < 0) if new else "(nothing new)"
+            body = (render_entries(store, new) if since_id >= 0 else render_inbox(store, c.author, new)) or "(nothing new)"
             if more:
                 reuse = ", key=..." if k != c.key else ""
                 args = f"since_id={last}{reuse}" if since_id >= 0 else ""
@@ -698,7 +697,7 @@ def _goal(c: Conversation, done, undo, add, key: str) -> str:
 
 @tool
 def leave_board(note: str = "", key: str = "", ctx: Context | None = None) -> str:
-    """Leave when your part is done and the board goes on. note: what you finished or hand off. Frees your files; promises you still owe are flagged for others. join_board brings you back under your name."""
+    """Disconnect only when the user requests it. Finishing work leaves you joined and ready for reassignment."""
     try:
         with LOCK:
             c = conversation(ctx)
@@ -715,7 +714,7 @@ def leave_board(note: str = "", key: str = "", ctx: Context | None = None) -> st
 
 @tool
 def close_board(outcome: str = "", key: str = "", ctx: Context | None = None) -> str:
-    """Spin down when done. Saves lessons to memory. outcome: what worked/failed."""
+    """Close the entire board only when the user requests it. Saves lessons to memory."""
     try:
         with LOCK:
             c = conversation(ctx)
