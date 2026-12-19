@@ -55,6 +55,52 @@ def test_review_and_handoff(served):
     anyio.run(run)
 
 
+def test_milestone_progress_follows_the_active_handoff(served):
+    store, base = served
+    board, key = store.create_board("release", "parser", "user")
+    url = f"{base}/api/boards/{board.id}/milestones"
+
+    async def run():
+        async with stdio_client(_params(store.url, "codex")) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            owner, reviewer = codex_meta("T-build"), codex_meta("T-check")
+            for actor, nick in ((owner, "ash"), (reviewer, "fig")):
+                await call(s, "join_board", actor, key=key, nickname=nick)
+            build = send(url, {"text": "Build", "owner": "ash", "reviewer": "fig"})["id"]
+            ship = send(url, {"text": "Ship", "owner": "ash", "depends_on": [build]})["id"]
+
+            def progress():
+                return [m["started_by"] for m in board_json(base, board.id)["milestones"]]
+
+            task = board_json(base, board.id)["milestones"][0]
+            assert "error:" in await call(s, "task", owner, action="start", id=ship)
+            assert "error:" in await call(s, "task", reviewer, action="start", id=build)
+            await call(s, "task", owner, id=build)
+            assert progress() == [None, None]
+            await call(s, "task", owner, action="start", id=build)
+            assert "in progress" in await call(s, "task", reviewer)
+            assert progress() == [task["owner"], None]
+            await call(s, "task", owner, action="pause", id=build)
+            assert progress() == [None, None]
+            await call(s, "task", owner, action="start", id=build)
+            await call(s, "task", owner, action="submit", id=build, evidence="Build passed")
+            assert progress() == [None, None]
+            review = await call(s, "task", reviewer, action="start", id=build)
+            assert "review in progress" in review and "Build passed" not in review
+            assert progress() == [task["reviewer"], None]
+            await call(s, "task", reviewer, action="approve", id=build, revision=1, evidence="Verified artifact")
+            await call(s, "task", owner, action="start", id=ship)
+            assert progress() == [None, task["owner"]]
+            send(f"{url}/{ship}", {"owner": "fig"})
+            assert progress() == [None, None]
+            await call(s, "task", reviewer, action="start", id=ship)
+            assert progress() == [None, task["reviewer"]]
+            assert "Progress 2/2" in await call(s, "goal", reviewer, done=[ship])
+            assert progress() == [None, None]
+
+    anyio.run(run)
+
+
 def test_coordinator_assigns_and_reassigns_active_work(served):
     store, base = served
     board, key = store.create_board("release", "parser", "user")

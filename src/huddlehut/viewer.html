@@ -167,6 +167,8 @@ main { padding: 44px clamp(20px, 5vw, 64px) 96px; max-width: 820px; }
 .goal-summary svg, .pencil svg { width: 16px; height: 16px; flex: none; pointer-events: none; }
 .goal-summary .target { color: #9285dc; width: 18px; height: 18px; }
 .goal-summary .chevron { margin-left: auto; color: var(--muted); transform: rotate(-90deg); }
+#clear-goals { margin-left: auto; font-size: 12px; font-weight: 500; padding: 4px 10px; white-space: nowrap; }
+#clear-goals + .chevron { margin-left: 0; }
 details[open] > .goal-summary .chevron { transform: none; }
 .goal-summary small { color: var(--muted); font-size: 12px; font-weight: 500; }
 .goal-summary .next { color: var(--attn); }
@@ -192,6 +194,7 @@ details[open] > .goal-summary .chevron { transform: none; }
 .ms-meta > span { display: inline-flex; gap: 4px; align-items: center; }
 .ms-status { --hue: 155; }
 .ms-status.review { --hue: 255; }
+.ms-status.progress { --hue: 215; }
 .ms-status.changes, .ms-status.unassigned { --hue: 20; }
 .ms-status.blocked { --hue: 345; }
 @media (max-width: 470px) {
@@ -219,7 +222,7 @@ button.check:not(:disabled):hover { box-shadow: inset 0 0 0 1.5px var(--fg); }
 .ms-row .next { color: var(--attn); }
 .ms-meta, .ms-hint { font-size: 12.5px; color: var(--muted); }
 .ms-row .pencil { margin-left: auto; align-self: flex-start; }
-.check:disabled:not(.on) { box-shadow: inset 0 0 0 1.5px var(--line); cursor: help; }
+.check:disabled:not(.on) { box-shadow: inset 0 0 0 1.5px var(--line); }
 .ms-panel { margin: 8px 0; padding: 12px 14px; border-radius: 12px; background: var(--hover); font-size: 13.5px; }
 .ms-panel p { margin: 0 0 6px; }
 .ms-panel .ms-label { display: block; margin: 0 0 4px; font-weight: 500; }
@@ -241,10 +244,11 @@ button.check:not(:disabled):hover { box-shadow: inset 0 0 0 1.5px var(--fg); }
 .ms-row .pencil + :is(.pencil, .edit) { margin-left: 0; }
 .agent-goal .who + .trash { margin-left: auto; }
 .agent-goal:hover .trash { opacity: 1; }
-.trash:is(:hover,:focus-visible), .delete-goals .btn.primary { color: light-dark(#bd2634, #ff8a92); background: color-mix(in srgb, currentColor 10%, transparent); }
-.delete-goals { width: min(420px, 92vw); color: var(--fg); background: var(--bg); padding: 18px 20px; border: 1px solid var(--line); border-radius: 16px; }
-.delete-goals::backdrop { background: #0005; }
-.delete-goals .confirm-actions { justify-content: flex-end; }
+.trash:is(:hover,:focus-visible), .goal-dialog .btn.primary { color: light-dark(#bd2634, #ff8a92); background: color-mix(in srgb, currentColor 10%, transparent); }
+.goal-dialog { width: min(420px, 92vw); color: var(--fg); background: var(--bg); padding: 18px 20px; border: 1px solid var(--line); border-radius: 16px; overflow-wrap: anywhere; }
+.goal-dialog::backdrop { background: #0005; }
+.goal-dialog .confirm-actions { justify-content: flex-end; }
+.goal-dialog .deletion-list { max-height: 48vh; overflow-y: auto; }
 .deletion-list { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 9px; list-style: none; padding: 0; margin: 9px 0; overflow-wrap: anywhere; }
 .deletion-list li { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: baseline; padding: 3px 0; }
 .deletion-list small { color: var(--muted); }
@@ -693,19 +697,19 @@ const canReview = m => m.reviewer === "user" && m.state === "review";
 const needsAction = m => canReview(m) || (canSubmit(m) && m.state !== "review");
 const stateLabels = {blocked: "blocked", ready: "ready", review: "in review", changes: "changes requested", done: "done"};
 const roles = ["owner", "reviewer"];
-const msVersion = m => JSON.stringify([m.state, m.revision, m.owner, m.reviewer, m.vacated_owner, m.vacated_reviewer, m.depends_on]);
 
 function msSummary(d, m, required) {
   if (!required && !m.owner && !m.reviewer && !m.depends_on?.length && !m.revision && m.state !== "unassigned") return "";
   const parts = [`m${m.id}`];
-  const status = m.state === "unassigned"
-    ? "needs " + roles.filter(role => m["vacated_" + role]).join(" and ")
-    : stateLabels[m.state];
-  parts.push(`<span class="ms-status ${m.state}">${status}</span>`);
+  if (m.started_by) parts.push(`<span class="ms-status progress">${m.state === "review" ? "review in progress" : "in progress"}</span>`);
+  if (!m.started_by || m.state === "unassigned") {
+    const status = m.state === "unassigned" ? "needs " + roles.filter(role => m["vacated_" + role]).join(" and ") : stateLabels[m.state];
+    parts.push(`<span class="ms-status ${m.state}">${status}</span>`);
+  }
   for (const role of roles) {
     if (m[role]) parts.push(`<span>${role} ${member(d, m[role])}</span>`);
   }
-  if (m.blocked_by?.length) parts.push("waiting for " + msIds(m.blocked_by));
+  if (!m.done && m.blocked_by?.length) parts.push("waiting for " + msIds(m.blocked_by));
   else if (m.depends_on?.length) parts.push("after " + msIds(m.depends_on));
   if (m.revision) parts.push(`<span>rev ${m.revision}</span>`);
   return `<div class="ms-meta">${parts.join("")}</div>`;
@@ -714,15 +718,15 @@ function msSummary(d, m, required) {
 function checkReason(d, m, children) {
   if (d.board.status !== "open") return "board closed";
   if (m.done) {
-    const active = children.filter(x => x.done || ["review", "changes"].includes(x.state));
-    if (active.length) return "reopen or clear dependent milestones first · " + msIds(active.map(x => x.id));
+    const active = children.filter(x => x.done || x.started_by || ["review", "changes"].includes(x.state));
+    if (active.length) return "later work depends on this milestone · " + msIds(active.map(x => x.id));
     return "";
   }
-  if (m.state === "unassigned") return "fill the open roles first";
+  if (m.state === "unassigned") return "missing " + roles.filter(role => m["vacated_" + role]).join(" and ");
   if (m.blocked_by?.length) return "waiting for " + msIds(m.blocked_by);
   if (m.state === "review") return "waiting for review by " + memberName(d, m.reviewer);
   if (m.reviewer) return "requires submission by " + memberName(d, m.owner) + " and independent review";
-  if (m.owner && m.owner !== "user") return "only " + memberName(d, m.owner) + " can mark this done";
+  if (m.owner && m.owner !== "user") return "assigned to " + memberName(d, m.owner);
   return "";
 }
 
@@ -773,7 +777,7 @@ function msHistory(d, m, panel) {
 }
 
 function msError(d, m, panel) {
-  if (m && panel.version !== msVersion(m)) return "this milestone changed. reopen details to use the latest revision.";
+  if (m && panel.version !== m.version) return "this milestone changed. reopen details to use the latest revision.";
   if (panel.editing) {
     if (!m && !drafts().text.trim()) return "enter a milestone above.";
     if ((panel.reviewer || m?.vacated_reviewer) && !panel.owner && !m?.vacated_owner) return "choose an owner for independent review.";
@@ -824,8 +828,10 @@ function milestoneRow(d, m) {
   if (expanded) label = "hide";
   const details = (!m.done && live) || m.revision || m.depends_on?.length;
   const edit = live && !expanded && opensEditor(m);
-  return `<li class="${m.done ? "done" : ""}"><button class="check${m.done ? " on" : ""}" data-ms="${m.id}"${reason || working ? " disabled" : ""}
-      title="${esc(reason || (m.done ? "reopen" : "mark done"))}" aria-pressed="${m.done}" aria-label="${m.done ? "done" : "not done"}: ${esc(m.text)}"></button>
+  const action = m.done ? "reopen" : "mark done";
+  return `<li class="${m.done ? "done" : ""}"><button class="check${m.done ? " on" : ""}" data-ms="${m.id}"${!live || working ? " disabled" : ""}
+      ${live && reason ? 'aria-haspopup="dialog"' : ""} title="${esc(live && reason ? reason + " · override to " + action : reason || action)}"
+      aria-pressed="${m.done}" aria-label="${m.done ? "done" : "not done"}: ${esc(m.text)}"></button>
       <div class="ms-body"><div class="ms-row"><span class="ms-text">${fmt(m.text)}${by}</span>
       ${m.discussion_id || live ? `<a href="#/b/${d.board.id}/task/${m.id}" class="pencil${m.discussion_id ? " has-discussion" : ""}"
         aria-label="discuss milestone m${m.id}" title="discuss this milestone">${bubble}</a>` : ""}${edit ?
@@ -859,9 +865,10 @@ function goalBox(d, agents) {
   const progress = total ? `<span class="bar" role="progressbar" aria-label="milestones done" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${done.length}"><i style="width:${100 - 100 * done.length / total}%"></i></span>
     <small>${done.length} of ${total} done</small>${action ? `<small class="next">${action} for you</small>` : ""}` : "";
   const rows = list => list.map(m => milestoneRow(d, m)).join("");
+  const clear = d.clearable ? `<button class="btn" id="clear-goals" title="review unfinished milestones that aren't in progress"${working ? " disabled" : ""}>clear goals</button>` : "";
   const target = icon('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>', 'target');
   return `<details class="goalbox" id="milestone-list" data-goals${draft.collapsed ? "" : " open"}>
-    <summary class="goal-summary" id="goals-toggle">${target}goals${progress}${chevron}</summary>
+    <summary class="goal-summary" id="goals-toggle">${target}goals${progress}${clear}${chevron}</summary>
     ${head}${actionError && errAt === "goal" ? `<p role="alert" class="err">${esc(actionError)}</p>` : ""}
     <ul class="milestones">${rows(todo)}${live ? milestoneAdder(d) : ""}</ul>
     ${goals}
@@ -1398,13 +1405,14 @@ function trash(ref, label) {
     ${icon('<path d="M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/>')}</button>`;
 }
 
-function deletionSummary({goals, unlink, agents}) {
+function deletionSummary({goals, unlink = [], agents = {}}, clear = false) {
   const items = Object.entries(goals);
-  const impact = [];
+  const impact = clear ? ["completed milestones and work in progress stay."] : [];
   if (cur.milestones.some(m => goals["m" + m.id] && m.revision)) impact.push("review history will be deleted. discussions stay.");
   if (unlink.length) impact.push(`${msIds(unlink)} will stay and no longer depend on the deleted goals.`);
   if (items.some(([ref]) => ref.startsWith("g"))) impact.push("native /goal stays unchanged.");
-  return `<strong>delete ${items.length === 1 ? "this goal" : items.length + " goals"}?</strong><ul class="deletion-list">${items.map(
+  const heading = clear ? `clear ${items.length} milestone${items.length === 1 ? "" : "s"}?` : `delete ${items.length === 1 ? "this goal" : items.length + " goals"}?`;
+  return `<strong>${heading}</strong><ul class="deletion-list">${items.map(
     ([ref, text]) => `<li><small>${esc(ref)}</small><span>${agents[ref] ? member(cur, agents[ref]) + " " : ""}${esc(text)}</span></li>`).join("")}</ul><div class="ms-hint">${impact.join(" ")}</div>`;
 }
 
@@ -1417,25 +1425,52 @@ function afterDeletion(goals) {
 }
 
 function confirmGoalDeletion(ref) {
-  const {board, milestones, agents} = cur, version = routeVersion;
+  const {board, milestones, agents, clearable} = cur;
+  if (ref === "clear") {
+    if (!clearable) return;
+    const ids = new Set(clearable.ids);
+    const goals = Object.fromEntries(milestones.filter(m => ids.has(m.id)).map(m => ["m" + m.id, m.text]));
+    return confirmDeletion({goals, unlink: clearable.unlink}, "milestones/clear", {version: clearable.version}, true);
+  }
   const id = Number(ref.slice(1)), milestone = ref.startsWith("m"), agent = ref.startsWith("g");
   const unlink = milestone ? milestones.filter(m => m.depends_on.includes(id)).map(m => m.id) : [];
   const [owner, person] = agent ? Object.entries(agents).find(([, a]) => a.goal_notice === id) : [];
-  const text = milestone ? milestones.find(m => m.id === id).text : agent ? person.objective : board.goal;
-  const goals = {[ref]: text};
+  const task = milestone && milestones.find(m => m.id === id);
+  const text = milestone ? task.text : agent ? person.objective : board.goal;
+  const plan = {goals: {[ref]: text}, unlink, agents: {[ref]: owner}};
+  if (agent) return confirmDeletion(plan, `agents/${encodeURIComponent(owner)}/goal`, {goal_id: id});
+  if (milestone) return confirmDeletion(plan, `milestones/${id}`, {delete: true, unlink, version: task.version});
+  confirmDeletion(plan, "goal", {goal: "", previous: text});
+}
+
+function confirmDeletion(plan, path, body, clear = false) {
+  confirmGoalAction(clear ? "clear goals" : "delete", deletionSummary(plan, clear), path, body, () => afterDeletion(plan.goals));
+}
+
+function toggleDone(id) {
+  const m = cur.milestones.find(m => m.id === id);
+  const reason = checkReason(cur, m, cur.milestones.filter(x => x.depends_on.includes(id)));
+  const path = `milestones/${id}`, body = {done: !m.done};
+  if (!reason) return goalAct(path, body, () => {});
+  const action = m.done ? "reopen" : "mark done";
+  const note = m.done ? " dependent reviews will need fresh submissions." : m.reviewer ? " this does not approve the review." : "";
+  confirmGoalAction(action, `<strong>${action} anyway?</strong><p>m${id} · ${esc(m.text)}</p>
+    <div class="ms-hint">${esc(reason)}. this will be recorded as your decision.${note}</div>`,
+    path, {...body, override: m.version});
+}
+
+function confirmGoalAction(label, content, path, body, onDone) {
+  const version = routeVersion;
   const dialog = document.createElement("dialog");
-  dialog.className = "delete-goals";
-  dialog.setAttribute("aria-label", "delete goal");
-  dialog.innerHTML = deletionSummary({goals, unlink, agents: {[ref]: owner}}) + `<form method="dialog" class="confirm-actions">
-    <button class="btn" value="cancel" autofocus>cancel</button><button class="btn primary" value="delete">delete</button></form>`;
+  dialog.className = "goal-dialog";
+  dialog.setAttribute("aria-label", label === "delete" ? "delete goal" : label);
+  dialog.innerHTML = content + `<form method="dialog" class="confirm-actions">
+    <button class="btn" value="cancel" autofocus>cancel</button><button class="btn primary" value="confirm">${label}</button></form>`;
   document.body.append(dialog);
   dialog.onclose = () => {
     dialog.remove();
-    if (dialog.returnValue !== "delete" || version !== routeVersion) return;
-    const done = () => { if (version === routeVersion) afterDeletion(goals); };
-    if (agent) goalAct(`agents/${encodeURIComponent(owner)}/goal`, {goal_id: id}, done);
-    else if (milestone) goalAct(`milestones/${id}`, {delete: true, unlink}, done);
-    else goalAct("goal", {goal: "", previous: text}, done);
+    if (dialog.returnValue !== "confirm" || version !== routeVersion) return;
+    goalAct(path, body, () => { if (version === routeVersion) onDone?.(); });
   };
   dialog.showModal();
 }
@@ -1452,7 +1487,7 @@ function toggleMilestone(id, edit = false) {
   if (id == null || (!edit && draft.panel?.id === id)) draft.panel = null;
   else draft.panel = {
     id, owner: m?.owner || "", reviewer: m?.reviewer || "", depends_on: [...(m?.depends_on || [])], note: "",
-    version: m && msVersion(m), editing: edit || !m || opensEditor(m)
+    version: m?.version, editing: edit || !m || opensEditor(m)
   };
   showMain(board(cur));
   if (draft.panel) ($("#ms-note") || (id ? $("#ms-owner") : $("#ms-input")))?.focus();
@@ -1554,12 +1589,13 @@ document.addEventListener("click", e => {
   if (e.target.id === "save-goal") { saveGoal(); return; }
   if (e.target.id === "cancel-goal") { drafts().goal = null; actionError = ""; render(true); return; }
   if (e.target.id === "add-ms") { saveMilestone("add"); return; }
+  if (e.target.id === "clear-goals") { e.preventDefault(); confirmGoalDeletion("clear"); return; }
   if (e.target.hasAttribute("data-ms-details")) { toggleMilestone(Number(e.target.dataset.msDetails)); return; }
   if (e.target.hasAttribute("data-ms-cancel")) { toggleMilestone(null); return; }
   if (e.target.hasAttribute("data-ms-edit")) { toggleMilestone(drafts().panel.id, true); return; }
   if (e.target.dataset.msAction) { saveMilestone(e.target.dataset.msAction); return; }
   const ms = e.target.closest("[data-ms]");
-  if (ms) { goalAct(`milestones/${ms.dataset.ms}`, {done: ms.getAttribute("aria-pressed") === "false"}, () => {}); return; }
+  if (ms) { toggleDone(Number(ms.dataset.ms)); return; }
   const del = e.target.closest("[data-delete-goal]");
   if (del) { confirmGoalDeletion(del.dataset.deleteGoal); return; }
   const x = e.target.closest("[data-end]");

@@ -145,6 +145,100 @@ def test_user_sets_goal_and_milestones_from_the_viewer(served):
     assert e.value.code == 404
 
 
+def test_viewer_override_requires_fresh_confirmation_and_preserves_review_history(served):
+    store, base = served
+    board, _ = store.create_board("release", "reports", "user")
+    owner, reviewer = "codex-1111", "codex-2222"
+    store.set_nickname(board.id, owner, "fig")
+    store.set_nickname(board.id, reviewer, "moss")
+    url = f"{base}/api/boards/{board.id}/milestones"
+    build = send(url, {"text": "Build", "owner": "fig"})["id"]
+    blocked = send(url, {"text": "Publish", "depends_on": [build]})["id"]
+    mid = send(url, {"text": "Check PDF", "owner": "fig", "reviewer": "moss"})["id"]
+    store.submit_milestone(board.id, mid, owner, "Original PDF")
+
+    def row(target):
+        return next(m for m in board_json(base, board.id)["milestones"] if m["id"] == target)
+
+    for target in (build, blocked, mid):
+        with pytest.raises(urllib.error.HTTPError):
+            send(f"{url}/{target}", {"done": True})
+    send(f"{url}/{blocked}", {"done": True, "override": row(blocked)["version"]})
+    assert row(blocked)["done_by"] == "user" and not row(build)["done"]
+
+    previous = row(mid)["version"]
+    store.submit_milestone(board.id, mid, owner, "Updated PDF", revision=1)
+    with pytest.raises(urllib.error.HTTPError):
+        send(f"{url}/{mid}", {"done": True, "override": previous})
+    current = row(mid)
+    assert current["state"] == "review" and current["revision"] == 2
+    send(f"{url}/{mid}", {"done": True, "override": current["version"]})
+    done = row(mid)
+    assert done["done"] and done["done_by"] == "user"
+    latest = done["history"][-1]
+    assert latest["invalidated_at"] and latest["approved"] is None and latest["reviewed_by"] is None
+    with pytest.raises(BoardError, match="stale"):
+        store.review_milestone(board.id, mid, reviewer, True, "Late approval", 2)
+    decisions = [m.content for m in store.all_messages(board.id) if m.author == "user" and m.kind == "decision"]
+    assert sum(f"m{mid}" in text for text in decisions) == 1
+
+    # Reopening a prerequisite cannot revive a review based on a superseded build.
+    send(f"{url}/{build}", {"done": True, "override": row(build)["version"]})
+    child = send(url, {"text": "Validate", "owner": "fig", "reviewer": "moss", "depends_on": [build]})["id"]
+    store.submit_milestone(board.id, child, owner, "Verified original build")
+    send(f"{url}/{build}", {"done": False, "override": row(build)["version"]})
+    assert row(child)["state"] == "blocked" and row(child)["submission"] is None
+    send(f"{url}/{build}", {"done": True, "override": row(build)["version"]})
+    assert row(child)["state"] == "ready" and row(blocked)["done"]
+    with pytest.raises(BoardError, match="stale"):
+        store.review_milestone(board.id, child, reviewer, True, "Too late", 1)
+
+
+def test_viewer_clears_only_previewed_inactive_milestones(served):
+    store, base = served
+    board, _ = store.create_board("release", "reports", "user", goal="Ship reports")
+    lead, owner = "codex-1111", "codex-2222"
+    store.set_nickname(board.id, lead, "fig")
+    store.set_nickname(board.id, owner, "moss")
+    store.set_coordinators(board.id, [lead])
+    store.agent_goal(board.id, lead, owner, "Check exports", None)
+    url = f"{base}/api/boards/{board.id}/milestones"
+    done = send(url, {"text": "Draft"})["id"]
+    send(f"{url}/{done}", {"done": True})
+    build = send(url, {"text": "Build"})["id"]
+    blocked = send(url, {"text": "Publish", "depends_on": [build]})["id"]
+    queued = send(url, {"text": "Update docs", "owner": "moss"})["id"]
+    review = send(url, {"text": "Check chart", "owner": "moss", "reviewer": "fig"})["id"]
+    store.submit_milestone(board.id, review, owner, "Chart checked")
+    active = send(url, {"text": "Check PDF", "owner": "moss", "reviewer": "fig"})["id"]
+    request = store.request_goal_deletion(board.id, lead, [queued])
+    page = board_json(base, board.id)
+    preview = page["clearable"]
+    assert set(preview["ids"]) == {build, blocked, queued, review, active}
+
+    store.set_milestone_progress(board.id, active, owner, True)
+    with pytest.raises(urllib.error.HTTPError):
+        send(f"{url}/{active}", {"delete": True, "version": page["milestones"][-1]["version"]})
+    with pytest.raises(urllib.error.HTTPError):
+        send(url + "/clear", {"version": preview["version"]})
+    current = board_json(base, board.id)
+    assert {m["id"] for m in current["milestones"]} == {done, build, blocked, queued, review, active}
+    assert set(current["clearable"]["ids"]) == {build, blocked, queued, review}
+    send(url + "/clear", {"version": current["clearable"]["version"]})
+    after = board_json(base, board.id)
+    assert {m["id"] for m in after["milestones"]} == {done, active}
+    assert after["clearable"] is None
+    assert store.get_message(request.id).approval_status == "withdrawn"
+    assert after["board"]["goal"] == "Ship reports"
+    assert after["agents"][owner]["objective"] == "Check exports"
+    store.end_session(board.id, lead)
+    assert board_json(base, board.id)["clearable"] is None
+    send(f"{url}/{active}", {"reviewer": "user"})
+    assert board_json(base, board.id)["clearable"] is None
+    store.set_milestone_progress(board.id, active, owner, False)
+    assert board_json(base, board.id)["clearable"]["ids"] == [active]
+
+
 def test_viewer_withdraws_only_the_current_agent_goal(served):
     store, base = served
     board, key = store.create_board("release", "reports", "user", goal="Ship reports")
@@ -259,7 +353,7 @@ def test_huddlers_notify_other_coordinators_once_per_change(served):
             await notices(ash="task()", fig="task()")
             mid = store.milestones(board.id)[0]["id"]
             await call(s, "task", agents["ash"], action="configure", id=mid, owner="moss", reviewer="fig")
-            await notices(moss=f"task(id={mid})", fig="task()")
+            await notices(moss=f'task(action="start", id={mid})', fig="task()")
             await call(s, "task", agents["moss"], action="submit", id=mid, evidence="Built")
             await notices(ash="task()", fig="review requested")
             await call(s, "task", agents["fig"], action="approve", id=mid, revision=1, evidence="Verified")
