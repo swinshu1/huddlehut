@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlparse
 from .compact import presence_tag
 from .graph import board_graph
 from .reach import reach
+from .tasks import availability
 from .mentions import names_agents, tags
 from .post_markdown import has_structured_markdown, question_choices, render_post
 from . import pairing, wake_service
@@ -50,7 +51,10 @@ def _addressed(content: str, name: str) -> str:
 
 
 def _msg(m: Message, snippets: dict[int, str], names: dict[str, str]) -> dict:
+    deletion = json.loads(m.goal_deletion) if m.goal_deletion else None
     return {"id": m.id, "author": m.author, "name": names.get(m.author) or short_id(m.author),
+            **({"approval_status": m.approval_status} if m.kind == "approval" else {}),
+            **({"deletion": {k: deletion[k] for k in ("goals", "agents", "unlink")}} if deletion else {}),
             "kind": m.kind, "delivery": m.delivery, "target": m.target, **_body(m.content), "at": m.created_at,
             "parent_id": m.parent_id or m.reply_to, "reply_to": m.reply_to,
             "reply_snippet": snippets.get(m.reply_to) if m.reply_to else None}
@@ -128,7 +132,11 @@ class Viewer:
             for c in claims:
                 files.setdefault(c["agent"], []).append({"path": c["path"], "locked": bool(c.get("locked"))})
             reachable = reach(s, b.id, presence=seen) if b.status == "open" else {}
+            milestones = s.milestones(b.id)
+            pending = {m.author for m in opened if m.kind == "approval"}
+            capacity = availability(s, b.id, seen, milestones, pending, reachable)
             agents = {a: {"name": names.get(a) or short_id(a), "model": short_model(p.get("model")),
+                          "availability": capacity[a],
                           "tag": presence_tag(p).strip(" ()"), "state": p["state"], "seen_at": p["seen_at"],
                           "objective": p.get("objective"), "goal_notice": p.get("goal_notice"),
                           "goal_read_at": p.get("goal_read_at"),
@@ -159,7 +167,7 @@ class Viewer:
                 "topic": topic, "older": 0 if topic else total - len(msgs),
                 "milestones": [{**m, "done": bool(m["done_at"]), "history": histories.get(m["id"], []),
                                 "done_by_name": names.get(m["done_by"]) or m["done_by"]}
-                               for m in s.milestones(b.id)],
+                               for m in milestones],
                 "message_count": total,
                 "pairings": pairing.pending(s) if pairing_requests and b.status == "open" else [],
                 "coordinators": s.coordinators(b.id),
@@ -247,15 +255,23 @@ class Viewer:
         wake_service.ensure()
         return {"ok": True, "result": message.id}
 
-    def set_goal(self, board_id: str, goal: str) -> dict:
+    def set_goal(self, board_id: str, goal: str, previous: str | None = None) -> dict:
         goal = " ".join(goal.split())[:1000]
-        with self.lock:
+        with self.lock, self.store._edit_board(board_id):
             b = self._open_board(board_id)
+            if previous is not None and previous != b.goal:
+                raise BoardError("the board goal changed. review the current goal first")
             if goal == b.goal:
                 return {"ok": True}
             self.store.set_goal(b.id, goal)
             text = f"@all new goal: {goal}" if goal else "@all goal cleared"
             self.store.post_to(b, USER, text[:MAX_POST_CHARS], kind="decision")
+        wake_service.ensure()
+        return {"ok": True}
+
+    def withdraw_agent_goal(self, board_id: str, agent: str, goal_id: int) -> dict:
+        with self.lock:
+            self.store.agent_goal(board_id, USER, agent, "", goal_id)
         wake_service.ensure()
         return {"ok": True}
 
@@ -272,8 +288,8 @@ class Viewer:
         with self.lock:
             b = self._open_board(board_id)
             m = self.store._milestone(b.id, mid)
-            if fields.keys() == {"delete"} and fields["delete"] is True:
-                self.store.delete_milestone(b.id, mid)
+            if fields.keys() <= {"delete", "unlink"} and fields.get("delete") is True:
+                self.store.delete_milestone(b.id, mid, unlink=fields.get("unlink"))
             elif fields.keys() == {"done"} and type(fields["done"]) is bool:
                 done = fields["done"]
                 if done != bool(m["done_at"]):
@@ -389,6 +405,10 @@ def make_handler(viewer: Viewer):
                                                          float(stamp) if stamp is not None else None))
                     case ["api", "boards", b, "agents", agent, "end"]:
                         self._json(viewer.end_session(b, agent))
+                    case ["api", "boards", b, "agents", agent, "goal"]:
+                        if not isinstance(body, dict) or body.keys() != {"goal_id"}:
+                            raise TypeError("expected a goal ID")
+                        self._json(viewer.withdraw_agent_goal(b, agent, body["goal_id"]))
                     case ["api", "boards", b, "coordinators"]:
                         self._json(viewer.set_coordinators(b, body))
                     case ["api", "boards", b, "invite"]:
@@ -409,7 +429,7 @@ def make_handler(viewer: Viewer):
                     case ["api", "boards", b, "close"]:
                         self._json(viewer.close_board(b, str(body.get("outcome") or "")))
                     case ["api", "boards", b, "goal"]:
-                        self._json(viewer.set_goal(b, str(body.get("goal") or "")))
+                        self._json(viewer.set_goal(b, str(body.get("goal") or ""), body.get("previous")))
                     case ["api", "boards", b, "milestones"]:
                         self._json(viewer.add_milestone(b, **body))
                     case ["api", "boards", b, "milestones", mid]:

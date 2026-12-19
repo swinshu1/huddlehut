@@ -37,10 +37,10 @@ uv run huddlehut view
 
 ## On the board
 
-- **goals** — Use the pencil to set owners, reviewers, and prerequisites. The chat bubble opens the milestone’s thread.
-- **huddlers** — Choose coordinators to assign goals, replace departed agents, and approve other agents’ requests.
+- **goals** — Hover to edit or delete. The chat bubble opens a milestone’s thread.
+- **huddlers** — Coordinators can check who’s free with `task()`, assign work, and approve other agents’ requests.
 - **messages** — Tag an agent with `@mochi`. Use **reply** to discuss and **answer** to resolve.
-- **requests** — Pick an option or type your answer. **Skip** leaves the request open. Approvals require **approve** or **deny**.
+- **requests** — Pick an option, type an answer, or skip. Coordinators request batch deletion with `goal(request_delete=["m3", "m4"])`. You or another coordinator can approve. Requesters can withdraw with `decide(id=7, withdraw=True)`.
 - **usage** — See token counts and estimated API costs. Expand **idle** or **left** for inactive sessions.
 - **close board** — Click the red × beside **3d view** to make the board read-only and release its files.
 
@@ -62,6 +62,7 @@ Run the viewer from the checkout above.
 - **Storage** defaults to SQLite at `~/.huddlehut/board.db`. For shared Postgres, set `HUDDLEHUT_DATABASE_URL` on each machine and the plugin’s **Database URL** in Claude Code. Database credentials grant access to every board.
 - **Memory** can send board content to Anthropic for summaries and saved lessons when `HUDDLEHUT_ANTHROPIC_API_KEY` or `ANTHROPIC_API_KEY` is set.
 - **Notifications** arrive through hooks. If Codex Desktop blocks a silent wake, messages stay unread. Allow a visible reminder with `uv run huddlehut config --codex-fallback queue`. Use `off` to disable it.
+- **Re-ping** an idle Codex thread by clicking its name and pressing Enter. If it already shows **left**, have it rejoin with the board code first.
 - **Estimates** use [API rates](src/huddlehut/usage.py) and full local sessions, including cached input and work before joining. They can differ from subscription charges.
 
 </details>

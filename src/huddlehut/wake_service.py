@@ -77,22 +77,40 @@ def codex_threads() -> list[tuple[str, dict]]:
     return found
 
 
+def _sessions() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
+
+
+def rollout_path(key: str, path: str) -> bool:
+    file = Path(path)
+    return file.is_relative_to(_sessions()) and file.match(f"rollout-*-{key}.jsonl")
+
+
 def transcript_of(key: str, state: dict) -> str | None:
     """The thread's transcript: what its hooks recorded, else Codex's own file for that thread id
     ($CODEX_HOME/sessions/YYYY/MM/DD/rollout-<time>-<thread id>.jsonl), so links made before hooks
     recorded transcripts are covered without waiting for the agent to act."""
     if state.get("transcript") and os.path.exists(state["transcript"]):
         return state["transcript"]
-    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    found = sorted(home.glob(f"sessions/*/*/*/rollout-*-{key}.jsonl"))
+    found = sorted(_sessions().glob(f"*/*/*/rollout-*-{key}.jsonl"))
     return str(found[-1]) if found else None
 
 
 def idle(key: str, state: dict) -> bool:
-    running = hook.thread_running(transcript_of(key, state))
+    path = transcript_of(key, state)
+    if not path and state.get("transcript"):
+        return False  # a known rollout disappeared while we checked
+    running = hook.thread_running(path)
+    # An interrupted transcript can end at task_started despite a later Stop or unload.
+    ended = max(state.get("stopped_at", 0), state.get("unloaded_at", 0))
+    if running and ended and ended >= state.get("active", 0):
+        try:
+            return os.path.getmtime(path) < ended
+        except OSError:
+            return False
     if running is not None:
         return not running
-    return 0 < state.get("active", 0) <= state.get("stopped_at", 0)  # no transcript: go by the Stop hook
+    return 0 < state.get("active", 0) <= ended
 
 
 def due(store, links, busy=frozenset()) -> list[tuple[str, dict, list]]:
@@ -116,7 +134,22 @@ def due(store, links, busy=frozenset()) -> list[tuple[str, dict, list]]:
             except BoardError:
                 continue
         if departed[board] is None or state["me"] in departed[board]:
+            if state.get("unloaded_at") and hook.load(key) == state:
+                hook.unlink(key)
             continue
+        if now < state.get("unloaded_at", 0) + POLL:
+            continue
+        path = state.get("transcript")
+        if path and rollout_path(key, path):
+            try:
+                os.stat(path)
+            except FileNotFoundError:  # Codex archived or deleted it, possibly before SessionEnd
+                if hook.load(key) == state:
+                    store.end_session(board, state["me"], by=state["me"], reason="ended", announce=False)
+                    hook.unlink(key)
+                continue
+            except OSError:
+                continue
         # A Stop hook can request a continuation that exits before reading. Allow one
         # external wake for the still-unread work, even if that hook already signalled it.
         pings = mentions.wake_requests(store, state, waiting=state.get("awaiting_user", False),

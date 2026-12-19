@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 
-from .store import MAX_POST_CHARS, USER, BoardError, Store
+from .store import IDLE_AFTER, MAX_POST_CHARS, USER, BoardError, Store
 
 
 def _state(task: dict) -> str:
@@ -33,6 +34,32 @@ def _action(task: dict | None) -> tuple | None:
         return None
     target = task["reviewer"] if task["state"] == "review" else task["owner"]
     return target, task["state"], task["revision"]
+
+
+def availability(store, board_id, members, tasks, pending, reachable=None):
+    """Only the person with the next step is occupied by a milestone."""
+    from .reach import STUCK_AFTER, reach_of
+
+    assigned = {action[0] for task in tasks if (action := _action(task))}
+    now = time.time()
+    result = {}
+    for agent, p in members.items():
+        if p["state"] == "left":
+            result[agent] = "left"
+        elif now - p["seen_at"] > IDLE_AFTER:
+            result[agent] = "idle"
+        elif p["waiting"] or agent in pending:
+            result[agent] = "waiting"
+        elif p["working"] or p["objective"] or agent in assigned:
+            result[agent] = "busy"
+        else:
+            result[agent] = "free"
+            if now - p["seen_at"] > STUCK_AFTER:
+                info = (reachable.get(agent, {}) if reachable is not None else
+                        reach_of(store, board_id, agent, p, now, presence=members))
+                if info.get("status") == "not responding":
+                    result[agent] = "not responding"
+    return result
 
 
 class Tasks:
@@ -245,20 +272,81 @@ class Tasks:
                 self.vacate(reopening=task)
         return self._updated(mid, by)
 
-    def delete(self, mid):
-        self.get(mid)
-        if self._dependents(mid):
-            raise BoardError("remove dependent milestones or their dependencies first")
-        self._retire(mid)
-        self.store.db.execute("DELETE FROM milestones WHERE id=?", (mid,))
-        self.store.notify_goal_change(self.board_id, USER)
+    def dependents(self, ids):
+        return [mid for mid, task in self.items.items() if mid not in ids and ids.intersection(task["depends_on"])]
+
+    def deletion_plan(self, refs):
+        """Snapshot only selected goals and links that would change, so unrelated work can continue."""
+        if not refs:
+            raise BoardError("choose at least one goal to delete")
+        goals, agents, ids = {}, {}, set()
+        members = {}
+        for value in refs:
+            ref = str(value).strip().lower()
+            if ref == "board":
+                goal = self.store.get_board(self.board_id).goal
+                if not goal:
+                    raise BoardError("no shared goal on this board")
+                goals[ref] = goal
+            elif re.fullmatch(r"g[1-9][0-9]*", ref):
+                if not members:
+                    members = {f"g{p['goal_notice']}": p for p in self.store.presence(self.board_id).values()
+                               if p["goal_notice"]}
+                if ref not in members:
+                    raise BoardError(f"no current agent goal {ref} on this board")
+                p = members[ref]
+                goals[ref] = p["objective"]
+                agents[ref] = p["agent"]
+            elif re.fullmatch(r"m?[1-9][0-9]{0,18}", ref):
+                mid = int(ref.removeprefix("m"))
+                goals[f"m{mid}"] = self.get(mid)["text"]
+                ids.add(mid)
+            else:
+                raise BoardError("use milestone IDs (m7), agent goal IDs (g12), or board")
+        unlink = self.dependents(ids)
+        fields = ("state", "owner", "reviewer", "revision", "depends_on", "done_at")
+        versions = {str(i): [self.items[i][key] for key in fields] for i in ids.union(unlink)}
+        return {"goals": goals, "agents": agents, "unlink": unlink, "versions": versions}
+
+    def apply_deletion(self, plan, by):
+        goals = plan["goals"]
+        if self.deletion_plan(goals) != plan:
+            raise BoardError("goals changed. deny this request and ask for a new one")
+        ids = {int(ref[1:]) for ref in goals if ref.startswith("m")}
+        if ids:
+            self.delete(ids, plan["unlink"], by)
+        for ref, agent in plan["agents"].items():
+            self.store._finish_agent_goal(self.board_id, by, agent, int(ref[1:]), notify=False)
+        if "board" in goals:
+            self.store.set_goal(self.board_id, "")
+            self.store.post_to(self.board_id, by, "@all goal cleared", kind="decision")
+        elif not ids:  # Milestone deletion already sends one coordinator reminder.
+            self.store.notify_goal_change(self.board_id, by, notified=plan["agents"].values())
+
+    def delete(self, ids, unlink, by=USER):
+        """Only drop prerequisite links explicitly shown to the user. Never delete dependents implicitly."""
+        for mid in ids:
+            self.get(mid)
+        if (not isinstance(unlink, list) or any(type(i) is not int for i in unlink)
+                or set(unlink) != set(self.dependents(ids))):
+            raise BoardError("check dependent milestones before deleting")
+        for child in unlink:
+            deps = [d for d in self.get(child)["depends_on"] if d not in ids]
+            self.store.db.execute("UPDATE milestones SET depends_on=? WHERE id=?", (json.dumps(deps), child))
+        for mid in ids:
+            self._retire(mid)
+            self.store.db.execute("DELETE FROM milestones WHERE id=?", (mid,))
+        if unlink:
+            self._updated(None, by)  # Removing a prerequisite can make an assigned task ready.
+        else:
+            self.store.notify_goal_change(self.board_id, by)
 
     def _retire(self, mid):
         if notice_id := self.notices.get(mid):
             self.store.db.execute("UPDATE messages SET delivery='update' WHERE id=? AND board_id=?",
                                   (notice_id, self.board_id))
 
-    def _updated(self, mid, by) -> dict:
+    def _updated(self, mid, by) -> dict | None:
         # Finishing one task can release several others. Notify only newly actionable transitions.
         after = Tasks(self.store, self.board_id)
         notified = set()
@@ -277,4 +365,4 @@ class Tasks:
                 notified.add(target)
             self.store.db.execute("UPDATE milestones SET notice_id=? WHERE id=?", (notice, key))
         self.store.notify_goal_change(self.board_id, by, notified=notified)
-        return after.get(mid)
+        return after.get(mid) if mid is not None else None

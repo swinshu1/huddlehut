@@ -51,6 +51,37 @@ def test_waiter_does_not_wake_an_agent_waiting_on_the_user(env, repo, monkeypatc
 
 
 @pytest.mark.parametrize("client", ["codex", "claude"])
+def test_approval_echo_does_not_outlive_the_decision(env, repo, monkeypatch, capsys, client):
+    store, board, key = env
+    me = "codex-aaaa" if client == "codex" else ME
+    store.set_nickname(board.id, me, "ash")
+    store.set_nickname(board.id, OTHER, "bee")
+    store.set_coordinators(board.id, [OTHER])
+    link(board, monkeypatch, capsys, repo, me=me)
+    request = store.post(key, me, "Should I ship the release?", "approval")
+    echo = f"Waiting for your approval on #{request.id}."
+    viewer = Viewer(store)
+
+    def stop(text):
+        return run("stop", {"session_id": "S1", "last_assistant_message": text}, monkeypatch, capsys, client)
+
+    for text in (echo, "Waiting for your approval."):
+        stop(text)
+        card, = viewer.board(board.id)["waiting"]
+        assert card["id"] == request.id
+    store.decide(board.id, request.id, True, by=OTHER)
+    data = viewer.board(board.id, threads=True)
+    assert not data["waiting"] and data["agents"][me]["availability"] == "free"
+    assert next(m for m in data["stream"] if m["id"] == request.id)["approval_status"] == "approved"
+    assert stop(request.content)["decision"] == "block"  # late Stop, decision is still delivered
+    assert not viewer.board(board.id)["waiting"]
+    follow_up = f"Does approval #{request.id} cover packaging too?"
+    stop(echo + " " + follow_up)
+    question, = viewer.board(board.id)["waiting"]
+    assert question["content"] == follow_up
+
+
+@pytest.mark.parametrize("client", ["codex", "claude"])
 @pytest.mark.parametrize("source", ["session", "question", "mention"])
 def test_viewer_answer_reaches_a_waiting_session_once(env, repo, monkeypatch, capsys, client, source, one_poll):
     store, board, key = env

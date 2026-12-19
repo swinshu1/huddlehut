@@ -1,6 +1,7 @@
 """The wake service signals idle Codex threads for explicit board pings."""
 
 import json
+import os
 import re
 import threading
 import time
@@ -12,7 +13,8 @@ from unittest.mock import Mock
 import pytest
 from websockets.exceptions import ConnectionClosedError
 
-from huddlehut import cli, codex_wake, hook, install, wake_service
+from huddlehut import cli, codex_wake, hook, install, pairing, wake_service
+from huddlehut.viewer import Viewer
 from test_hooks import bash, env, link, run  # noqa: F401  (env is a fixture)
 
 
@@ -199,6 +201,7 @@ def test_a_link_without_a_transcript_is_found_by_thread_id(env, monkeypatch, tmp
     at a path named by its thread id, which is the link's key."""
     store, board, key = env
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setattr(wake_service, "POLL", 0)
     day = tmp_path / "codex" / "sessions" / "2026" / "11" / "17"
     day.mkdir(parents=True)
     tid = "01a1ec8c-8882-73e1-a200-44bb202e5f7e"
@@ -206,10 +209,15 @@ def test_a_link_without_a_transcript_is_found_by_thread_id(env, monkeypatch, tmp
     store.touch(board.id, "codex-af18")
     store.post(key, "user", "@all come back", "note")
     assert wake_service.due(store, wake_service.codex_threads()) == []      # can't tell if it's idle yet
-    t = transcript(day / f"rollout-2026-11-17T18-46-35-{tid}.jsonl", "task_started", "task_complete")
-    assert wake_service.transcript_of(tid, hook.load(tid)) == t
+    path = day / f"rollout-2026-11-17T18-46-35-{tid}.jsonl"
+    transcript(path, "task_started", "task_complete")
+    assert wake_service.transcript_of(tid, hook.load(tid)) == str(path)
+    hook.save(tid, {**hook.load(tid), "active": 1, "stopped_at": 2})
+    hook.session_end({"session_id": tid}, "codex")  # no path in the event or the legacy link
     assert [k for k, _, _ in wake_service.due(store, wake_service.codex_threads())] == [tid]
-    transcript(day / f"rollout-2026-11-17T18-46-35-{tid}.jsonl", "task_complete", "task_started")
+    transcript(path, "task_complete", "task_started")
+    later = time.time() + 1  # deterministically newer than Stop and unload, even on a coarse filesystem
+    os.utime(path, (later, later))
     assert wake_service.due(store, wake_service.codex_threads()) == []      # mid-turn: leave it be
 
 
@@ -292,6 +300,52 @@ def test_a_tick_signals_explicit_pings_without_sending_or_consuming_posts(env, m
     assert wake_service.tick(store, busy, Inline()) == ["C1"]
     assert [post.id for post in store.unread(board.id, "codex-cccc")] == [ping.id]
     assert sum(call["method"] == "turn/start" for call in app_server.calls) == 2
+
+
+@pytest.mark.parametrize("mode,archive_first", [("idle", False), ("owned", False), ("idle", True)])
+def test_reping_after_idle_unload_and_fast_stop(env, app_server, tmp_path, monkeypatch, capsys, mode, archive_first):
+    store, board, _ = env
+    monkeypatch.setattr(wake_service, "ensure", lambda: False)
+    monkeypatch.setattr(wake_service, "POLL", 0)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    app_server.mode = mode
+    install.set_setting("codex_fallback", "queue")
+    client, me = "codex:C1", "codex-cccc"
+    store.identity(client, me)
+    grant = pairing.redeem(store, pairing.invite(store, board.id), client, me, "acorn")
+    store.set_nickname(board.id, me, "acorn")
+    path = tmp_path / "sessions" / "rollout-test-C1.jsonl"
+    path.parent.mkdir()
+    codex_link(board, me, monkeypatch, capsys, transcript_path=transcript(path, "task_started", "task_complete"))
+    event = {"session_id": "C1", "reason": "other"}
+    run("stop", event, monkeypatch, capsys, "codex")
+    run("session-end", event, monkeypatch, capsys, "codex")
+    assert pairing.current(store, client, me) == grant
+    viewer = Viewer(store)
+    for _ in range(2):
+        ping = viewer.post(board.id, "@acorn", delivery="action")
+        assert wake_service.tick(store, set(), Inline()) == ["C1"]
+        assert hook.load("C1")["woken"] == ping["id"]
+        assert wake_service.tick(store, set(), Inline()) == []
+        run("post-tool", bash("C1"), monkeypatch, capsys, "codex")
+        assert not store.unread(board.id, me)
+        run("stop", event, monkeypatch, capsys, "codex")
+    signals = [c["method"] for c in app_server.calls if c["method"] in ("turn/start", "thread/queue/add")]
+    assert signals == ["turn/start" if mode == "idle" else "thread/queue/add"] * 2
+
+    # The archive move can race SessionEnd during a wake. A guard must not merely delay an archived wake.
+    if archive_first:
+        hook.save("C1", {**hook.load("C1"), "waking_until": time.time() + 60})
+        path.rename(tmp_path / "archived.jsonl")
+    run("session-end", event, monkeypatch, capsys, "codex")
+    if not archive_first:
+        path.rename(tmp_path / "archived.jsonl")
+    elif state := hook.load("C1"):
+        hook.save("C1", {**state, "waking_until": 0})
+    viewer.post(board.id, "@acorn")
+    assert wake_service.tick(store, set(), Inline()) == []
+    assert not hook.load("C1") and not pairing.current(store, client, me)
+    assert store.presence(board.id)[me]["state"] == "left"
 
 
 def test_visible_reminder_only_for_an_opted_in_thread_owned_elsewhere(env, app_server):
@@ -391,15 +445,22 @@ def test_service_runs_alone_and_leaves_when_nothing_is_linked(env, monkeypatch):
     assert "stopped: no Codex threads to watch" in (hook.HOME / "wake.log").read_text()
 
 
-def test_session_end_of_a_woken_turn_keeps_the_agent_on_the_board(env, monkeypatch, capsys):
+@pytest.mark.parametrize("fast_stop", [False, True])
+def test_session_end_of_a_woken_turn_keeps_the_agent_on_the_board(env, monkeypatch, capsys, tmp_path, fast_stop):
     store, board, key = env
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     link(board, monkeypatch, capsys, sid="C1", me="codex-cccc")
     store.set_nickname(board.id, "codex-cccc", "acorn")
     state = hook.load("C1")
     hook.save("C1", {**state, "waking_until": time.time() + 60})
     link(board, monkeypatch, capsys, sid="C1", me="codex-cccc")            # the woken turn rejoins first
+    if fast_stop:
+        run("stop", {"session_id": "C1"}, monkeypatch, capsys, client="codex")
     run("session-end", {"session_id": "C1"}, monkeypatch, capsys, client="codex")
     assert hook.load("C1") and store.presence(board.id)["codex-cccc"]["state"] == "active"
+    if fast_stop:
+        store.post(key, "user", "@acorn check again")
+        assert [sid for sid, _, _ in wake_service.due(store, wake_service.codex_threads())] == ["C1"]
 
     hook.save("C1", {**state, "waking_until": time.time() - 1})          # a stale flag doesn't pin it forever
     run("session-end", {"session_id": "C1"}, monkeypatch, capsys, client="codex")

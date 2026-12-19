@@ -144,6 +144,48 @@ def test_user_sets_goal_and_milestones_from_the_viewer(served):
     assert e.value.code == 404
 
 
+def test_viewer_withdraws_only_the_current_agent_goal(served):
+    store, base = served
+    board, key = store.create_board("release", "reports", "user", goal="Ship reports")
+    lead, owner = "codex-1111", "codex-2222"
+    store.set_nickname(board.id, lead, "fig")
+    store.set_nickname(board.id, owner, "moss")
+    store.set_coordinators(board.id, [lead])
+    url = f"{base}/api/boards/{board.id}/agents/{owner}/goal"
+    first = store.agent_goal(board.id, lead, owner, "Check PDF", None)["goal_notice"]
+    store.agent_goal(board.id, owner, "me", None, None)
+    with pytest.raises(BoardError, match="coordinator"):
+        store.agent_goal(board.id, owner, owner, "", first)
+    with pytest.raises(BoardError, match="only withdraw"):
+        store.agent_goal(board.id, "user", lead, "Check CSV", None)
+    with pytest.raises(urllib.error.HTTPError):
+        send(url.replace(owner, "moss"), {"goal_id": first})
+    for invalid in ({"goal_id": first, "objective": "Check CSV"}, {"goal_id": str(first)}, {"goal_id": 2**63}):
+        with pytest.raises(urllib.error.HTTPError):
+            send(url, invalid)
+    assert send(url, {"goal_id": first}) == {"ok": True}
+    data = board_json(base, board.id)
+    assert data["board"]["goal"] == "Ship reports"
+    assert all(data["agents"][owner][field] is None for field in ("objective", "goal_notice", "goal_read_at"))
+    notice, = wake_requests(store, {"board": board.id, "me": owner})
+    assert notice.author == "user" and notice.target == owner and f"agent goal #{first}" in notice.content
+    reminder, = wake_requests(store, {"board": board.id, "me": lead}, after_id=first)
+    assert f"#{first} withdrawn" in reminder.content
+
+    second = store.agent_goal(board.id, lead, owner, "Check CSV", None)["goal_notice"]
+    with pytest.raises(urllib.error.HTTPError):
+        send(url, {"goal_id": first})
+    store.close_board(key, "user")
+    with pytest.raises(urllib.error.HTTPError, match="404"):
+        send(url, {"goal_id": second})
+    store.reopen_board(key, "user")
+    store.end_session(board.id, owner)
+    assert send(url, {"goal_id": second}) == {"ok": True}
+    departed = board_json(base, board.id)["agents"][owner]
+    assert departed["state"] == "left" and departed["goal_notice"] is None
+    assert not wake_requests(store, {"board": board.id, "me": owner}, after_id=notice.id)
+
+
 def test_viewer_coalesces_unread_task_changes_per_coordinator(served):
     store, base = served
     board, _ = store.create_board("release", "parser", "user")

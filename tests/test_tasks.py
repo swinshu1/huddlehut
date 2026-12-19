@@ -314,6 +314,8 @@ def test_graph_validation_and_undo(store, board):
             store.configure_milestone(board, root, USER, depends_on=[target])
     with pytest.raises(BoardError, match="dependent"):
         store.delete_milestone(board, root)
+    with pytest.raises(BoardError, match="dependent"):
+        store.delete_milestone(board, root, unlink=[mid])
     store.set_milestone_done(board, root, USER)
     assert store._milestone(board, end)["blocked_by"] == [mid]
     store.set_milestone_done(board, root, USER, False)

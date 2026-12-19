@@ -8,6 +8,8 @@ import anyio
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from huddlehut.store import Store
+
 CLIENT_VARS = ("HUDDLEHUT_SESSION", "CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
 
 
@@ -68,6 +70,9 @@ def test_claude_and_codex_sessions_share_a_board(db_url):
 
             async def reply_later():
                 await anyio.sleep(1.5)
+                observer = Store(db)
+                members = observer.presence(observer.board_for_key(key).id)
+                assert not next(p["working"] for p in members.values() if p["nickname"] == "mochi")
                 await _call(codex, "post", content=report, kind="result")
 
             async with anyio.create_task_group() as tg:

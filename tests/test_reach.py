@@ -35,6 +35,8 @@ def test_each_agent_is_working_idle_unlinked_or_not_responding(store):
     assert {a: r[a]["status"] for a in r} == {
         "claude-code-aaaa": "working", "codex-bbbb": "idle", "claude-code-cccc": "not responding", "codex-dddd": "unlinked"}
     assert (r["claude-code-cccc"]["waiting"], r["codex-bbbb"]["waiting"]) == (1, 1)
+    _age(store, "presence", "seen_at", "board_id = ? AND agent = ?", (board.id, "claude-code-cccc"), STUCK_AFTER + 90)
+    assert Viewer(store).board(board.id)["agents"]["claude-code-cccc"]["availability"] == "not responding"
 
     store.touch(board.id, "claude-code-cccc", cwd="/work")            # it acted again: answering
     assert reach(store, board.id)["claude-code-cccc"]["status"] == "working"

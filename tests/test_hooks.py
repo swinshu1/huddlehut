@@ -111,6 +111,44 @@ def test_throttled_between_checks(env, monkeypatch, capsys):
     assert run("post-tool", bash(), monkeypatch, capsys)[1] is None
 
 
+@pytest.mark.parametrize("client,me", [("codex", "codex-aaaa"), ("claude", "claude-code-aaaa")])
+def test_working_tracks_tool_turns_and_stop_continuations(env, monkeypatch, capsys, client, me):
+    from huddlehut.store import SERVER_LEVEL
+
+    store, board, key = env
+    store.set_nickname(board.id, me, "ash")
+    link(board, monkeypatch, capsys, me=me)
+    monkeypatch.setattr(hook, "INTERVAL", 100)
+
+    def member():
+        return store.presence(board.id)[me]
+
+    def stop(**fields):
+        return run("stop", {"session_id": "S1", **fields}, monkeypatch, capsys, client)[1]
+
+    assert not member()["working"]
+    store.touch(board.id, me, level=SERVER_LEVEL)  # the MCP tool starts the turn
+    assert member()["working"]
+    run("post-tool", bash(), monkeypatch, capsys, client)
+    seen = member()["seen_at"]
+    assert stop() is None and not member()["working"] and member()["seen_at"] == seen
+    store.set_model(board.id, me, "example")
+    assert not member()["working"]
+
+    run("post-tool", bash(), monkeypatch, capsys, client)  # new turn inside the throttle window
+    assert member()["working"]
+    assert stop(last_assistant_message="Should I publish?") is None
+    assert member()["waiting"] and not member()["working"]
+    store.post(key, "user", "@ash check the release notes", delivery="action")
+    assert stop()["decision"] == "block" and member()["working"]
+    assert stop(stop_hook_active=True) is None and not member()["working"]
+
+    store.touch(board.id, me, level=SERVER_LEVEL)
+    store.end_session(board.id, me)
+    stop(last_assistant_message="Should I publish?")
+    assert member()["state"] == "left" and not member()["working"] and not member()["waiting"]
+
+
 def test_closed_board_unlinks(env, monkeypatch, capsys):
     store, board, key = env
     link(board, monkeypatch, capsys)

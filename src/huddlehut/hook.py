@@ -14,8 +14,7 @@ One entry point for Claude Code and Codex (`--client` picks the output format):
   stop           before the agent ends its turn: if a question, blocker or reply to it is unread, or
                  it has an open promise it hasn't been reminded of, keeps it going once. When it lets
                  a Codex agent stop, marks the thread idle for the wake service (wake_service.py).
-  session-end    marks the agent as left; if it leaves promises unkept, posts a blocker saying so,
-                 so nobody waits forever.
+  session-end    ends departing agents. Codex can also unload a resumable idle thread.
   wait           Claude Code only, as an asyncRewake Stop hook: after the agent goes idle, waits up
                  to HUDDLEHUT_WAIT_SECONDS for something that needs it, then wakes it (exit 2).
 
@@ -395,6 +394,7 @@ def _seen(state: dict, inp: dict, client: str, now: float) -> None:
     """The conversation just did something: when, which client, and its transcript (the wake service
     reads it to tell an idle Codex thread from a busy one)."""
     state["active"] = now
+    state.pop("unloaded_at", None)
     state["client"] = client
     if inp.get("transcript_path"):
         state["transcript"] = inp["transcript_path"]
@@ -427,6 +427,10 @@ def _went_idle(inp: dict, waiting: bool) -> None:
     if not state:
         return
     state |= {"client": "codex", "stopped_at": time.time(), "awaiting_user": waiting}
+    # A headless turn may still send SessionEnd, but its next ping needn't wait.
+    if deadline := state.pop("waking_until", 0):
+        state["headless_until"] = deadline
+    state.pop("retry_after", None)
     if inp.get("cwd"):
         state["cwd"] = inp["cwd"]
     if inp.get("transcript_path"):
@@ -479,7 +483,7 @@ def post_tool(inp: dict, client: str) -> dict | None:
                 state["parent"] = parent  # its parent's hooks end it
             if cwd and not same:
                 info = _git_info(state, cwd)
-                _store().touch(state["board"], state["me"], cwd, info["toplevel"], info["branch"])
+                _store().touch(state["board"], state["me"], cwd, info["toplevel"], info["branch"], tool=True)
         if state:
             _seen(state, inp, client, now)
             save(sid, state)
@@ -508,7 +512,7 @@ def post_tool(inp: dict, client: str) -> dict | None:
     board = store.get_board(state["board"])
     notes = []
     info = _git_info(state, cwd)
-    store.touch(board.id, state["me"], cwd, info.get("toplevel"), info.get("branch"))
+    store.touch(board.id, state["me"], cwd, info.get("toplevel"), info.get("branch"), tool=True)
 
     if fresh and board.status == "open":  # A repeated edit renews an active lock on this path.
         top = (state.get("git") or {}).get("toplevel")
@@ -691,13 +695,14 @@ def stop(inp: dict, client: str) -> dict | None:
     waiting = awaiting_user(last)
     # A board wake can finish quietly while a separate chat question still needs an answer.
     board_turn = state.pop("board_turn", False)
-    if board_turn:
+    if state.pop("checked", 0) or board_turn:  # never throttle the next turn's first tool
         save(sid, state)
     if board_turn and _has_waiting_card(store, state):
         waiting = True
     elif not inp.get("stop_hook_active"):
-        store.set_waiting(state["board"], state["me"], last if waiting else None)
+        waiting = store.set_waiting(state["board"], state["me"], last if waiting else None)
     out = None if inp.get("stop_hook_active") else _continuation(store, sid, state, waiting)
+    store.set_working(state["board"], state["me"], out is not None)
     if out is None and client == "codex":
         _went_idle(inp, waiting)  # Codex can't be rewoken by a hook; the wake service resumes it instead
     return out
@@ -744,8 +749,21 @@ def session_end(inp: dict, client: str) -> dict | None:
     sid = inp.get("session_id") or ""
     end_subagents(sid, everyone=True)  # they don't outlive the session that spawned them
     state = load(sid)
-    if not state or state.get("waking_until", 0) > time.time():
-        return None  # not on a board, or a headless wake turn ended: the agent's own thread lives on
+    if not state:
+        return None
+    if client == "codex" and not state.get("parent"):
+        from . import wake_service
+
+        # Idle unload and archive both send SessionEnd before Codex moves the rollout.
+        # Keep the pairing until the worker can check whether this thread is still resumable.
+        path = inp.get("transcript_path") or state.get("transcript") or wake_service.transcript_of(sid, state)
+        if path and wake_service.rollout_path(sid, path):
+            state.update(transcript=path, unloaded_at=time.time())
+            save(sid, state)
+            wake_service.ensure()
+            return None
+        if not path and max(state.get("waking_until", 0), state.get("headless_until", 0)) > time.time():
+            return None  # a headless wake turn ended without a recorded transcript
     _leave(sid, state, "ended")
     return None
 

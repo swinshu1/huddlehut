@@ -136,10 +136,15 @@ def wake(sid: str, state: dict, pings: list, still_due: Callable[[], bool]) -> N
     # A hook may have refreshed or removed this link while the daemon was responding.
     current = hook.load(sid)
     if current.get("board") == state["board"] and current.get("me") == state["me"]:
-        current["waking_until"] = time.time() + GUARD if sent else 0
-        current["retry_after"] = 0 if sent else time.time() + GUARD
+        # A short turn can already have finished while the daemon was replying.
+        stopped = current.get("stopped_at", 0) > state.get("stopped_at", 0)
+        current["waking_until"] = time.time() + GUARD if sent and not stopped else 0
+        current["retry_after"] = 0 if sent or stopped else time.time() + GUARD
         if sent:
             current["woken"] = pings[-1].id
-            hook.new_notice(current, pings)
+            if stopped:
+                current["headless_until"] = time.time() + GUARD
+            else:
+                hook.new_notice(current, pings)
         hook.save(sid, current)
     log(sid, result)

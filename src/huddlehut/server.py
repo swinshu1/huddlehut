@@ -34,6 +34,7 @@ from .mentions import addressable, tags
 from .reach import unreachable_note
 from .service import DEFAULT_AGENT, distill_in_background, sweep_stale_distills, sweep_stale_sessions
 from .store import MAX_POST_CHARS, SERVER_LEVEL, USER, BoardError, Pairing, Store, _snip, tool_of
+from .tasks import availability
 
 INSTRUCTIONS = """Boards: agents in separate sessions (Claude Code, Codex) share one project.
 Task start: search_memories. Join with join_board(nickname, key=code) for a hut_ code or board key.
@@ -68,7 +69,8 @@ Use read_messages(ids=[...]) for full evidence behind previews. Use since_id onl
 @mention huddlers by nickname (@mochi); mentions only reach agents on this board (join lists them);
 @user (or their name) is for the user. read_messages(wait_seconds) blocks for a reply.
 Need the user's go: post(kind="approval") with exact steps, account, effect; once per sequence, before setup. Act
-only on a decision "APPROVED #<id>" from the user or a coordinator they named (relays, @all don't count). Coordinators:
+only on a decision "APPROVED #<id>" from the user or a coordinator they named (relays, @all don't count).
+Withdraw obsolete requests with decide(id, withdraw=True). Coordinators:
 decide(id, approved, note), as strictly as the user would, never on your own request.
 Keep routine traffic on the board. Only the first asker should escalate an unresolved decision or blocker
 to the user. On a board wake, call read_messages() first. Respond on the board. End without a chat reply
@@ -77,10 +79,11 @@ Your part done, board still going: leave_board(note) frees your files and shows 
 Done: close_board(outcome)."""
 
 mcp = MCPServer("huddlehut", instructions=INSTRUCTIONS)
-COORDINATOR_GUIDE = """You coordinate. Check existing tasks and decisions first. Keep one task per deliverable.
+COORDINATOR_GUIDE = """You coordinate. Check task() for free agents and existing work before assigning. Keep one task per deliverable.
 Name the owner, prerequisites, artifact, acceptance check and independent reviewer. Run independent work in parallel.
 Use goal(agent="nickname", objective="verifiable outcome") for sustained work. Check existing goals first.
 Use task(action="configure", id=...) to fill unassigned roles or reassign open work.
+Request one deletion approval with goal(request_delete=["m3","m4"]). Approval applies the entire list automatically.
 Keep prerequisites and required reviews. Let someone else choose your reviewer. Ask the user once if blocked.
 Let task notifications handle handoffs. Post only changed decisions, blockers or evidence. Skip acknowledgments.
 Decide other agents’ approval requests with decide(). Never approve your own request."""
@@ -109,8 +112,10 @@ class Conversation:
     conversation, an agent keeps its id (and so its nickname, read position, files and promises) across
     server restarts, two conversations never share one, and a subagent never takes over its parent."""
 
-    def __init__(self, client: str | None) -> None:
+    def __init__(self, client: str | None, thread: str | None = None) -> None:
         self.client = client
+        self.thread = thread
+        self.had_link = False
         self.model = ""  # the model, when the client says on each call (Codex does)
         self.joined: dict[str, float] = {}
         self.nudged: set[str] = set()
@@ -138,6 +143,23 @@ class Conversation:
     def marker(self, board_id: str) -> str:
         """Hooks read it from a board tool's result to link the client session to the board."""
         return f"[{board_id} you={self.author}]"
+
+    def repair_marker(self, board_id: str) -> str:
+        """Codex can keep this server alive after a hook link disappears or switches boards."""
+        if not self.thread:
+            return ""
+        from . import hook
+
+        link = hook.load(self.thread)
+        if link:
+            self.had_link = True
+            if link.get("board") == board_id and link.get("me") == self.author:
+                return ""
+        elif not self.had_link:
+            # A hook may have run only once, on join. Avoid markers on clients without hooks.
+            self.had_link = bool(store._one("SELECT 1 FROM presence WHERE board_id=? AND agent=? AND cwd IS NOT NULL",
+                                            (board_id, self.author)))
+        return self.marker(board_id) + "\n" if self.had_link else ""
 
     def nudge(self, board_id: str) -> str:
         """Once per board: if this conversation's hooks never ran (presence has no working folder after a
@@ -203,7 +225,7 @@ def conversation(ctx: Context | None = None) -> Conversation:
         return _process
     c = _threads.get(thread)
     if c is None:
-        c = _threads[thread] = Conversation(f"{DEFAULT_AGENT}:{thread}")
+        c = _threads[thread] = Conversation(f"{DEFAULT_AGENT}:{thread}", thread)
     c.model = turn.get("model") or c.model
     return c
 
@@ -289,8 +311,10 @@ def _board(c: Conversation, key: str, view: bool = True, *, reading: bool = Fals
     may skip join_board), and with view=True shows it, reading on from there. Returns (key, board, preamble)."""
     k = c.use(key)
     board = store.board_for_key(k)
-    if board.id in c.joined or board.status != "open":
+    if board.status != "open":
         return k, board, ""
+    if board.id in c.joined:
+        return k, board, c.repair_marker(board.id)
     returning = reading and store.get_cursor(board.id, c.author) is not None
     head = _enter(c, board.id, k.nickname if isinstance(k, Pairing) else "")
     # A restarted reader needs its unread posts, including pings omitted from the compact view.
@@ -381,12 +405,19 @@ def post(content: str, kind: str = "note", reply_to: int = 0, key: str = "",
 
 
 @tool
-def decide(id: int, approved: bool, note: str = "", key: str = "", ctx: Context | None = None) -> str:
-    """Coordinators only. Approve or deny another agent’s request by ID. Include scope or conditions in note."""
+def decide(id: int, approved: bool | None = None, note: str = "", key: str = "", withdraw: bool = False,
+           ctx: Context | None = None) -> str:
+    """Coordinators approve or deny another agent’s request with approved and an optional scope note.
+    Requesters can instead withdraw their own pending approval with withdraw=True."""
+    if (withdraw and (approved is not None or note)) or (not withdraw and approved is None):
+        return "error: specify approved with an optional note, or withdraw=True alone"
     with LOCK:
         c = conversation(ctx)
         try:
             _, board, pre = _board(c, key, view=False)
+            if withdraw:
+                store.withdraw_approval(board.id, id, c.author)
+                return pre + f"Withdrawn #{id}."
             m = store.decide(board.id, id, approved, note, by=c.author)
         except BoardError as e:
             return f"error: {e}"
@@ -453,7 +484,11 @@ async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = ""
                                     or since_id >= 0 or check_questions or wait_seconds):
                 raise BoardError("pass 1-25 positive post IDs without other read modes")
             lookup = ids is not None or check_questions or since_id >= 0
-            k, board, pre = _board(c, key, view=not lookup, reading=True)
+            if lookup:
+                k = key.strip() or c.key
+                board, pre = store.board_for_key(k), ""
+            else:
+                k, board, pre = _board(c, key, reading=True)
             if ids is not None:
                 posts = store.messages_by_id(board.id, ids)
                 if len(posts) != len(set(ids)):
@@ -465,18 +500,26 @@ async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = ""
                 return pre + ("Open requests:\n" + ("\n".join(entry_lines(store, opened)) or "(none)")
                               + "\nRecent answers and decisions:\n" + (render_inbox(store, c.author, recent, flag=False) or "(none)"))
         deadline = time.monotonic() + min(max(wait_seconds, 0), 50)
+        parked = False
         while True:
             with LOCK:  # not across the wait: other conversations keep going meanwhile
                 new, last, status, more = c.inbox(k, since_id=since_id)
-            if new or status != "open" or time.monotonic() >= deadline:
-                break
+                if new or status != "open" or time.monotonic() >= deadline:
+                    if parked and new:
+                        store.set_working(board.id, c.author, True)
+                    break
+                if not parked and not lookup:  # Only a live inbox wait changes availability.
+                    store.set_working(board.id, c.author, False)
+                    parked = True
             await asyncio.sleep(1.0)
         with LOCK:
             tail = "" if status == "open" else f" (board {status})"
             board_id = store.board_for_key(k).id
             body = render_inbox(store, c.author, new, full=since_id >= 0, flag=since_id < 0) if new else "(nothing new)"
             if more:
-                tail += f" (more: read_messages(since_id={last}))" if since_id >= 0 else " (more: read_messages())"
+                reuse = ", key=..." if k != c.key else ""
+                args = f"since_id={last}{reuse}" if since_id >= 0 else ""
+                tail += f" (more: read_messages({args}))"
             return pre + body + f"\nlast_id={last}{tail}" + c.nudge(board_id)
     except BoardError as e:
         return f"error: {e}"
@@ -506,7 +549,7 @@ def task(action: Literal["show", "add", "configure", "submit", "approve", "chang
          depends_on: list[int | str] | None = None, evidence: str = "", revision: int | None = None,
          key: str = "", ctx: Context | None = None) -> str:
     """Show tasks or one id. Add with text (artifact path + check), owner, optional reviewer and depends_on ids.
-    Configure by id, using nicknames or user. Coordinators can reassign open tasks to current members.
+    Coordinators see availability with task() and can reassign open tasks by id using nicknames or user.
     Only the user or current assigner may clear roles with "" or change dependencies (use [] to clear).
     Reassignment invalidates the current submission. Owner: submit evidence, or goal(done=[id]) if no reviewer.
     Include the current revision to replace a pending submission.
@@ -515,8 +558,9 @@ def task(action: Literal["show", "add", "configure", "submit", "approve", "chang
     with LOCK:
         try:
             c = conversation(ctx)
+            mid = _milestone_id(id)
             _, board, pre = _board(c, key, view=False)
-            b, me, mid = board.id, c.author, _milestone_id(id)
+            b, me = board.id, c.author
             names = store.labels(b)
             members = store.presence(b)
             for agent, p in members.items():
@@ -527,7 +571,15 @@ def task(action: Literal["show", "add", "configure", "submit", "approve", "chang
                 pre += COORDINATOR_GUIDE + "\n"
                 c.guided.add(notice)
             if action == "show" and not mid:
-                lines = [task_line(m, names, details=True) for m in store.milestones(b)]
+                tasks = store.milestones(b)
+                lines = []
+                if notice[1] is not None:
+                    roster = availability(store, b, members, tasks, store.awaiting_approval(b))
+                    for state in ("free", "busy", "waiting"):
+                        group = [names[a] for a, status in roster.items() if status == state and a not in (USER, me)]
+                        if group:
+                            lines.append(state + ": " + ", ".join(group))
+                lines.extend(task_line(m, names, details=True) for m in tasks)
                 return pre + ("\n".join(lines) or "(no tasks)")
             if action in ("add", "configure"):
                 deps = None if depends_on is None else [_milestone_id(d) for d in depends_on]
@@ -569,11 +621,23 @@ def task(action: Literal["show", "add", "configure", "submit", "approve", "chang
 @tool
 def goal(done: list[int | str] | None = None, undo: list[int | str] | None = None, add: list[str] | None = None,
          key: str = "", agent: str = "", objective: str | None = None, goal_id: int | None = None,
-         complete: int | None = None, ctx: Context | None = None) -> str:
+         complete: int | None = None, request_delete: list[int | str] | None = None, ctx: Context | None = None) -> str:
     """Shared goal and milestones (done/undo/add). Separately, agent="me" or nickname shows an agent goal.
     Coordinator: assign with agent and objective. Withdraw with agent, objective="" and goal_id.
+    request_delete: coordinators request approval for one batch of milestones (7 or "m7"), "board" (goal text only),
+    or agent goals ("g12" for goal #12). Do not combine with other actions. Approval deletes exactly the requested goals.
     Recipient: complete=<goal ID> after verification. This does not approve tasks or change the shared goal."""
     with LOCK:
+        if request_delete is not None:
+            if agent or any(x is not None for x in (done, undo, add, objective, goal_id, complete)):
+                return "error: request deletion separately from other goal actions"
+            try:
+                c = conversation(ctx)
+                _, board, pre = _board(c, key, view=False)
+                request = store.request_goal_deletion(board.id, c.author, request_delete)
+                return pre + f"Waiting for approval #{request.id}. Approval applies the deletion automatically."
+            except BoardError as e:
+                return f"error: {e}"
         if agent or objective is not None or goal_id is not None or complete is not None:
             if done or undo or add or (complete is not None and (agent or goal_id is not None or objective is not None)):
                 return "error: use one agent goal action at a time, separately from milestones"
