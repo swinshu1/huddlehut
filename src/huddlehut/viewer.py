@@ -101,8 +101,7 @@ class Viewer:
             stats = self.store.board_stats(time.time() - IDLE_AFTER)
         return sorted(stats.values(), key=lambda b: (b["status"] != "open", -b["last_at"]))
 
-    def board(self, board_id: str, limit: int = 500, *, pairing_requests: bool = False,
-              threads=False, thread=None, task=None, before=0) -> dict:
+    def board(self, board_id: str, limit: int = 500, *, threads=False, thread=None, task=None, before=0) -> dict:
         """One stream (newest last; the page reverses it) plus what's waiting on the user."""
         with self.lock:
             s = self.store
@@ -137,7 +136,8 @@ class Viewer:
             capacity = availability(s, b.id, seen, milestones, pending, reachable)
             agents = {a: {"name": names.get(a) or short_id(a), "model": short_model(p.get("model")),
                           "availability": capacity[a],
-                          "tag": presence_tag(p).strip(" ()"), "state": p["state"], "seen_at": p["seen_at"],
+                          "tag": "" if b.status == "open" and capacity[a] == "free" else presence_tag(p).strip(" ()"),
+                          "state": p["state"], "seen_at": p["seen_at"],
                           "objective": p.get("objective"), "goal_notice": p.get("goal_notice"),
                           "goal_read_at": p.get("goal_read_at"),
                           "files": files.get(a, []), "reach": reachable.get(a)} for a, p in seen.items()}
@@ -169,7 +169,6 @@ class Viewer:
                                 "done_by_name": names.get(m["done_by"]) or m["done_by"]}
                                for m in milestones],
                 "message_count": total,
-                "pairings": pairing.pending(s) if pairing_requests and b.status == "open" else [],
                 "coordinators": s.coordinators(b.id),
                 "lessons": len(s.list_memories(board_id=b.id)),
             }
@@ -177,13 +176,6 @@ class Viewer:
     def invite(self, board_id: str) -> dict:
         with self.lock:
             return {"code": pairing.invite(self.store, board_id)}
-
-    def pair(self, board_id: str, code: str) -> dict:
-        if not isinstance(code, str):
-            raise TypeError("expected a matching label")
-        with self.lock:
-            pairing.approve(self.store, board_id, code)
-        return {"ok": True}
 
     def rename_board(self, board_id: str, name: str) -> dict:
         with self.lock:
@@ -200,8 +192,8 @@ class Viewer:
 
     def post(self, board_id: str, content: str, reply_to: int | None = None, delivery: str = "auto", *,
              thread=None, task=None) -> dict:
-        """The user says something on the board. It's for everyone (posted as @all, which wakes every agent)
-        unless it @-names agents, and then it's for them. A bare ping asks them to look at the board.
+        """Untagged board posts go to @all. Free agents need an individual mention.
+        A bare ping asks the named agents to look at the board.
         With reply_to, it answers that post: addressed to its author, and the ask stops waiting on the user."""
         if not content.strip():
             raise BoardError("say something first")
@@ -263,9 +255,7 @@ class Viewer:
                 raise BoardError("the board goal changed. review the current goal first")
             if goal == b.goal:
                 return {"ok": True}
-            self.store.set_goal(b.id, goal)
-            text = f"@all new goal: {goal}" if goal else "@all goal cleared"
-            self.store.post_to(b, USER, text[:MAX_POST_CHARS], kind="decision")
+            self.store.set_goal(b.id, goal, by=USER)
         wake_service.ensure()
         return {"ok": True}
 
@@ -413,8 +403,6 @@ def make_handler(viewer: Viewer):
                         self._json(viewer.set_coordinators(b, body))
                     case ["api", "boards", b, "invite"]:
                         self._json(viewer.invite(b))
-                    case ["api", "boards", b, "pair"]:
-                        self._json(viewer.pair(b, body["code"]))
                     case ["api", "boards", b, "decide"] if isinstance(body.get("approved"), bool):
                         self._json(viewer.decide(b, int(body["id"]), body["approved"], str(body.get("note") or "")))
                     case ["api", "boards", b, "post"]:
@@ -467,8 +455,7 @@ def make_handler(viewer: Viewer):
                     self._json({"sessions": board_usage(board.id, members)})
                 elif url.path.startswith("/api/boards/"):
                     params = {k: int(q[k]) for k in ("thread", "task", "before") if k in q}
-                    data = viewer.board(url.path.rsplit("/", 1)[-1], pairing_requests=q.get("pair") == "1",
-                                        threads=q.get("threads") == "1", **params)
+                    data = viewer.board(url.path.rsplit("/", 1)[-1], threads=q.get("threads") == "1", **params)
                     body = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode()
                     tag = '"' + hashlib.sha256(body).hexdigest() + '"'
                     unchanged = self.headers.get("If-None-Match") == tag

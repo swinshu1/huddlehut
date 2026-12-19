@@ -6,7 +6,7 @@ import json
 import re
 import time
 
-from .store import IDLE_AFTER, MAX_POST_CHARS, USER, BoardError, Store
+from .store import IDLE_AFTER, MAX_POST_CHARS, SESSION_TIMEOUT, USER, BoardError, Store
 
 
 def _state(task: dict) -> str:
@@ -42,11 +42,12 @@ def availability(store, board_id, members, tasks, pending, reachable=None):
 
     assigned = {action[0] for task in tasks if (action := _action(task))}
     now = time.time()
-    result = {}
+    result, routing = {}, {}
     for agent, p in members.items():
+        age = now - p["seen_at"]
         if p["state"] == "left":
             result[agent] = "left"
-        elif now - p["seen_at"] > IDLE_AFTER:
+        elif age > SESSION_TIMEOUT or (age > IDLE_AFTER and not p["cwd"]):
             result[agent] = "idle"
         elif p["waiting"] or agent in pending:
             result[agent] = "waiting"
@@ -54,11 +55,13 @@ def availability(store, board_id, members, tasks, pending, reachable=None):
             result[agent] = "busy"
         else:
             result[agent] = "free"
-            if now - p["seen_at"] > STUCK_AFTER:
+            if age > STUCK_AFTER:
                 info = (reachable.get(agent, {}) if reachable is not None else
-                        reach_of(store, board_id, agent, p, now, presence=members))
+                        reach_of(store, board_id, agent, p, now, presence=members, routing=routing))
                 if info.get("status") == "not responding":
                     result[agent] = "not responding"
+                elif age > IDLE_AFTER and info.get("waiting"):
+                    result[agent] = "idle"  # already pinged, no response yet
     return result
 
 
@@ -73,6 +76,7 @@ class Tasks:
             " WHERE m.board_id=? ORDER BY m.position, m.id", (board_id,))
         self.items = {r["id"]: dict(r) for r in rows}
         self.notices = {}
+        self.assignment_starts = {}
         for mid, task in self.items.items():
             self.notices[mid] = task.pop("notice_id")
             # Keep the old SQL assignments as guards for clients that treat NULL as open to anyone.
@@ -82,6 +86,10 @@ class Tasks:
             task["depends_on"] = json.loads(task["depends_on"])
             task["blocked_by"] = [d for d in task["depends_on"] if self.get(d)["done_at"] is None]
             task["state"] = _state(task)
+            start = task.pop("self_assigned_after") or self.notices[mid] or 0
+            if action := _action(task):
+                agent = action[0]
+                self.assignment_starts[agent] = min(start, self.assignment_starts.get(agent, start))
 
     def get(self, mid: int) -> dict:
         if type(mid) is not int or mid not in self.items:
@@ -318,8 +326,7 @@ class Tasks:
         for ref, agent in plan["agents"].items():
             self.store._finish_agent_goal(self.board_id, by, agent, int(ref[1:]), notify=False)
         if "board" in goals:
-            self.store.set_goal(self.board_id, "")
-            self.store.post_to(self.board_id, by, "@all goal cleared", kind="decision")
+            self.store.set_goal(self.board_id, "", by=by)
         elif not ids:  # Milestone deletion already sends one coordinator reminder.
             self.store.notify_goal_change(self.board_id, by, notified=plan["agents"].values())
 
@@ -363,6 +370,9 @@ class Tasks:
                                          "note", delivery="action", target=target)
                 notice = msg.id
                 notified.add(target)
-            self.store.db.execute("UPDATE milestones SET notice_id=? WHERE id=?", (notice, key))
+            # Self-assignments have no notification. Keep the same boundary for old broadcasts.
+            cutoff = self.store.max_message_id(self.board_id) if action and not notice else None
+            self.store.db.execute("UPDATE milestones SET notice_id=?, self_assigned_after=? WHERE id=?",
+                                  (notice, cutoff, key))
         self.store.notify_goal_change(self.board_id, by, notified=notified)
         return after.get(mid) if mid is not None else None

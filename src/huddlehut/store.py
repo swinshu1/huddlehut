@@ -18,7 +18,7 @@ import re
 import secrets
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
@@ -93,7 +93,8 @@ TICKET_TTL = 3600  # how long a wake ticket stays good
 # 10: vacant assignments, shared coordinator notices and task discussions.
 # 11: coordinator availability and approval requests for goal deletion.
 # 12: requesters can withdraw obsolete approvals.
-SERVER_LEVEL = 12
+# 13: local board selection and directed agent inboxes.
+SERVER_LEVEL = 13
 SESSION_TIMEOUT = float(os.environ.get("HUDDLEHUT_SESSION_TIMEOUT_DAYS", "3")) * 86400  # then it's ended
 
 CUTE_NAMES = ("mochi", "pebble", "sprout", "biscuit", "dumpling", "noodle", "pickle", "waffle", "acorn", "button",
@@ -226,6 +227,7 @@ _OLD_REPLY_INDEX = ("CREATE INDEX IF NOT EXISTS messages_unthreaded ON messages(
 _AGENT_COLS = ("coordinator_notice BIGINT", "objective TEXT", "goal_notice BIGINT", "goal_read_at DOUBLE PRECISION",
                "working INTEGER NOT NULL DEFAULT 0")
 _TASK_COLS = ("owner TEXT", "reviewer TEXT", "configured_by TEXT", "depends_on TEXT NOT NULL DEFAULT '[]'", "discussion_id BIGINT",
+              "self_assigned_after BIGINT",
               "revision INTEGER NOT NULL DEFAULT 0", "notice_id BIGINT", "vacated_owner TEXT", "vacated_reviewer TEXT")
 _REVIEWS = """CREATE TABLE IF NOT EXISTS milestone_reviews (
     milestone_id BIGINT NOT NULL REFERENCES milestones(id) ON DELETE CASCADE, revision INTEGER NOT NULL,
@@ -470,11 +472,15 @@ class _Postgres:
         self._psycopg = psycopg
         self.url = url
         self._connect()
-        # Several sessions may start at once; serialize schema creation with an advisory lock.
+
+    @contextmanager
+    def initialize(self):
+        # Another opener's ALTER TABLE can deadlock with data upgrades even if every column exists.
         with self.conn.transaction():
             self.conn.execute("SELECT pg_advisory_xact_lock(7362516)")
             for ddl in POSTGRES_SCHEMA:
                 self.conn.execute(ddl)
+            yield
 
     def _connect(self) -> None:
         from psycopg.rows import dict_row
@@ -606,10 +612,11 @@ class Store:
         self.url = str(url) if url else database_url()
         self.path = self.url  # older name; threads pass this to open their own connection
         self.db = _Postgres(self.url) if is_postgres(self.url) else _Sqlite(self.url)
-        self._upgrade_coordinators()
-        self._upgrade_approvals()
-        self._upgrade_vacancies()
-        self._upgrade_threads()
+        with self.db.initialize() if self.db.kind == "postgres" else nullcontext():
+            self._upgrade_coordinators()
+            self._upgrade_approvals()
+            self._upgrade_vacancies()
+            self._upgrade_threads()
 
     def _upgrade_threads(self):
         if not self._one(f"SELECT 1 FROM messages WHERE {_OLD_REPLY} LIMIT 1"):
@@ -853,8 +860,7 @@ class Store:
             content = content.strip()
         if len(content) > MAX_POST_CHARS:
             raise BoardError(
-                f"{len(content)} chars, max {MAX_POST_CHARS}. Every agent rereads posts: "
-                "write caveman, point to files instead of pasting."
+                f"{len(content)} chars, max {MAX_POST_CHARS}. Summarize and point to files instead of pasting."
             )
         row = self._one(
             "INSERT INTO messages (board_id, author, kind, content, created_at, reply_to, delivery, target, thread_id, parent_id)"
@@ -990,17 +996,14 @@ class Store:
         return [_message(row) for row in reversed(rows)]
 
     def handoff_messages(self, board_id: str, reader: str) -> list[Message]:
-        """Keep decisions, user guidance and replies available after a long run of routine updates."""
-        found = {}
-        for condition, args in (("m.author=?", (USER,)), ("m.kind='decision'", ()),
-                                ("EXISTS (SELECT 1 FROM messages q WHERE q.id=m.reply_to AND q.author=?)", (reader,))):
-            rows = self._all(
-                "SELECT m.* FROM messages m WHERE m.board_id=? AND m.delivery<>'fyi'"
-                " AND (m.target IS NULL OR (m.target=? AND m.delivery='action'))"
-                f" AND {condition} ORDER BY m.id DESC LIMIT 3", (board_id, reader, *args))
-            for row in rows:
-                found[row["id"]] = _message(row)
-        return sorted(found.values(), key=lambda m: m.id, reverse=True)
+        """Retain direct answers and approval scope when the agent resumes."""
+        rows = self._all(
+            "SELECT m.* FROM messages m JOIN messages q ON q.id=m.reply_to AND q.board_id=m.board_id"
+            " WHERE m.board_id=? AND q.author=? AND m.delivery<>'fyi'"
+            " AND ((m.kind='answer' AND q.kind IN ('question','blocker')) OR (m.kind='decision' AND q.kind='approval'))"
+            " AND (m.target IS NULL OR (m.target=? AND m.delivery='action')) ORDER BY m.id DESC LIMIT 3",
+            (board_id, reader, reader))
+        return [_message(row) for row in rows]
 
     def request_statuses(self, board_id: str, ids: set[int]) -> dict:
         """Look up only requests in an inbox batch and those its answers refer to."""
@@ -1112,12 +1115,13 @@ class Store:
         )
         return [_message(r) for r in rows]
 
-    def snippets(self, ids: set[int], width: int = 70) -> dict[int, str]:
+    def snippets(self, ids: set[int], width: int = 70, *, author: str | None = None) -> dict[int, str]:
         """Short excerpts of replied-to messages, so a reply reads on its own."""
         if not ids:
             return {}
         q = ",".join("?" * len(ids))
-        rows = self._all(f"SELECT id, content FROM messages WHERE id IN ({q})", list(ids))
+        sql = f"SELECT id, content FROM messages WHERE id IN ({q})"
+        rows = self._all(sql + " AND author=?", [*ids, author]) if author else self._all(sql, list(ids))
         return {r["id"]: (r["content"][:width] + "…" if len(r["content"]) > width else r["content"]) for r in rows}
 
     def read(self, key: str, since_id: int = 0, limit: int = 200) -> tuple[Board, list[Message]]:
@@ -1247,6 +1251,10 @@ class Store:
                 "UPDATE claims SET toplevel=? WHERE board_id=? AND agent=? AND toplevel=''"
                 " AND NOT EXISTS (SELECT 1 FROM claims scoped WHERE scoped.board_id=claims.board_id"
                 " AND scoped.path=claims.path AND scoped.toplevel=?)", (toplevel, board_id, agent, toplevel))
+
+    def detach_hooks(self, board_id: str, agent: str) -> None:
+        """A session can receive wakes on only one board. Keep its old assignments intact."""
+        self.db.execute("UPDATE presence SET cwd=NULL, working=0 WHERE board_id=? AND agent=?", (board_id, agent))
 
     def set_working(self, board_id: str, agent: str, working: bool) -> None:
         """A Stop can change turn state without renewing presence or file locks."""
@@ -1820,8 +1828,16 @@ class Store:
         with self._edit_tasks(board_id) as tasks:
             tasks.delete({mid}, [] if unlink is None else unlink)
 
-    def set_goal(self, board_id: str, goal: str) -> Board:
-        self.db.execute("UPDATE boards SET goal=? WHERE id=?", (" ".join(goal.split())[:1000], board_id))
+    def set_goal(self, board_id: str, goal: str, *, by: str | None = None) -> Board:
+        goal = " ".join(goal.split())[:MAX_POST_CHARS]
+        self.db.execute("UPDATE boards SET goal=? WHERE id=?", (goal, board_id))
+        if by:
+            # Coordinating a goal change is directed work even without a personal assignment.
+            names = self.nicknames(board_id)
+            leads = ["@" + (names.get(a) or short_id(a)) for a in self.coordinators(board_id) if a != by]
+            audience = " ".join(["@all", *leads])
+            text = f"new goal: {goal}" if goal else "goal cleared"
+            self.post_to(board_id, by, f"{audience} {text}"[:MAX_POST_CHARS], kind="decision", delivery="action")
         return self.get_board(board_id)
 
     # ---- viewer -------------------------------------------------------------

@@ -68,11 +68,12 @@ def test_agents_check_off_milestones_with_the_goal_tool(db_url, tmp_path):
             ids = [int(i) for i in re.findall(r"m(\d+)", out)]
             assert out == f"goal: ship v1\nProgress 0/2, todo: m{ids[0]} lexer spans; m{ids[1]} parser tests"
 
-            # "m7" and 7 both work; finishing posts a result everyone sees
+            # "m7" and 7 both work. Completion stays in board history.
             out = await _call(codex, "goal", done=[f"m{ids[0]}"])
             assert out == f"goal: ship v1\nProgress 1/2, todo: m{ids[1]} parser tests"
-            news = await _call(claude, "read_messages")
-            assert "acorn/result: milestone done: lexer spans" in news
+            assert "nothing new" in await _call(claude, "read_messages")
+            history = await _call(claude, "read_messages", since_id=0)
+            assert "acorn/result: milestone done: lexer spans" in history
 
             assert (await _call(codex, "goal", done=[999])).startswith("error: no milestone 999")
             assert (await _call(codex, "goal", done=["lexer"])).startswith("error: milestone id 'lexer'?")
@@ -213,8 +214,8 @@ def test_viewer_coalesces_unread_task_changes_per_coordinator(served):
     assert tags(post["content"]) == {"ash", "fig"} and "task()" in first.content
     assert not pending(owner)
 
-    # One lead gets the priority notice ahead of the backlog, the other has not read it yet.
-    assert C.take_inbox(reader, board.id, migrated, 1, 4000) == ([other], True)
+    # The other lead has not read this notice. Unaddressed milestone posts are not a backlog.
+    assert C.take_inbox(reader, board.id, migrated, 1, 4000) == ([other], False)
     send(f"{tasks}/{ship}", {"delete": True})
     assert pending(lead) == [first]
     fresh, = pending(migrated)
@@ -227,8 +228,9 @@ def test_viewer_coalesces_unread_task_changes_per_coordinator(served):
     assert tags(done.content) == {"ash"} and not pending(migrated)
     C.take_inbox(reader, board.id, lead, 10, 4000)
     send(url + "/goal", {"goal": "Ship the parser"})
-    broadcast, = pending(lead)
-    assert "@all" in broadcast.content and pending(migrated) == pending(owner) == [broadcast]
+    notice, = pending(lead)
+    assert "Ship the parser" in notice.content
+    assert not pending(migrated) and not pending(owner)
 
 
 def test_huddlers_notify_other_coordinators_once_per_change(served):
@@ -287,8 +289,10 @@ def test_a_result_reminds_the_agent_of_open_milestones(db_url):
         async with stdio_client(_params(db_url, "codex")) as (r, w), ClientSession(r, w) as s:
             await s.initialize()
             created = await _call(s, "create_board", name="b", project="p", goal="ship v1", nickname="acorn")
-            out = await _call(s, "goal", add=["phase 0", "eval run"])
+            out = await _call(s, "goal", add=["phase 0", "eval run", "unassigned"])
             ids = [int(i) for i in re.findall(r"m(\d+)", out)]
+            for mid in ids[:2]:
+                await _call(s, "task", action="configure", id=mid, owner="acorn")
             note = await _call(s, "post", content="phase 0 built, tests pass", kind="result")
             chat = await _call(s, "post", content="starting the eval", kind="status")
             await _call(s, "goal", done=[ids[0]])

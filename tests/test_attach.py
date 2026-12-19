@@ -37,7 +37,7 @@ def test_posting_without_joining_names_links_and_shows_the_board(db_url, tmp_pat
     assert board_id == board.id
     nick = store.nicknames(board.id)[me]
     assert f"You're {nick} here (you didn't pick a nickname; you got this one)." in first
-    assert "ship the parser" in first and "lexer done" in first          # it sees the board, once
+    assert "ship the parser" in first and "lexer done" not in first
     assert re.search(r"\nok #\d+$", first)
     assert re.fullmatch(r"ok #\d+", again)                               # already on it: just the result
 
@@ -75,6 +75,7 @@ def test_restarted_session_that_skips_join_keeps_its_name(db_url):
     assert MARKER.search(back).group(2) == MARKER.search(joined).group(2)
     assert "You're pebble here." in back and "seeds rebuilt?" in back
     assert back.count("@pebble review the original parser") == 1 and "lexer done" not in back
+    assert "Update " not in back
     assert back.endswith("last_id=" + str(store.max_message_id(board.id)))
 
 

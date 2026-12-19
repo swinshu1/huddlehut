@@ -188,7 +188,10 @@ def test_due_picks_idle_codex_threads_whose_agent_is_needed(env, tmp_path, monke
     store.get_board.assert_called_once_with(board.id)
     store.presence.assert_called_once_with(board.id)
 
-    store.post(key, "user", "@all rebase on main", "note")
+    store.post(key, "user", "@all rebase on main", delivery="action")
+    assert not wake_service.due(store, threads)
+    recipients = " ".join("@" + state["me"] for state in links.values())
+    store.post(key, "claude-code-aaaa", f"{recipients} rebase on main")
     assert sorted(k for k, _, _ in wake_service.due(store, wake_service.codex_threads())) == ["idle", "older", "stopped"]
     store.mark_left(board.id, "codex-0006")
     assert sorted(k for k, _, _ in wake_service.due(store, threads)) == ["idle", "older"]
@@ -207,7 +210,7 @@ def test_a_link_without_a_transcript_is_found_by_thread_id(env, monkeypatch, tmp
     tid = "01a1ec8c-8882-73e1-a200-44bb202e5f7e"
     hook.save(tid, {"board": board.id, "me": "codex-af18"})                # an old link: no client, transcript
     store.touch(board.id, "codex-af18")
-    store.post(key, "user", "@all come back", "note")
+    store.post(key, "user", "@af18 come back", "note")
     assert wake_service.due(store, wake_service.codex_threads()) == []      # can't tell if it's idle yet
     path = day / f"rollout-2026-11-17T18-46-35-{tid}.jsonl"
     transcript(path, "task_started", "task_complete")
@@ -239,9 +242,9 @@ def test_poll_skips_passive_posts_and_retired_assignments_without_consuming_upda
     scanned = []
     needs = wake_service.mentions.needs
 
-    def capture(store, board_id, me, msgs):
+    def capture(store, board_id, me, msgs, **kwargs):
         scanned.extend(msgs)
-        return needs(store, board_id, me, msgs)
+        return needs(store, board_id, me, msgs, **kwargs)
 
     monkeypatch.setattr(wake_service.mentions, "needs", capture)
     assert not wake_service.due(store, links) and not scanned
@@ -266,13 +269,13 @@ def test_a_tick_signals_explicit_pings_without_sending_or_consuming_posts(env, m
         store.post(key, "claude-code-aaaa", "Fixtures are missing", "blocker"),
         store.post(key, "claude-code-aaaa", "@acorn finished the lexer", "status"),
         store.post(key, "claude-code-aaaa", "See example `@acorn`", "question"),
+        store.post(key, "user", "@everyone verify seed checks", "note"),
     ]
     busy = set()
     assert wake_service.tick(store, busy, Inline()) == [] and not app_server.connections
     posts.extend([
         store.post(key, "claude-code-aaaa", "acorn: are the seeds rebuilt?", "question"),
         store.post(key, "claude-code-aaaa", "Updated fixtures", "status"),
-        store.post(key, "user", "@everyone verify seed checks", "note"),
     ])
     assert wake_service.tick(store, busy, Inline()) == ["C1"] and busy == set()
 
@@ -293,7 +296,9 @@ def test_a_tick_signals_explicit_pings_without_sending_or_consuming_posts(env, m
     assert wake_service.tick(store, busy, Inline()) == [] and app_server.calls == calls
     _, out, _ = run("post-tool", bash("C1"), monkeypatch, capsys, client="codex")
     context = out["hookSpecificOutput"]["additionalContext"]
-    assert all(post.content in context for post in posts)
+    assert [post.content for post in posts if post.content in context] == [
+        "@acorn finished the lexer", "acorn: are the seeds rebuilt?",
+    ]
     assert store.unread(board.id, "codex-cccc") == []
 
     ping = store.post(key, "claude-code-aaaa", "Review ready", delivery="action", target="codex-cccc")

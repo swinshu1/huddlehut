@@ -232,7 +232,7 @@ button.check:not(:disabled):hover { box-shadow: inset 0 0 0 1.5px var(--fg); }
 .ms-choices { max-height: 9em; overflow: auto; }
 .ms-choices label { display: flex; align-items: flex-start; gap: 6px; padding: 2px 0; }
 .ms-choices input { margin: 4px 0 0; accent-color: var(--fg); }
-.ms-panel .confirm-actions, .pair-panel .confirm-actions { flex-wrap: wrap; align-items: center; }
+.ms-panel .confirm-actions { flex-wrap: wrap; align-items: center; }
 .ms-panel .ms-hint { margin-top: 6px; }
 .ms-history { border-inline-start: 2px solid var(--line); padding-left: 10px; margin: 8px 0; }
 .ms-history p { white-space: pre-wrap; }
@@ -315,9 +315,15 @@ section h2 { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-bo
 .composer + .err { margin-left: 14px !important; }
 .roster .sub { font-size: 12px; color: var(--muted); }
 .availability { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: color-mix(in srgb, var(--fg) 68%, var(--bg)); }
-.availability[role="img"] { align-self: center; color: light-dark(#ac680b, #efb659); }
+.availability[role="img"] { position: relative; align-self: center; color: light-dark(#ac680b, #efb659); }
+.availability[role="img"]:is(:hover, :focus-visible)::after {
+  content: attr(aria-label); position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%);
+  background: var(--fg); color: var(--bg); border-radius: 7px; padding: 3px 7px; z-index: 1; pointer-events: none;
+}
 .availability[data-state="free"] { color: light-dark(#17835d, #5dcba0); }
-.availability svg { width: 15px; height: 15px; stroke-width: 2.2; }
+.availability svg { width: 15px; height: 15px; stroke-width: 2.4; }
+@keyframes spin { to { transform: rotate(1turn); } }
+.availability[data-state="busy"] svg { animation: spin 2s linear infinite; }
 .availability[data-state="waiting"]::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #9481dc; }
 .roster .reach { font-size: 12px; color: var(--attn); margin-left: 4px; cursor: help; }
 .roster .reach.old { display: grid; place-items: center; margin: 0; cursor: pointer; align-self: center; width: 18px; height: 20px; }
@@ -865,8 +871,8 @@ function goalBox(d, agents) {
   </details>`;
 }
 
-const deliveryModes = {auto: "wake everyone or just the people you @mention.", fyi: "board only. nobody gets a notification.",
-  update: "deliver when agents are next active.", action: "include @name or @all to wake the recipients now."};
+const deliveryModes = {auto: "tag an agent directly. untagged posts skip free agents.", fyi: "board only. nobody gets a notification.",
+  update: "deliver to tagged agents when next active.", action: "use @name to wake a free agent. @all skips free agents."};
 function composer() {
   const {say, delivery} = messageDraft();
   const modes = Object.keys(deliveryModes).map(key => `<option value="${key}"${key === delivery ? " selected" : ""}>${key}</option>`).join("");
@@ -921,28 +927,17 @@ async function copyGoal(button) {
   setTimeout(() => { button.textContent = "copy /goal"; }, 2000);
 }
 
-function pairingPanel(d, err, busy) {
-  if (pending?.type !== "pair" || d.board.status !== "open") return "";
-  return `<div class="confirm pair-panel" role="group" aria-label="pair requests">
-    <p>match the session’s label to add it to <strong>${esc(d.board.name)}</strong>. labels expire in two minutes.</p>
-    ${pending.paired ? `<p role="status">matched ${esc(pending.paired)}. retry <code>join_board</code> in that session.</p>` : ""}
-    <div class="confirm-actions">${d.pairings.map(p =>
-      `<button class="btn" data-pair="${esc(p.code)}"${busy}>add ${esc(p.nickname)} · ${esc(p.tool)} · <code>${esc(p.code)}</code></button>`
-    ).join("") || (pending.paired ? "" : '<span class="dim">waiting for a session…</span>')}
-    <button class="edit" id="cancel">close</button></div>${err}</div>`;
-}
-
 function icon(paths, cls = "") {
   return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">${paths}</svg>`;
 }
 const chevron = icon('<path d="m6 9 6 6 6-6"/>', "chevron");
 const availabilityIcons = {
-  free: {symbol: "✓", svg: icon('<circle cx="12" cy="12" r="9.5"/><path d="m7.8 12 2.8 2.8 5.6-5.6"/>')},
-  busy: {symbol: "◷", svg: icon('<circle cx="12" cy="12" r="9.5"/><path d="M12 6.5V12l3.5 2"/>')},
+  free: {symbol: "●", svg: icon('<circle cx="12" cy="12" r="6.8" fill="currentColor" stroke="none"/>')},
+  busy: {symbol: "◌", svg: icon('<circle cx="12" cy="12" r="8" opacity=".22"/><path d="M12 4a8 8 0 1 1-8 8"/>')},
 };
 function availabilityIcon(state) {
   const mark = availabilityIcons[state];
-  const label = mark ? ` role="img" aria-label="${esc(state)}" title="${esc(state)}"` : "";
+  const label = mark ? ` role="img" aria-label="${esc(state)}" tabindex="0" title=""` : "";
   return `<span class="availability" data-state="${esc(state)}"${label}>${mark?.svg || esc(state)}</span>`;
 }
 const bubble = icon('<path d="M21 11a9 8 0 0 1-9 8 10 10 0 0 1-4-.8L3 20l1.6-4.7A7.4 7.4 0 0 1 3 11a9 8 0 0 1 18 0Z"/>');
@@ -1177,7 +1172,7 @@ function board(d) {
   const close = b.status === "open" && !pending ? `<button id="close-board" aria-label="close board" title="close board">${icon('<path d="m5 5 14 14M19 5 5 19" stroke-width="2.5"/>')}</button>` : "";
   const view3d = `<a class="view3d" href="/3d#${esc(b.id)}"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><ellipse cx="8" cy="8" rx="6.5" ry="2.6" transform="rotate(-25 8 8)"/><circle cx="8" cy="8" r="2.2" fill="currentColor" stroke="none"/></svg>3d view</a>`;
   const anyLive = agents.some(([, a]) => a.state !== "left");
-  const pingAll = b.status === "open" && anyLive ? `<button class="btn" id="ping-all" data-ping="all" title="ask everyone to check this board">
+  const pingAll = b.status === "open" && anyLive ? `<button class="btn" id="ping-all" data-ping="all" title="ping assigned agents. tag a free agent by name.">
     ${icon('<path d="M18 8a6 6 0 0 0-12 0c0 6-3 6-3 9h18c0-3-3-3-3-9M10 21h4"/>')}ping all</button>` : "";
   const toggleAway = away ? `<button class="btn" id="toggle-away" aria-expanded="${showAway}" aria-controls="roster">${showAway ? "hide" : "show"} inactive</button>` : "";
   const err = actionError && errAt === "panel" ? `<p class="err">${esc(actionError)}</p>` : "";
@@ -1199,15 +1194,14 @@ function board(d) {
       aria-label="${copiedHere ? "copied" : "copy board code"}" title="${copiedHere ? "copied" : "copy board code for one agent"}"${busy}>
       ${copiedHere ? icon('<path d="m5 12 4 4 10-10"/>') :
         icon('<rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5a2 2 0 0 0-2-2H6a3 3 0 0 0-3 3v7a2 2 0 0 0 2 2"/>')}</button>` : "";
-  const requests = d.pairings.length && !pending ? ' · <button id="pair-requests">pair requests</button>' : "";
   return `<header class="board-head"><div>
     <div class="board-heading"><h1 class="title">${esc(b.name)}</h1>${rename}${copy}</div>
-    <div class="meta">${esc(b.project)} · ${b.status === "open" ? "open" : "closed"} since ${day(b.status === "open" ? b.created_at : b.closed_at || b.created_at)}${requests}</div>
+    <div class="meta">${esc(b.project)} · ${b.status === "open" ? "open" : "closed"} since ${day(b.status === "open" ? b.created_at : b.closed_at || b.created_at)}</div>
     </div>
     <div class="board-actions">
       <button id="toggle-usage" aria-expanded="false" aria-controls="usage">${icon('<path d="M4 20V12m8 8V4m8 16V8" stroke-width="3"/>')}usage</button>${view3d}${close}
     </div></header>
-    ${renamePanel}${pairingPanel(d, err, busy)}
+    ${renamePanel}
     ${actionError && errAt === "invite" ? `<div class="err" role="alert">${esc(actionError)}</div>` : ""}
     <div id="usage" role="region" aria-labelledby="toggle-usage" hidden></div>
     ${goalBox(d, agents)}${outcome}${closePanel}
@@ -1256,7 +1250,7 @@ async function render(force = false) {
     nextBoards = await get("/api/boards");
     if (r.view === "board") {
       const topic = r.topic ? `&${r.topic}=${r.id}&before=${r.before || 0}` : "";
-      data = await get(`/api/boards/${r.board}?pair=1&threads=1${topic}`, !force && cur?.etag);
+      data = await get(`/api/boards/${r.board}?threads=1${topic}`, !force && cur?.etag);
     }
     if (r.view === "memory") data = await get(`/api/memory?q=${encodeURIComponent(r.q)}`);
   } catch (e) {
@@ -1518,13 +1512,6 @@ document.addEventListener("click", e => {
     return;
   }
   if (e.target.id === "copy-board-code") { copyBoardCode(); return; }
-  if (e.target.id === "pair-requests") { ask({type: "pair"}); return; }
-  const code = e.target.closest("[data-pair]")?.dataset.pair;
-  if (code && pending?.type === "pair") {
-    const panel = pending;
-    act(`/api/boards/${cur.board.id}/pair`, {code}, () => { panel.paired = code; });
-    return;
-  }
   if (e.target.id === "rename-board") { editBoardName(); return; }
   if (e.target.id === "cancel-rename") { cancelRename(); return; }
   if (e.target.id === "close-board") { ask({type: "close"}); return; }

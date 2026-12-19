@@ -4,7 +4,7 @@ Message kinds have lifecycles (see store.MESSAGE_KINDS), so the board summarizes
   Now    newest `status` per agent (older statuses are superseded)
   Open   questions/blockers nobody has replied to
   Log    decisions, results, dead ends, answers; only the newest few notes
-Agents get a role-specific handoff on busy boards. The CLI can additionally fold older
+Agents get a role-specific handoff. The CLI can additionally fold older
 entries into a shared background summary using a model.
 """
 
@@ -42,12 +42,12 @@ def render_entries(store: Store, msgs: list[Message], shown_ids: set[int] | None
 
 
 def entry_lines(store: Store, msgs: list[Message], shown_ids: set[int] | None = None, *,
-                reply_context: bool = True) -> list[str]:
+                reply_context: bool = True, reader: str | None = None) -> list[str]:
     if not msgs:
         return []
     shown_ids = shown_ids or {m.id for m in msgs}
     targets = {m.reply_to for m in msgs if m.reply_to and m.reply_to not in shown_ids}
-    snips = store.snippets(targets) if reply_context else {}
+    snips = store.snippets(targets, author=reader) if reply_context else {}
     # Rendering a page only needs nicknames. Looking up all board labels scans the entire message log.
     names = store.nicknames(msgs[0].board_id)
     if any(m.author == USER for m in msgs):
@@ -56,21 +56,15 @@ def entry_lines(store: Store, msgs: list[Message], shown_ids: set[int] | None = 
     return [fmt_message(m, snips.get(m.reply_to, ""), names.get(m.author) or short_id(m.author)) for m in msgs]
 
 
-def render_inbox(store: Store, reader: str, msgs: list[Message], *, flag: bool = True, full: bool = False) -> str:
-    """Same delivery policy for post results, reads and automatic hooks. Keep evidence intact in storage."""
-    from dataclasses import replace
-    from .mentions import needs, preview_ids
+def render_inbox(store: Store, reader: str, msgs: list[Message], *, flag: bool = True) -> str:
+    """Keep addressed evidence intact and distinguish requests from passive mentions."""
+    from .mentions import needs
 
     if not msgs:
         return ""
     actions = {m.id for m in needs(store, msgs[0].board_id, reader, msgs)} if flag else set()
-    previews = set() if full else preview_ids(store, reader, msgs) - actions
-    shown = [replace(m, content="[preview] " + " ".join(m.content.split())[:80] + "…")
-             if m.id in previews else m for m in msgs]
-    lines = [("@you " if m.id in actions else "") + entry for m, entry in zip(shown, entry_lines(store, shown))]
-    if previews:
-        lines.append(f"Full posts: read_messages(ids=[{min(previews)}]) or pass several IDs.")
-    return "\n".join(lines)
+    lines = entry_lines(store, msgs, reader=reader)
+    return "\n".join(("@you " if m.id in actions else "") + line for m, line in zip(msgs, lines))
 
 
 def take_inbox(store: Store, board_id: str, reader: str, limit: int, chars: int) -> tuple[list[Message], bool]:
@@ -86,7 +80,17 @@ def take_inbox(store: Store, board_id: str, reader: str, limit: int, chars: int)
                 return batch[:i]
         return batch[:limit]
 
-    pending = store.unread(board_id, reader, limit=limit + 1, active_only=True)
+    # Scan past unrelated posts once. An empty filtered page must not hide an assignment.
+    pending, through, routing = [], 0, {}
+    window = max(100, limit + 1)
+    while len(pending) <= limit:
+        rows = store.unread(board_id, reader, limit=window, active_only=True, after_id=through)
+        if not rows:
+            break
+        through = rows[-1].id
+        pending.extend(needs(store, board_id, reader, rows, routing=routing, inbox=True))
+        if len(rows) < window:
+            break
     batch = page(pending)
     more = len(batch) < len(pending)
     if more:
@@ -96,8 +100,8 @@ def take_inbox(store: Store, board_id: str, reader: str, limit: int, chars: int)
             batch = page(sorted(urgent, key=lambda m: m.author != USER))
             store.record_wake_delivery(board_id, reader, [m.id for m in batch])
             return batch, True
-    if batch:
-        store.set_cursor(board_id, reader, batch[-1].id)
+    if through:
+        store.set_cursor(board_id, reader, batch[-1].id if more else through)
     return batch, more
 
 
@@ -259,39 +263,27 @@ def _focused_tasks(tasks, reader, seen, names, leads):
     return "\n".join(lines)
 
 
-def _handoff(store, board_id, reader, parts, tasks, seen, names, opened, recent, leads):
+def _handoff(store, board_id, reader, parts, tasks, seen, names, opened, leads):
     """A bounded index into the board. Never advance a returning reader's inbox from a preview."""
     from .mentions import needs
 
-    members = [a for a, p in seen.items() if p["state"] == "active"]
-    members.sort(key=lambda a: -seen[a]["seen_at"])
-    if members:
-        extra = f" (+{len(members) - 10} others)" if len(members) > 10 else ""
-        parts.append("Huddlers: " + ", ".join(names[a] for a in members[:10]) + extra)
     if focus := _focused_tasks(tasks, reader, seen, names, leads):
         parts.append(focus)
-    if store.unread(board_id, reader, limit=1, active_only=True):
-        urgent = needs(store, board_id, reader, store.unread(board_id, reader, limit=None, wake_only=True))
+    unread = store.unread(board_id, reader, limit=None, wake_only=True)
+    if urgent := needs(store, board_id, reader, unread, presence=seen):
         ids = ", ".join(f"#{m.id}" for m in urgent[:8])
-        parts.append("Unread: call read_messages()" + (f" for requests including {ids}" if ids else ""))
+        parts.append(f"Unread: call read_messages() for requests including {ids}")
 
-    requests = needs(store, board_id, reader, opened)[::-1]
+    requests = needs(store, board_id, reader, opened, presence=seen)[::-1]
     requests += [m for m in reversed(opened) if m.author == reader]
-    if len(opened) > len(requests):
-        parts.append(f"{len(opened)} open items. Check read_messages(check_questions=True) before asking.")
     guidance = store.handoff_messages(board_id, reader)
     # Include the precise scope of an approval, even if it predates the most recent update window.
     parents = store.messages_by_id(board_id, [m.reply_to for m in guidance if m.reply_to])
     scopes = {m.id: m for m in parents if m.kind == "approval"}
-    reviewing = {t["owner"] for t in tasks if t["reviewer"] == reader and t["state"] == "review"}
-    evidence = [m for m in reversed(recent) if m.kind in ("result", "deadend") and m.delivery != "fyi"
-                and m.author not in reviewing and m.target in (None, reader)][:2]
     # Preserve whole decisions and scopes. Overflow links to the exact post instead of truncating it.
-    user = [m for m in guidance if m.author == USER]
-    priority = {m.id: m for m in user[:1] + guidance[:1] + requests + guidance + evidence}
     remaining = HANDOFF_CHARS - sum(map(len, parts)) - 240
     omitted = []
-    messages = list(priority.values())
+    messages = guidance + requests
     for m, line in zip(messages, entry_lines(store, messages, reply_context=False)):
         scope = scopes.get(m.reply_to)
         if scope:
@@ -303,7 +295,6 @@ def _handoff(store, board_id, reader, parts, tasks, seen, names, opened, recent,
             omitted.extend([scope.id, m.id] if scope else [m.id])
     if omitted:
         parts.append(f"{len(omitted)} omitted. Check full posts before acting: read_messages(ids={omitted[:8]})")
-    parts.append("Use read_messages(ids=[...]) to verify scope and files() for shared paths.")
 
 
 def render_view(store: Store, board: Board, *, reader: str | None = None) -> tuple[str, int]:
@@ -326,12 +317,15 @@ def render_view(store: Store, board: Board, *, reader: str | None = None) -> tup
         parts.append(personal_goal(seen[reader]))
     tasks = store.milestones(board.id)
     if reader:
-        recent, total = store.recent_messages(board.id, MAX_LOG)
-        chars = _log_chars(recent) + sum(len(t["text"]) + 60 for t in tasks if t["state"] != "done")
-        if total > MAX_LOG or chars > HANDOFF_CHARS:
-            _handoff(store, board.id, reader, parts, tasks, seen, names, open_items, recent, leads)
-            parts.append(f"last_id={last_id}")
-            return "\n".join(parts), last_id
+        members = sorted((a for a, p in seen.items() if p["state"] == "active"), key=lambda a: -seen[a]["seen_at"])
+        if members:
+            extra = f" (+{len(members) - 10} others)" if len(members) > 10 else ""
+            parts.append("Huddlers: " + ", ".join(map(label, members[:10])) + extra)
+        if inventory := render_files(store, board.id):
+            parts.append(inventory if len(inventory) <= 600 else "Use files() for shared paths.")
+        _handoff(store, board.id, reader, parts, tasks, seen, names, open_items, leads)
+        parts.append(f"last_id={last_id}")
+        return "\n".join(parts), last_id
 
     statuses = store.current_statuses(board.id)
     log = store.log_after(board.id, board.summary_through)
@@ -381,16 +375,6 @@ def render_view(store: Store, board: Board, *, reader: str | None = None) -> tup
         if unsummarized:
             bits.append(f"{unsummarized} older log entries not yet summarized")
         parts.append(f"({'; '.join(bits)}; read_messages(since_id={board.summary_through}) shows all)")
-    if reader:
-        # A preview can hide old notes and superseded statuses. Stop at the first unseen post.
-        visible = {m.id for items in (statuses, open_items, log) for m in items}
-        through = None
-        for msg in store.unread(board.id, reader, limit=len(visible) + 1, active_only=True):
-            if msg.id > last_id or msg.id not in visible:
-                break
-            through = msg.id
-        if through is not None:
-            store.set_cursor(board.id, reader, through)
     parts.append(f"last_id={last_id}")
     return "\n".join(parts), last_id
 
