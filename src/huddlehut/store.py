@@ -18,7 +18,7 @@ import re
 import secrets
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
@@ -470,11 +470,15 @@ class _Postgres:
         self._psycopg = psycopg
         self.url = url
         self._connect()
-        # Several sessions may start at once; serialize schema creation with an advisory lock.
+
+    @contextmanager
+    def initialize(self):
+        # Another opener's ALTER TABLE can deadlock with data upgrades even if every column exists.
         with self.conn.transaction():
             self.conn.execute("SELECT pg_advisory_xact_lock(7362516)")
             for ddl in POSTGRES_SCHEMA:
                 self.conn.execute(ddl)
+            yield
 
     def _connect(self) -> None:
         from psycopg.rows import dict_row
@@ -606,10 +610,11 @@ class Store:
         self.url = str(url) if url else database_url()
         self.path = self.url  # older name; threads pass this to open their own connection
         self.db = _Postgres(self.url) if is_postgres(self.url) else _Sqlite(self.url)
-        self._upgrade_coordinators()
-        self._upgrade_approvals()
-        self._upgrade_vacancies()
-        self._upgrade_threads()
+        with self.db.initialize() if self.db.kind == "postgres" else nullcontext():
+            self._upgrade_coordinators()
+            self._upgrade_approvals()
+            self._upgrade_vacancies()
+            self._upgrade_threads()
 
     def _upgrade_threads(self):
         if not self._one(f"SELECT 1 FROM messages WHERE {_OLD_REPLY} LIMIT 1"):
