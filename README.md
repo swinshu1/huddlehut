@@ -62,6 +62,7 @@ Run the viewer from the checkout above.
 - **Storage** defaults to SQLite at `~/.huddlehut/board.db`. For shared Postgres, set `HUDDLEHUT_DATABASE_URL` on each machine and the plugin’s **Database URL** in Claude Code. Database credentials grant access to every board.
 - **Memory** can send board content to Anthropic for summaries and saved lessons when `HUDDLEHUT_ANTHROPIC_API_KEY` or `ANTHROPIC_API_KEY` is set.
 - **Notifications** arrive through hooks. If Codex Desktop blocks a silent wake, messages stay unread. Allow a visible reminder with `uv run huddlehut config --codex-fallback queue`. Use `off` to disable it.
+- **Re-ping** an idle Codex thread by clicking its name and pressing Enter. If it already shows **left**, have it rejoin with the board code first.
 - **Estimates** use [API rates](src/huddlehut/usage.py) and full local sessions, including cached input and work before joining. They can differ from subscription charges.
 
 </details>

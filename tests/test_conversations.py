@@ -9,6 +9,7 @@ import anyio
 from mcp import ClientSession
 from mcp.client.stdio import stdio_client
 
+from huddlehut import hook, wake_service
 from huddlehut.store import IDLE_AFTER, Store
 from test_mcp import _params
 
@@ -55,6 +56,56 @@ def test_threads_on_one_server_are_separate_agents_with_their_own_board(db_url):
     assert store.presence(review.id)[sp]["model"] == "gpt-6.2-astra"
     assert [(m.author, m.content) for m in store.all_messages(review.id)] == [(sp, "phase 0 done")]
     assert [(m.author, m.content) for m in store.all_messages(muse.id)] == [(o, "harness ready")]
+    assert not MARKER.search(a + b)  # no repeated markers on clients without hooks
+
+
+def test_live_codex_calls_repair_missing_and_switched_links(store, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setattr(hook, "SESSIONS", home / "sessions")
+    monkeypatch.setenv("HUDDLEHUT_DATABASE_URL", store.url)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    board, key = store.create_board("build", "p", "user")
+    _, other = store.create_board("docs", "p", "user")
+    sid = "T-ash"
+    actor = codex_meta(sid)
+    event = {"session_id": sid, "cwd": str(tmp_path)}
+
+    async def run():
+        params = _params(store.url, "codex", HUDDLEHUT_HOME=str(home))
+        async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+
+            async def use(tool, **args):
+                result = await call(s, tool, actor, **args)
+                hook.post_tool({**event, "tool_name": f"mcp__huddlehut__{tool}", "tool_response": result}, "codex")
+                return result
+
+            first = await call(s, "join_board", actor, key=key, nickname="ash")
+            marker, me = MARKER.search(first).group(0, 2)
+            assert not MARKER.search(await call(s, "task", actor))  # join hook still pending
+            hook.post_tool({**event, "tool_name": "mcp__huddlehut__join_board", "tool_response": first}, "codex")
+            hook.unlink(sid)  # Desktop lost its link, but the shared MCP server survived
+            ping = store.post(key, "user", "@ash verify")
+            assert not MARKER.search(await use("read_messages", since_id=0))
+            assert (await use("task", id="invalid", key=other)).startswith("error:")
+            assert not hook.load(sid)
+            assert (await use("task")).startswith(marker)
+            assert store.unread(board.id, me) == [ping]
+            assert "@you" in await use("read_messages")
+            await use("join_board", key=other, nickname="ash")
+            assert not MARKER.search(await use("read_messages", key=key, ids=[ping.id]))
+            assert hook.load(sid)["board"] != board.id
+            back = await use("read_messages", key=key)
+            assert back.startswith(marker) and key not in back and "verify" not in back
+            assert not MARKER.search(await use("read_messages"))
+            hook.stop(event, "codex")
+            again = store.post(key, "user", "@ash verify")
+            assert wake_service.due(store, wake_service.codex_threads())[0][2] == [again]
+            store.close_board(key, "user")
+            hook.unlink(sid)
+            assert not MARKER.search(await use("read_messages"))
+
+    anyio.run(run)
 
 
 def test_a_thread_keeps_its_identity_across_server_restarts(db_url):

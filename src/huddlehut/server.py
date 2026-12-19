@@ -112,8 +112,10 @@ class Conversation:
     conversation, an agent keeps its id (and so its nickname, read position, files and promises) across
     server restarts, two conversations never share one, and a subagent never takes over its parent."""
 
-    def __init__(self, client: str | None) -> None:
+    def __init__(self, client: str | None, thread: str | None = None) -> None:
         self.client = client
+        self.thread = thread
+        self.had_link = False
         self.model = ""  # the model, when the client says on each call (Codex does)
         self.joined: dict[str, float] = {}
         self.nudged: set[str] = set()
@@ -141,6 +143,23 @@ class Conversation:
     def marker(self, board_id: str) -> str:
         """Hooks read it from a board tool's result to link the client session to the board."""
         return f"[{board_id} you={self.author}]"
+
+    def repair_marker(self, board_id: str) -> str:
+        """Codex can keep this server alive after a hook link disappears or switches boards."""
+        if not self.thread:
+            return ""
+        from . import hook
+
+        link = hook.load(self.thread)
+        if link:
+            self.had_link = True
+            if link.get("board") == board_id and link.get("me") == self.author:
+                return ""
+        elif not self.had_link:
+            # A hook may have run only once, on join. Avoid markers on clients without hooks.
+            self.had_link = bool(store._one("SELECT 1 FROM presence WHERE board_id=? AND agent=? AND cwd IS NOT NULL",
+                                            (board_id, self.author)))
+        return self.marker(board_id) + "\n" if self.had_link else ""
 
     def nudge(self, board_id: str) -> str:
         """Once per board: if this conversation's hooks never ran (presence has no working folder after a
@@ -206,7 +225,7 @@ def conversation(ctx: Context | None = None) -> Conversation:
         return _process
     c = _threads.get(thread)
     if c is None:
-        c = _threads[thread] = Conversation(f"{DEFAULT_AGENT}:{thread}")
+        c = _threads[thread] = Conversation(f"{DEFAULT_AGENT}:{thread}", thread)
     c.model = turn.get("model") or c.model
     return c
 
@@ -292,8 +311,10 @@ def _board(c: Conversation, key: str, view: bool = True, *, reading: bool = Fals
     may skip join_board), and with view=True shows it, reading on from there. Returns (key, board, preamble)."""
     k = c.use(key)
     board = store.board_for_key(k)
-    if board.id in c.joined or board.status != "open":
+    if board.status != "open":
         return k, board, ""
+    if board.id in c.joined:
+        return k, board, c.repair_marker(board.id)
     returning = reading and store.get_cursor(board.id, c.author) is not None
     head = _enter(c, board.id, k.nickname if isinstance(k, Pairing) else "")
     # A restarted reader needs its unread posts, including pings omitted from the compact view.
@@ -463,7 +484,11 @@ async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = ""
                                     or since_id >= 0 or check_questions or wait_seconds):
                 raise BoardError("pass 1-25 positive post IDs without other read modes")
             lookup = ids is not None or check_questions or since_id >= 0
-            k, board, pre = _board(c, key, view=not lookup, reading=True)
+            if lookup:
+                k = key.strip() or c.key
+                board, pre = store.board_for_key(k), ""
+            else:
+                k, board, pre = _board(c, key, reading=True)
             if ids is not None:
                 posts = store.messages_by_id(board.id, ids)
                 if len(posts) != len(set(ids)):
@@ -483,7 +508,7 @@ async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = ""
                     if parked and new:
                         store.set_working(board.id, c.author, True)
                     break
-                if not parked:  # Listening for work doesn't occupy an otherwise free agent.
+                if not parked and not lookup:  # Only a live inbox wait changes availability.
                     store.set_working(board.id, c.author, False)
                     parked = True
             await asyncio.sleep(1.0)
@@ -492,7 +517,9 @@ async def read_messages(wait_seconds: int = 0, since_id: int = -1, key: str = ""
             board_id = store.board_for_key(k).id
             body = render_inbox(store, c.author, new, full=since_id >= 0, flag=since_id < 0) if new else "(nothing new)"
             if more:
-                tail += f" (more: read_messages(since_id={last}))" if since_id >= 0 else " (more: read_messages())"
+                reuse = ", key=..." if k != c.key else ""
+                args = f"since_id={last}{reuse}" if since_id >= 0 else ""
+                tail += f" (more: read_messages({args}))"
             return pre + body + f"\nlast_id={last}{tail}" + c.nudge(board_id)
     except BoardError as e:
         return f"error: {e}"
@@ -531,8 +558,9 @@ def task(action: Literal["show", "add", "configure", "submit", "approve", "chang
     with LOCK:
         try:
             c = conversation(ctx)
+            mid = _milestone_id(id)
             _, board, pre = _board(c, key, view=False)
-            b, me, mid = board.id, c.author, _milestone_id(id)
+            b, me = board.id, c.author
             names = store.labels(b)
             members = store.presence(b)
             for agent, p in members.items():
