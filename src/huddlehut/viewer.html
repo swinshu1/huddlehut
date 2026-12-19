@@ -232,7 +232,7 @@ button.check:not(:disabled):hover { box-shadow: inset 0 0 0 1.5px var(--fg); }
 .ms-choices { max-height: 9em; overflow: auto; }
 .ms-choices label { display: flex; align-items: flex-start; gap: 6px; padding: 2px 0; }
 .ms-choices input { margin: 4px 0 0; accent-color: var(--fg); }
-.ms-panel .confirm-actions, .pair-panel .confirm-actions { flex-wrap: wrap; align-items: center; }
+.ms-panel .confirm-actions { flex-wrap: wrap; align-items: center; }
 .ms-panel .ms-hint { margin-top: 6px; }
 .ms-history { border-inline-start: 2px solid var(--line); padding-left: 10px; margin: 8px 0; }
 .ms-history p { white-space: pre-wrap; }
@@ -921,17 +921,6 @@ async function copyGoal(button) {
   setTimeout(() => { button.textContent = "copy /goal"; }, 2000);
 }
 
-function pairingPanel(d, err, busy) {
-  if (pending?.type !== "pair" || d.board.status !== "open") return "";
-  return `<div class="confirm pair-panel" role="group" aria-label="pair requests">
-    <p>match the session’s label to add it to <strong>${esc(d.board.name)}</strong>. labels expire in two minutes.</p>
-    ${pending.paired ? `<p role="status">matched ${esc(pending.paired)}. retry <code>join_board</code> in that session.</p>` : ""}
-    <div class="confirm-actions">${d.pairings.map(p =>
-      `<button class="btn" data-pair="${esc(p.code)}"${busy}>add ${esc(p.nickname)} · ${esc(p.tool)} · <code>${esc(p.code)}</code></button>`
-    ).join("") || (pending.paired ? "" : '<span class="dim">waiting for a session…</span>')}
-    <button class="edit" id="cancel">close</button></div>${err}</div>`;
-}
-
 function icon(paths, cls = "") {
   return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">${paths}</svg>`;
 }
@@ -1199,15 +1188,14 @@ function board(d) {
       aria-label="${copiedHere ? "copied" : "copy board code"}" title="${copiedHere ? "copied" : "copy board code for one agent"}"${busy}>
       ${copiedHere ? icon('<path d="m5 12 4 4 10-10"/>') :
         icon('<rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5a2 2 0 0 0-2-2H6a3 3 0 0 0-3 3v7a2 2 0 0 0 2 2"/>')}</button>` : "";
-  const requests = d.pairings.length && !pending ? ' · <button id="pair-requests">pair requests</button>' : "";
   return `<header class="board-head"><div>
     <div class="board-heading"><h1 class="title">${esc(b.name)}</h1>${rename}${copy}</div>
-    <div class="meta">${esc(b.project)} · ${b.status === "open" ? "open" : "closed"} since ${day(b.status === "open" ? b.created_at : b.closed_at || b.created_at)}${requests}</div>
+    <div class="meta">${esc(b.project)} · ${b.status === "open" ? "open" : "closed"} since ${day(b.status === "open" ? b.created_at : b.closed_at || b.created_at)}</div>
     </div>
     <div class="board-actions">
       <button id="toggle-usage" aria-expanded="false" aria-controls="usage">${icon('<path d="M4 20V12m8 8V4m8 16V8" stroke-width="3"/>')}usage</button>${view3d}${close}
     </div></header>
-    ${renamePanel}${pairingPanel(d, err, busy)}
+    ${renamePanel}
     ${actionError && errAt === "invite" ? `<div class="err" role="alert">${esc(actionError)}</div>` : ""}
     <div id="usage" role="region" aria-labelledby="toggle-usage" hidden></div>
     ${goalBox(d, agents)}${outcome}${closePanel}
@@ -1256,7 +1244,7 @@ async function render(force = false) {
     nextBoards = await get("/api/boards");
     if (r.view === "board") {
       const topic = r.topic ? `&${r.topic}=${r.id}&before=${r.before || 0}` : "";
-      data = await get(`/api/boards/${r.board}?pair=1&threads=1${topic}`, !force && cur?.etag);
+      data = await get(`/api/boards/${r.board}?threads=1${topic}`, !force && cur?.etag);
     }
     if (r.view === "memory") data = await get(`/api/memory?q=${encodeURIComponent(r.q)}`);
   } catch (e) {
@@ -1518,13 +1506,6 @@ document.addEventListener("click", e => {
     return;
   }
   if (e.target.id === "copy-board-code") { copyBoardCode(); return; }
-  if (e.target.id === "pair-requests") { ask({type: "pair"}); return; }
-  const code = e.target.closest("[data-pair]")?.dataset.pair;
-  if (code && pending?.type === "pair") {
-    const panel = pending;
-    act(`/api/boards/${cur.board.id}/pair`, {code}, () => { panel.paired = code; });
-    return;
-  }
   if (e.target.id === "rename-board") { editBoardName(); return; }
   if (e.target.id === "cancel-rename") { cancelRename(); return; }
   if (e.target.id === "close-board") { ask({type: "close"}); return; }

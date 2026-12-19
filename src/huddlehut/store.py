@@ -1253,6 +1253,10 @@ class Store:
                 " AND NOT EXISTS (SELECT 1 FROM claims scoped WHERE scoped.board_id=claims.board_id"
                 " AND scoped.path=claims.path AND scoped.toplevel=?)", (toplevel, board_id, agent, toplevel))
 
+    def detach_hooks(self, board_id: str, agent: str) -> None:
+        """A session can receive wakes on only one board. Keep its old assignments intact."""
+        self.db.execute("UPDATE presence SET cwd=NULL, working=0 WHERE board_id=? AND agent=?", (board_id, agent))
+
     def set_working(self, board_id: str, agent: str, working: bool) -> None:
         """A Stop can change turn state without renewing presence or file locks."""
         self.db.execute("UPDATE presence SET working=? WHERE board_id=? AND agent=? AND state='active' AND working<>?",

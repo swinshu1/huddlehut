@@ -472,6 +472,8 @@ def post_tool(inp: dict, client: str) -> dict | None:
                 from .usage import capture
 
                 capture(SESSIONS, sid, state)
+                if state.get("board") and state.get("me") and state["board"] != m.group(1):
+                    _store().detach_hooks(state["board"], state["me"])
             keep = state if same else {k: v for k, v in state.items() if k == "waking_until"}
             state = {**{k: v for k, v in keep.items() if k not in ("restart_nags", "ticket", "ticket_at")},
                      "board": m.group(1), "me": m.group(2), "checked": 0, "last_sha": head[0] if head else None}

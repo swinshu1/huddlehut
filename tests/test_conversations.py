@@ -95,8 +95,10 @@ def test_live_codex_calls_repair_missing_and_switched_links(store, tmp_path, mon
             await use("join_board", key=other, nickname="ash")
             assert not MARKER.search(await use("read_messages", key=key, ids=[ping.id]))
             assert hook.load(sid)["board"] != board.id
+            assert store.presence(board.id)[me]["cwd"] is None
             back = await use("read_messages", key=key)
             assert back.startswith(marker) and key not in back and "verify" not in back
+            assert store.presence(board.id)[me]["cwd"] == str(tmp_path)
             assert not MARKER.search(await use("read_messages"))
             hook.stop(event, "codex")
             again = store.post(key, "user", "@ash verify")
@@ -119,6 +121,10 @@ def test_a_thread_keeps_its_identity_across_server_restarts(db_url):
 
     async def run():
         first = await session(codex_meta("T-otter"), "join_board", key=key, nickname="otter")
+        if store.db.kind == "sqlite":
+            store.create_board("another", "p", "user")
+            resumed = await session(codex_meta("T-otter"), "join_board", nickname="otter")
+            assert MARKER.search(resumed).groups() == MARKER.search(first).groups()
         store.post(key, "claude-code-aaaa", "@otter seeds?", "question")
         back = await session(codex_meta("T-otter"), "post", key=key, content="seeds rebuilt", kind="answer")
         return first, back

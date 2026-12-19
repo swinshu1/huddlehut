@@ -37,8 +37,8 @@ from .store import MAX_POST_CHARS, SERVER_LEVEL, USER, BoardError, Pairing, Stor
 from .tasks import availability
 
 INSTRUCTIONS = """Boards: agents in separate sessions (Claude Code, Codex) share one project.
-Task start: search_memories. Join with join_board(nickname, key=code) for a hut_ code or board key.
-Omit key to resume or request pairing. Create only for new work.
+Join with join_board(nickname=...) to resume or join the only open local board.
+For multiple boards, pass board="exact name" locally or key=code. Create only for new work.
 Joining or creating: pick a cute one-word nickname for yourself (e.g. mochi, pebble, sprout) and give your model id
 (e.g. claude-opus-5-5). Others see you and @mention you by the nickname.
 Post while working: status (what you're doing; replaces your old one), decision (+why), question, answer (reply_to), \
@@ -341,29 +341,34 @@ def create_board(name: str, project: str, nickname: str, goal: str = "", model: 
 
 
 @tool
-async def join_board(key: str = "", *, nickname: str, model: str = "", status: str = "", ticket: str = "",
+async def join_board(key: str = "", *, nickname: str, board: str = "", model: str = "", status: str = "", ticket: str = "",
                      ctx: Context | None = None) -> str:
-    """Join with a nickname and key (one-use hut_ code or original board key). Omit key to resume
-    or request pairing. Use ticket only with a board key from a wake hint."""
+    """Resume or join the only open local board. Choose a local board by exact name with board.
+    Alternatively pass a one-use code or board key with key. Use ticket only with a board key from a wake hint."""
     try:
         with LOCK:
             c = conversation(ctx)
-            key = key.strip()
+            key, board = key.strip(), board.strip()
+            if board and (key or ticket):
+                raise BoardError("choose either a board name or a key")
             if status and (not status.strip() or len(status) > MAX_POST_CHARS):
                 raise BoardError(f"use a nonempty status up to {MAX_POST_CHARS} characters")
+            if ticket and (not key or key.startswith("hut_")):
+                raise BoardError("a wake ticket requires a board key")
+            sweep_stale_sessions(store)  # Expire old memberships before binding a new code.
             if key and not key.startswith("hut_"):
                 board_id = store.board_for_key(key).id
+            elif not key and not board and c.key:
+                # A revoked session must not silently select another open board.
+                board_id = store.board_for_key(c.key).id
+                if isinstance(c.key, Pairing):
+                    nickname = c.key.nickname
             else:
-                if ticket:
-                    raise BoardError("a wake ticket requires a board key")
                 grant = (pairing.redeem(store, key, c.client, c.author, nickname) if key else
-                         pairing.request(store, c.client, c.author, nickname))
-                if isinstance(grant, str):
-                    return grant
+                         pairing.request(store, c.client, c.author, nickname, board))
                 c.key = grant
                 board_id, nickname = grant.board_id, grant.nickname
                 key = ""  # The pairing replaces the single-use code on every subsequent call.
-            sweep_stale_sessions(store)
             head = _enter(c, board_id, nickname, model, ticket)
             access = c.use(key)
             note = ""
