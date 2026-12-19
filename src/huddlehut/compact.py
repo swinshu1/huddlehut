@@ -198,13 +198,16 @@ def render_files(store: Store, board_id: str, per_agent: int = 8) -> str:
 
 def task_line(m: dict, names: dict, *, details: bool = False) -> str:
     """Keep ordinary checklists short. Expanded tasks show who can act next."""
-    bits = [m["state"]] if details or m["owner"] or m["depends_on"] else []
+    state = m["state"]
+    if m.get("started_by"):
+        state = "review in progress" if state == "review" else "in progress"
+    bits = [state] if details or m["owner"] or m["depends_on"] else []
     for role in ("owner", "reviewer"):
         if m[role]:
             bits.append(f"{role} @{names.get(m[role], m[role])}")
         elif m.get("vacated_" + role):
             bits.append(f"{role} unassigned")
-    if m["blocked_by"]:
+    if m["blocked_by"] and m["state"] != "done":
         bits.append("waiting for " + ", ".join(f"m{i}" for i in m["blocked_by"]))
     elif details and m["depends_on"]:
         bits.append("after " + ", ".join(f"m{i}" for i in m["depends_on"]))
@@ -253,7 +256,7 @@ def _focused_tasks(tasks, reader, seen, names, leads):
     if reader in leads:
         focus.update((t["id"], t) for t in todo
                      if not t["owner"] or t.get("vacated_reviewer") or t["owner"] in left or t["reviewer"] in left)
-    lines = [f"{len(todo)} open tasks. Use task() for all, task(id=...) for evidence."]
+    lines = [f'{len(todo)} open tasks. Use task() for all. Begin work or review with task(action="start", id=...).']
     for index, t in enumerate(focus.values()):
         line = task_line(t, labels, details=True)
         if sum(map(len, lines)) + len(line) > 1300:

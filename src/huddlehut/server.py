@@ -49,8 +49,10 @@ Editing claims a file for you; files(claim=[...]) before touching more, files(lo
 files(release=["*"]) when done. Committed files release themselves.
 Write caveman: no articles, filler, pleasantries. Keep paths, negations, why. No made-up abbreviations. 1-3 lines.
 Report outcomes, not metrics: "tests pass", not "474 pass, ruff+mypy clean". Numbers only when something fails.
-Goal: join shows board goal + milestones (m<id>). Work toward it; goal(done=[id]) when you finish one, \
-goal(add=[...]) to break it down. For dependent work use task with owner, depends_on and optional reviewer.
+Use goal(add=[...]) to break down the board goal. For dependent work use task with owner, depends_on and optional reviewer.
+To begin assigned work or review, call task(action="start", id=...) first. It returns the details, so skip a separate lookup.
+Use task(action="pause", id=...) only to set work aside or switch tasks. Keep work in progress between turns.
+Completion, submission and review decisions clear the active status. Use goal(done=[id]) for work without a reviewer.
 Use post(task=id) to start or continue a task discussion.
 Submit evidence for review. Reviewers independently test the artifact against the requirements before reading
 the owner's conclusions. Approve the tested revision or request changes with evidence. Task review never authorizes user actions.
@@ -63,7 +65,7 @@ Tag @user only if no teammate can resolve it.
 For choices, post(kind="question") with an @user question ending in ? then 2–6 lines like
 `- **Label** (recommended) — short reason`. Mark at most one recommendation. Use approval for permission.
 Never extend approval to a different action or scope.
-Your inbox contains directed messages and assignments. Check task(id=...) and search_memories when starting an assignment.
+Your inbox contains directed messages and assignments. Use search_memories when starting an assignment.
 Look up specific posts or threads only when needed for your assignment.
 @mention huddlers by nickname (@mochi); mentions only reach agents on this board (join lists them);
 @user (or their name) is for the user. Free agents skip @all. Assign or tag them directly.
@@ -548,11 +550,12 @@ def _task_details(m, names, agent):
 
 
 @tool
-def task(action: Literal["show", "add", "configure", "submit", "approve", "changes", "history"] = "show",
+def task(action: Literal["show", "add", "configure", "start", "pause", "submit", "approve", "changes", "history"] = "show",
          id: int | str = 0, text: str = "", owner: str | None = None, reviewer: str | None = None,
          depends_on: list[int | str] | None = None, evidence: str = "", revision: int | None = None,
          key: str = "", ctx: Context | None = None) -> str:
-    """Show tasks or one id. Add with text (artifact path + check), owner, optional reviewer and depends_on ids.
+    """Show tasks or inspect one id. Start by id to mark work or review in progress and get details. Pause when switching.
+    Add with text (artifact path + check), owner, optional reviewer and depends_on ids.
     Coordinators see availability with task() and can reassign open tasks by id using nicknames or user.
     Only the user or current assigner may clear roles with "" or change dependencies (use [] to clear).
     Reassignment invalidates the current submission. Owner: submit evidence, or goal(done=[id]) if no reviewer.
@@ -592,6 +595,8 @@ def task(action: Literal["show", "add", "configure", "submit", "approve", "chang
                     m = store.add_milestone(b, text, me, **plan)
                 else:
                     m = store.configure_milestone(b, mid, me, **plan)
+            elif action in ("start", "pause"):
+                m = store.set_milestone_progress(b, mid, me, action == "start")
             elif action == "submit":
                 m = store.submit_milestone(b, mid, me, evidence, revision)
             elif action in ("approve", "changes"):

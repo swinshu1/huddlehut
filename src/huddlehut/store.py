@@ -94,7 +94,8 @@ TICKET_TTL = 3600  # how long a wake ticket stays good
 # 11: coordinator availability and approval requests for goal deletion.
 # 12: requesters can withdraw obsolete approvals.
 # 13: local board selection and directed agent inboxes.
-SERVER_LEVEL = 13
+# 14: owners and reviewers can mark the milestone they are working on.
+SERVER_LEVEL = 14
 SESSION_TIMEOUT = float(os.environ.get("HUDDLEHUT_SESSION_TIMEOUT_DAYS", "3")) * 86400  # then it's ended
 
 CUTE_NAMES = ("mochi", "pebble", "sprout", "biscuit", "dumpling", "noodle", "pickle", "waffle", "acorn", "button",
@@ -227,7 +228,7 @@ _OLD_REPLY_INDEX = ("CREATE INDEX IF NOT EXISTS messages_unthreaded ON messages(
 _AGENT_COLS = ("coordinator_notice BIGINT", "objective TEXT", "goal_notice BIGINT", "goal_read_at DOUBLE PRECISION",
                "working INTEGER NOT NULL DEFAULT 0")
 _TASK_COLS = ("owner TEXT", "reviewer TEXT", "configured_by TEXT", "depends_on TEXT NOT NULL DEFAULT '[]'", "discussion_id BIGINT",
-              "self_assigned_after BIGINT",
+              "self_assigned_after BIGINT", "started_by TEXT",
               "revision INTEGER NOT NULL DEFAULT 0", "notice_id BIGINT", "vacated_owner TEXT", "vacated_reviewer TEXT")
 _REVIEWS = """CREATE TABLE IF NOT EXISTS milestone_reviews (
     milestone_id BIGINT NOT NULL REFERENCES milestones(id) ON DELETE CASCADE, revision INTEGER NOT NULL,
@@ -1046,6 +1047,14 @@ class Store:
                                (board_id, approval_id, by)).rowcount != 1:
                 raise BoardError("only the requester can withdraw a pending approval")
 
+    def withdraw_deleted_milestones(self, board_id, ids):
+        """A pending batch can no longer apply if one of its targets or dependent links is gone."""
+        pending = self._all(f"SELECT id, goal_deletion FROM messages WHERE board_id=? AND {_UNDECIDED}"
+                            " AND goal_deletion IS NOT NULL", (board_id,))
+        for row in pending:
+            if any(int(mid) in ids for mid in json.loads(row["goal_deletion"])["versions"]):
+                self.db.execute(_WITHDRAW + " AND id=?", (row["id"],))
+
     def request_goal_deletion(self, board_id: str, by: str, refs: list[int | str]) -> Message:
         """Bind a real approval to the exact goals. A free-text post can never schedule a deletion."""
         with self._edit_tasks(board_id) as tasks:
@@ -1811,6 +1820,10 @@ class Store:
                             reviewer: str | None = None, depends_on: list[int] | None = None) -> dict:
         with self._edit_tasks(board_id) as tasks:
             return tasks.configure(mid, by, owner, reviewer, depends_on)
+
+    def set_milestone_progress(self, board_id: str, mid: int, by: str, active: bool) -> dict:
+        with self._edit_tasks(board_id) as tasks:
+            return tasks.set_progress(mid, by, active)
 
     def submit_milestone(self, board_id: str, mid: int, by: str, evidence: str, revision: int | None = None) -> dict:
         with self._edit_tasks(board_id) as tasks:

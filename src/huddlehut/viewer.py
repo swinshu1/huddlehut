@@ -88,6 +88,23 @@ def _feed(store, board_id, messages, names, open_ids):
     return feed
 
 
+def _goal_snapshot(tasks):
+    """Bind each confirmation to the affected milestones, independent of other board traffic."""
+    def version(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    children = {}
+    for mid, m in tasks.items.items():
+        for dep in m["depends_on"]:
+            children.setdefault(dep, []).append((mid, m["state"], m["started_by"], m["revision"]))
+    versions = {mid: version((m, children.get(mid))) for mid, m in tasks.items.items()}
+    ids = [mid for mid, m in tasks.items.items() if m["done_at"] is None and not m["started_by"]]
+    if not ids:
+        return versions, None
+    unlink = tasks.dependents(set(ids))
+    return versions, {"ids": ids, "unlink": unlink, "version": version([versions[i] for i in ids + unlink])}
+
+
 class Viewer:
     """JSON for the page. One Store, guarded by a lock (the HTTP server is threaded)."""
 
@@ -131,7 +148,9 @@ class Viewer:
             for c in claims:
                 files.setdefault(c["agent"], []).append({"path": c["path"], "locked": bool(c.get("locked"))})
             reachable = reach(s, b.id, presence=seen) if b.status == "open" else {}
-            milestones = s.milestones(b.id)
+            tasks = s._tasks(b.id)
+            milestones = list(tasks.items.values())
+            versions, clearable = _goal_snapshot(tasks)
             pending = {m.author for m in opened if m.kind == "approval"}
             capacity = availability(s, b.id, seen, milestones, pending, reachable)
             agents = {a: {"name": names.get(a) or short_id(a), "model": short_model(p.get("model")),
@@ -165,7 +184,8 @@ class Viewer:
                 "waiting": sorted(waiting, key=lambda w: w["at"] or 0, reverse=True),
                 "stream": stream,
                 "topic": topic, "older": 0 if topic else total - len(msgs),
-                "milestones": [{**m, "done": bool(m["done_at"]), "history": histories.get(m["id"], []),
+                "clearable": clearable if b.status == "open" else None,
+                "milestones": [{**m, "version": versions[m["id"]], "done": bool(m["done_at"]), "history": histories.get(m["id"], []),
                                 "done_by_name": names.get(m["done_by"]) or m["done_by"]}
                                for m in milestones],
                 "message_count": total,
@@ -274,24 +294,44 @@ class Viewer:
         wake_service.ensure()
         return {"ok": True, "id": m["id"]}
 
+    def clear_milestones(self, board_id: str, version: str) -> dict:
+        with self.lock, self.store._edit_tasks(board_id) as tasks:
+            _, batch = _goal_snapshot(tasks)
+            if not batch or batch["version"] != version:
+                raise BoardError("goals changed. review the list again before clearing")
+            tasks.delete(set(batch["ids"]), batch["unlink"])
+        wake_service.ensure()
+        return {"ok": True}
+
     def update_milestone(self, board_id: str, mid: int, **fields) -> dict:
-        with self.lock:
-            b = self._open_board(board_id)
-            m = self.store._milestone(b.id, mid)
-            if fields.keys() <= {"delete", "unlink"} and fields.get("delete") is True:
-                self.store.delete_milestone(b.id, mid, unlink=fields.get("unlink"))
+        with self.lock, self.store._edit_tasks(board_id) as tasks:
+            m = tasks.get(mid)
+            if "override" in fields or "version" in fields:
+                versions, _ = _goal_snapshot(tasks)
+                if fields.get("override", fields.get("version")) != versions[mid]:
+                    raise BoardError("milestone changed. review it again before confirming")
+            if fields.keys() <= {"delete", "unlink", "version"} and fields.get("delete") is True:
+                tasks.delete({mid}, fields.get("unlink", []))
+            elif fields.keys() == {"done", "override"} and type(fields["done"]) is bool:
+                done = fields["done"]
+                if done == (m["done_at"] is not None):
+                    raise BoardError("milestone already in that state")
+                tasks.set_done(mid, USER, done, override=True)
+                action = "marked done" if done else "reopened"
+                self.store.post_to(board_id, USER, f"m{mid} {action} by user override: {m['text']}",
+                                   kind="decision", delivery="update")
             elif fields.keys() == {"done"} and type(fields["done"]) is bool:
                 done = fields["done"]
                 if done != bool(m["done_at"]):
-                    self.store.set_milestone_done(b.id, mid, USER, done=done)
-                    self.store.post_to(b, USER, f"milestone {'done' if done else 'reopened'}: {m['text']}",
+                    tasks.set_done(mid, USER, done)
+                    self.store.post_to(board_id, USER, f"milestone {'done' if done else 'reopened'}: {m['text']}",
                                        kind="result" if done else "note", delivery="update")
             elif fields.keys() in ({"evidence"}, {"evidence", "revision"}):
-                self.store.submit_milestone(b.id, mid, USER, **fields)
+                tasks.submit(mid, USER, **fields)
             elif fields.keys() == {"approve", "feedback", "revision"}:
-                self.store.review_milestone(b.id, mid, USER, **fields)
+                tasks.review(mid, USER, **fields)
             elif fields and fields.keys() <= {"owner", "reviewer", "depends_on"}:
-                self.store.configure_milestone(b.id, mid, USER, **fields)
+                tasks.configure(mid, USER, **fields)
             else:
                 raise TypeError("expected one milestone action")
         wake_service.ensure()
@@ -420,6 +460,8 @@ def make_handler(viewer: Viewer):
                         self._json(viewer.set_goal(b, str(body.get("goal") or ""), body.get("previous")))
                     case ["api", "boards", b, "milestones"]:
                         self._json(viewer.add_milestone(b, **body))
+                    case ["api", "boards", b, "milestones", "clear"]:
+                        self._json(viewer.clear_milestones(b, **body))
                     case ["api", "boards", b, "milestones", mid]:
                         self._json(viewer.update_milestone(b, int(mid), **body))
                     case _:

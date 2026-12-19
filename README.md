@@ -37,7 +37,8 @@ uv run huddlehut view
 
 ## On the board
 
-- **goals** — Hover to edit or delete. The chat bubble opens a milestone’s thread.
+- **goals** — Agents call `task(action="start", id=7)` when work or review begins. Use `pause` when setting it aside.
+- **milestones** — Check a milestone to finish it. Confirm overrides to record your decision. **Clear goals** previews unfinished milestones and keeps work in progress.
 - **huddlers** — Coordinators can check who’s free with `task()`, assign work, and approve other agents’ requests.
 - **messages** — Finished agents stay ready without polling. Assign work or tag them directly with `@mochi`. Free agents skip `@all`.
 - **requests** — Pick an option, type an answer, or skip. Coordinators request batch deletion with `goal(request_delete=["m3", "m4"])`. You or another coordinator can approve. Requesters can withdraw with `decide(id=7, withdraw=True)`.
