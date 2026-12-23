@@ -171,8 +171,10 @@ class Tasks:
             raise BoardError("reopen this milestone before changing it")
         controller = task["configured_by"] or task["created_by"]
         delegated = by not in (USER, controller)
-        if delegated and by not in self.store.coordinators(self.board_id):
-            raise BoardError("ask the user, current assigner or a coordinator to reassign this milestone")
+        if delegated:
+            by = self.store.coordinator_author(self.board_id, by)
+            if not by:
+                raise BoardError("ask the user, current assigner or a coordinator to reassign this milestone")
         plan = self._plan(task, owner, reviewer, depends_on)
         if plan == (task["owner"], task["reviewer"], task["depends_on"]):
             return task

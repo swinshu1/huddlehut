@@ -21,9 +21,11 @@ from .compact import presence_tag
 from .graph import board_graph
 from .reach import reach
 from .tasks import availability
-from .mentions import names_agents, tags
+from .mentions import composer_mentions, mention_names, names_agents, tags
 from .post_markdown import has_structured_markdown, question_choices, render_post
 from . import pairing, wake_service
+from .sharing import board_page
+from .sharing_service import SharingClient
 from .service import distill_in_background, sweep_stale_sessions
 from .usage import board_usage, capture_links
 from .store import IDLE_AFTER, MAX_POST_CHARS, USER, BoardError, Message, Store, short_id, short_model
@@ -111,11 +113,15 @@ class Viewer:
     def __init__(self, store: Store):
         self.store = store
         self.lock = threading.Lock()
+        self.sharing = SharingClient(store)
 
     def boards(self) -> list[dict]:
         with self.lock:
             sweep_stale_sessions(self.store)  # sessions silent for 3+ days are ended
             stats = self.store.board_stats(time.time() - IDLE_AFTER)
+            online = self.sharing.statuses()
+            for bid, board in stats.items():
+                board["online"] = board["status"] == "open" and bid in online
         return sorted(stats.values(), key=lambda b: (b["status"] != "open", -b["last_at"]))
 
     def board(self, board_id: str, limit: int = 500, *, threads=False, thread=None, task=None, before=0) -> dict:
@@ -177,9 +183,19 @@ class Viewer:
             stream = (_feed(s, b.id, msgs, names, open_ids) if grouped else
                       [dict(_msg(m, snippets, names), open=m.id in open_ids) for m in msgs])
             histories = s.milestone_histories(b.id)
+            online = self.sharing.status(b.id) if b.status == "open" else None
+            recipients = {names[USER]}
+            for agent, member in seen.items():
+                if agent != USER and member["state"] == "active":
+                    recipients.add(names[agent])
+                    recipients.update(mention_names(agent, seen))
+            if online:
+                recipients.update(m["nickname"] for m in online["members"])
             return {
                 "board": {"id": b.id, "name": b.name, "project": b.project, "goal": b.goal, "status": b.status,
+                          "online": online,
                           "created_at": b.created_at, "closed_at": b.closed_at, "outcome": b.outcome},
+                "mentionNames": composer_mentions(recipients),
                 "agents": agents,
                 "waiting": sorted(waiting, key=lambda w: w["at"] or 0, reverse=True),
                 "stream": stream,
@@ -196,6 +212,13 @@ class Viewer:
     def invite(self, board_id: str) -> dict:
         with self.lock:
             return {"code": pairing.invite(self.store, board_id)}
+
+    def create_board(self, name: str, project: str, goal: str) -> dict:
+        if not name.strip() or len(name) > 80 or len(project) > 160 or len(goal) > 1000:
+            raise BoardError("Enter a board name of up to 80 characters.")
+        with self.lock:
+            board, _ = self.store.create_board(name, project.strip() or name, USER, goal)
+            return {"id": board.id}
 
     def rename_board(self, board_id: str, name: str) -> dict:
         with self.lock:
@@ -239,8 +262,14 @@ class Viewer:
                     wake_service.ensure()
                 return {"ok": True, "id": m.id}
             # Addressing controls delivery. Only a card action resolves a specific request.
-            to_all = delivery in ("auto", "action") and "all" in tags(content)
-            if delivery == "auto" and not names_agents(self.store, b.id, content):
+            recipients = tags(content)
+            to_all = delivery in ("auto", "action") and "all" in recipients
+            sharing = self.sharing.status(b.id) if recipients else None
+            online = sharing and any(m["nickname"].lower() in recipients for m in sharing["members"])
+            # Online names are scoped to the viewer and cannot be resolved by the local store.
+            if online and not names_agents(self.store, b.id, content) and delivery == "action":
+                delivery = "auto"
+            if delivery == "auto" and not online and not names_agents(self.store, b.id, content):
                 if thread is not None or task is not None:
                     delivery = "update"
                 else:
@@ -340,6 +369,7 @@ class Viewer:
     def close_board(self, board_id: str, outcome: str = "") -> dict:
         with self.lock:
             board = self.store.close_board_by_id(board_id, "user", outcome[:1000])
+        self.sharing.change(board.id, "stop")
         distill_in_background(self.store.url, board.id)  # lessons, as when an agent closes it
         return {"ok": True}
 
@@ -391,10 +421,8 @@ class Viewer:
 def make_handler(viewer: Viewer):
     # Read once at startup so the page and this server always come from the same version. (Reading it
     # per request let a newer page call actions an older running server didn't have.)
-    package = resources.files("huddlehut")
-    page = package.joinpath("viewer.html").read_bytes().replace(
-        b"<!-- portraits -->", package.joinpath("avatars.svg").read_bytes())
-    graph_page = package.joinpath("graph.html").read_bytes()
+    page = board_page("viewer.html")
+    graph_page = resources.files("huddlehut").joinpath("graph.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args) -> None:  # keep the terminal quiet
@@ -402,6 +430,7 @@ def make_handler(viewer: Viewer):
 
         def _send(self, code: int, body: bytes, ctype: str, etag=None) -> None:
             self.send_response(code)
+            self.send_header("X-Frame-Options", "DENY")
             if etag:
                 self.send_header("ETag", etag)
             self.send_header("Content-Type", ctype)
@@ -414,9 +443,12 @@ def make_handler(viewer: Viewer):
         def _json(self, data, code: int = 200) -> None:
             self._send(code, json.dumps(data).encode(), "application/json")
 
+        def _loopback(self):
+            host, port = self.server.server_address[:2]
+            return (host == "127.0.0.1" and self.client_address[0] == host
+                    and self.headers.get("Host") in {f"{host}:{port}", f"localhost:{port}"})
+
         def do_POST(self) -> None:
-            # The page sends a custom header, which other websites can't send to localhost without a CORS
-            # preflight we never allow, so a random page can't end your sessions.
             origin = self.headers.get("Origin")
             host = self.headers.get("Host", "")
             if self.headers.get("X-Huddlehut") != "1" or (origin and origin.split("://", 1)[-1] != host):
@@ -424,9 +456,20 @@ def make_handler(viewer: Viewer):
                 return
             parts = urlparse(self.path).path.strip("/").split("/")
             try:
-                length = min(int(self.headers.get("Content-Length") or 0), 10_000)
+                length = int(self.headers.get("Content-Length") or 0)
+                if not 0 <= length <= 10_000:
+                    raise ValueError
                 body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+                if not isinstance(body, dict):
+                    raise ValueError
                 match parts:
+                    case ["api", "boards"]:
+                        self._json(viewer.create_board(str(body.get("name") or ""), str(body.get("project") or ""),
+                                                       str(body.get("goal") or "")))
+                    case ["api", "boards", b, "online"]:
+                        if not self._loopback() or origin != f"http://{host}":
+                            return self._json({"error": "Open the local viewer on this computer."}, 403)
+                        self._json(viewer.sharing.change(b, body.get("action"), body.get("id")))
                     case ["api", "me"]:
                         self._json(viewer.set_me(str(body.get("name") or "")))
                     case ["api", "boards", b, "agents", agent, "answer"]:

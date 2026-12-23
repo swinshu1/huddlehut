@@ -56,6 +56,8 @@ def test_boards_board_and_transcript(served):
 
     d = get(f"{base}/api/boards/{board.id}")
     assert d["board"]["goal"] == "new parser"
+    assert {"mochi", "claude-code-1a2b", "1a2b", "claude", "all", "user"} <= set(d["mentionNames"])
+    assert "3f2a" not in d["mentionNames"]  # Only present in past messages.
     assert [m["id"] for m in d["stream"]] == sorted(m["id"] for m in d["stream"]) and len(d["stream"]) == 4
     assert d["message_count"] == 4
     agent = d["agents"]["claude-code-1a2b"]

@@ -72,7 +72,7 @@ def codex_threads() -> list[tuple[str, dict]]:
         except (OSError, ValueError):
             continue
         codex = state.get("client") == "codex" or (not state.get("client") and str(state.get("me", "")).startswith("codex"))
-        if codex and not state.get("parent") and state.get("board") and state.get("me"):
+        if codex and not state.get("parent") and (state.get("hosted") or (state.get("board") and state.get("me"))):
             found.append((path.stem, state))
     return found
 
@@ -121,7 +121,7 @@ def due(store, links, busy=frozenset()) -> list[tuple[str, dict, list]]:
     # Share a board snapshot only for this pass. A worker checks again before signalling.
     boards: dict[str, dict | None] = {}
     for key, state in links:
-        if key in busy:
+        if key in busy or state.get("hosted"):
             continue
         if max(state.get("waking_until", 0), state.get("retry_after", 0)) > now:
             continue
@@ -160,12 +160,46 @@ def due(store, links, busy=frozenset()) -> list[tuple[str, dict, list]]:
     return out
 
 
+def _guest_ready(state: dict) -> bool:
+    if (not state.get("hosted") or not codex_wake.enabled() or state.get("parent") or
+            state.get("client") != "codex" or state.get("awaiting_user") or
+            not 0 < state.get("active", 0) <= state.get("stopped_at", 0)):
+        return False
+    return time.time() >= max(state.get("waking_until", 0), state.get("retry_after", 0), state.get("unloaded_at", 0) + POLL)
+
+
+def _guest_job(key: str, busy: set) -> None:
+    from . import hosted_wake
+
+    try:
+        state = hook.load(key)
+        if not _guest_ready(state):
+            return
+        path = state.get("transcript")
+        if path and rollout_path(key, path) and not Path(path).exists():
+            if hook.load(key) == state:
+                hook.unlink(key)
+            return
+        if not idle(key, state):
+            return
+        pings = hosted_wake.pending(key, state)
+        if pings:
+            def still_due():
+                return hook.load(key) == state and idle(key, state) and bool(hosted_wake.pending(key, state))
+
+            codex_wake.wake(key, state, pings, still_due)
+    except Exception as e:
+        codex_wake.log(key, f"guest wake deferred: {type(e).__name__}")
+    finally:
+        busy.discard(key)
+
+
 def _job(url: str, key: str, busy: set) -> None:
     from .store import Store
 
     try:
         state = hook.load(key)
-        if not state:
+        if not state or state.get("hosted"):
             return
         store = Store(url)  # the worker uses its own connection
         # A user turn may have started or read the ping while this job waited for a worker.
@@ -182,13 +216,19 @@ def _job(url: str, key: str, busy: set) -> None:
         busy.discard(key)
 
 
-def tick(store, busy: set, pool: Executor, links=None) -> list[str]:
-    """One look at every linked Codex thread; wakes the ones that are due. Returns their link keys."""
+def tick(store, busy: set, pool: Executor, links=None, *, guest_pool: Executor | None = None) -> list[str]:
+    """Schedule due local wakes and eligible guest checks. Return the scheduled link keys."""
     started = []
-    for key, _, _ in due(store, codex_threads() if links is None else links, busy):
+    links = codex_threads() if links is None else links
+    for key, _, _ in due(store, links, busy):
         busy.add(key)
         pool.submit(_job, store.url, key, busy)
         started.append(key)
+    for key, state in links:
+        if key not in busy and _guest_ready(state):
+            busy.add(key)
+            (guest_pool or pool).submit(_guest_job, key, busy)
+            started.append(key)
     return started
 
 
@@ -205,12 +245,13 @@ def serve() -> int:
     store, busy = Store(), set()
     codex_wake.log("service", f"started, pid {os.getpid()}")
     quiet_since = time.time()
-    with ThreadPoolExecutor(CONCURRENCY) as pool:
+    # A slow or unavailable remote host must not delay local board wakes.
+    with ThreadPoolExecutor(CONCURRENCY) as pool, ThreadPoolExecutor(CONCURRENCY) as guest_pool:
         while True:
             try:
                 if links := codex_threads():
                     quiet_since = time.time()
-                    tick(store, busy, pool, links)
+                    tick(store, busy, pool, links, guest_pool=guest_pool)
                 elif time.time() - quiet_since > LINGER:
                     break
             except Exception as e:  # keep serving: one bad link or a database hiccup isn't fatal

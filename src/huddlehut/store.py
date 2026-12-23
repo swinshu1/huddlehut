@@ -521,6 +521,13 @@ class Pairing:
     nickname: str
 
 
+@dataclass(frozen=True)
+class GuestCoordinator:
+    """A single authenticated guest action. Never persist guest grants as local appointments."""
+    board_id: str
+    nickname: str
+
+
 @dataclass
 class Board:
     id: str
@@ -1037,6 +1044,11 @@ class Store:
                          " AND coordinator_notice IS NOT NULL ORDER BY coordinator_notice, agent", (board_id,))
         return [r["agent"] for r in rows]
 
+    def coordinator_author(self, board_id: str, by: str | GuestCoordinator) -> str | None:
+        if isinstance(by, GuestCoordinator):
+            return f"online[{by.nickname}]" if by.board_id == board_id else None
+        return by if by in self.coordinators(board_id) else None
+
     def awaiting_approval(self, board_id: str) -> set[str]:
         return {r["author"] for r in self._all(f"SELECT DISTINCT author FROM messages WHERE board_id=? AND {_UNDECIDED}",
                                                (board_id,))}
@@ -1075,7 +1087,8 @@ class Store:
             msg.goal_deletion = saved
             return msg
 
-    def decide(self, board_id: str, approval_id: int, approved: bool, note: str = "", by: str = USER) -> Message:
+    def decide(self, board_id: str, approval_id: int, approved: bool, note: str = "",
+               by: str | GuestCoordinator = USER) -> Message:
         """Serialize a decision with revocation, departure and other decisions on this board."""
         with self._edit_board(board_id):
             return self._decide(board_id, approval_id, approved, note, by)
@@ -1085,7 +1098,9 @@ class Store:
                           (approval_id, board_id))
         if not asked:
             raise BoardError(f"#{approval_id} is not an approval request on this board")
-        if by == asked["author"] or (by != USER and by not in self.coordinators(board_id)):
+        if by != USER:
+            by = self.coordinator_author(board_id, by)
+        if not by or by == asked["author"]:
             raise BoardError(f"only {self.user_name()} or a coordinator they named decides #{approval_id}, never their own")
         # one statement claims it, so deciders in two processes (viewer, coordinator's server) can't both post
         if self.db.execute("UPDATE messages SET answered_by = -1 WHERE id = ? AND answered_by IS NULL",
@@ -1723,8 +1738,10 @@ class Store:
         if complete:
             if agent != by:
                 raise BoardError("only the recipient can complete their own goal")
-        elif by != USER and by not in self.coordinators(board_id):
-            raise BoardError("only a designated coordinator can withdraw agent goals")
+        elif by != USER:
+            by = self.coordinator_author(board_id, by)
+            if not by:
+                raise BoardError("only a designated coordinator can withdraw agent goals")
         if type(goal_id) is not int or not 0 < goal_id < 2**63 or agent == USER:
             raise BoardError("expected a member and an agent goal ID")
         member = self._one("UPDATE presence SET objective=NULL, goal_notice=NULL, goal_read_at=NULL"
@@ -1743,7 +1760,7 @@ class Store:
             self.notify_goal_change(board_id, by, f"Agent goal #{goal_id} {action}.", notified=(agent,))
         return {"agent": agent, "goal_notice": None}
 
-    def agent_goal(self, board_id: str, by: str, agent: str, objective: str | None,
+    def agent_goal(self, board_id: str, by: str | GuestCoordinator, agent: str, objective: str | None,
                    goal_id: int | None, *, complete: bool = False) -> dict:
         """One open objective per member. The targeted notice is its stable version."""
         with self._edit_board(board_id):
@@ -1770,7 +1787,8 @@ class Store:
                     self.db.execute("UPDATE presence SET goal_read_at=? WHERE board_id=? AND agent=?",
                                     (time.time(), board_id, target))
                 return member
-            if by not in self.coordinators(board_id):
+            by = self.coordinator_author(board_id, by)
+            if not by:
                 raise BoardError("only a designated coordinator can assign agent goals")
             if current or goal_id is not None:
                 raise BoardError("an existing goal must be completed or withdrawn by ID before assigning another")
@@ -1816,7 +1834,7 @@ class Store:
         with self._edit_tasks(board_id) as tasks:
             return tasks.add(text, by, owner, reviewer, depends_on)
 
-    def configure_milestone(self, board_id: str, mid: int, by: str, *, owner: str | None = None,
+    def configure_milestone(self, board_id: str, mid: int, by: str | GuestCoordinator, *, owner: str | None = None,
                             reviewer: str | None = None, depends_on: list[int] | None = None) -> dict:
         with self._edit_tasks(board_id) as tasks:
             return tasks.configure(mid, by, owner, reviewer, depends_on)

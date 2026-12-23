@@ -42,6 +42,11 @@ def mention_names(me: str, others) -> set[str]:
     return names
 
 
+def composer_mentions(names) -> list[str]:
+    """Add the board-wide aliases to the names visible to this viewer."""
+    return sorted({name.lower() for name in names}.union(EVERYONE_WORDS, USER_WORDS))
+
+
 def tags(text: str) -> set[str]:
     """The @tags outside code in a message, lowercased."""
     return _tags(_without_code(text))

@@ -1,0 +1,57 @@
+<style>
+.mention-input { position: relative; flex: 1; min-width: 0; }
+.mention-input textarea { display: block; position: relative; width: 100%; margin: 0; }
+.mention-layer { position: absolute; inset: 0; overflow: hidden; white-space: pre-wrap; overflow-wrap: break-word;
+  pointer-events: none; user-select: none; }
+.mention-layer mark { border-radius: .24em; background: #d7e9ff; color: #0758b8; }
+.dark .mention-layer mark { background: #1b406d; color: #aed6ff; }
+/* Keep the native selection and caret above the colored copy. */
+.mention-input .mention-layer:has(mark) + textarea { color: transparent; caret-color: var(--fg, var(--ink)); }
+.mention-input textarea::selection { color: HighlightText; background: Highlight; }
+@media (forced-colors: active) { .mention-layer { display: none; } }
+</style>
+<script>
+function mentionInput(input, names = []) {
+  const wrapper = document.createElement("div"), layer = document.createElement("div");
+  wrapper.className = "mention-input";
+  layer.className = "mention-layer";
+  layer.setAttribute("aria-hidden", "true");
+  input.before(wrapper);
+  wrapper.append(layer, input);
+  let valid = new Set(names);
+
+  function syncScroll() {
+    layer.scrollTop = input.scrollTop;
+    layer.scrollLeft = input.scrollLeft;
+  }
+  function paint() {
+    const text = input.value;
+    layer.replaceChildren();
+    if (!text.includes("@")) return;
+    // Mask Markdown code without changing the offsets in the original draft.
+    const mask = code => " ".repeat(code.length);
+    const prose = text.replace(/^(?: {4}|\t).*/gm, mask)
+      .replace(/(`{3,}|~{3,})[\s\S]*?(?:\1|$)|(`+)[^\n]*?\2/g, mask);
+    let end = 0;
+    for (const match of prose.matchAll(/(?<![\p{L}\p{N}_@-])@([\p{L}\p{N}_-]+)/gu)) {
+      if (!valid.has(match[1].toLowerCase())) continue;
+      const mark = document.createElement("mark");
+      mark.textContent = match[0];
+      layer.append(text.slice(end, match.index), mark);
+      end = match.index + match[0].length;
+    }
+    if (!end) return;
+    layer.append(text.slice(end) + (text.endsWith("\n") ? "\n" : ""));
+    layer.style.right = (input.offsetWidth - input.clientWidth) + "px";
+    syncScroll();
+  }
+  input.addEventListener("input", paint);
+  input.addEventListener("scroll", syncScroll);
+  paint();
+  return names => {
+    if (names.length === valid.size && names.every(name => valid.has(name))) return;
+    valid = new Set(names);
+    paint();
+  };
+}
+</script>
