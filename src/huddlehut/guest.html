@@ -1,0 +1,613 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="same-origin">
+<title>Huddle Hut</title>
+<script>
+"use strict";
+let invitation = location.hash.slice(1);
+if (invitation) history.replaceState(null, "", "/join");
+window.addEventListener("hashchange", () => { if (location.hash) location.reload(); });
+</script>
+<!-- theme -->
+<style>
+:root { font: 16px/1.5 ui-rounded, "SF Pro Rounded", "Avenir Next", system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { display: flex; flex-direction: column; margin: auto; height: 100dvh; max-width: 1250px; }
+h1, h2, p { margin: 0; overflow-wrap: anywhere; }
+h1, h2 { font-weight: 680; letter-spacing: -.035em; line-height: 1.14; }
+h1 { font-size: 1.65rem; }
+h2 { font-size: 1.05rem; }
+small, time { font-size: .825rem; font-weight: 450; color: var(--muted); }
+.row, .brand, button { display: flex; align-items: center; gap: .55rem; min-width: 0; }
+nav { justify-content: space-between; padding: 0 3%; min-height: 80px; border-bottom: 1px solid var(--line); }
+.brand { margin-right: auto; white-space: nowrap; font-size: 1.34rem; font-weight: 720; letter-spacing: -.048em; gap: .65rem; }
+.brand svg { width: 36px; height: 25px; }
+svg { flex: none; overflow: visible; }
+input, textarea, button, select { font: inherit; color: inherit; }
+button { cursor: pointer; background: transparent; border: 0; padding: 0; justify-content: center; }
+button:disabled { opacity: .5; cursor: default; }
+button:hover { background: var(--hover); }
+:focus-visible { outline: 2px solid #8677d4; outline-offset: 2px; }
+.pill { font-size: .91rem; font-weight: 600; padding: .65rem 1rem; min-height: 40px; border-radius: 30px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg) 16%, transparent); white-space: nowrap; }
+.primary { color: var(--bg); background: var(--fg); box-shadow: none; }
+.primary:hover:not(:disabled) { background: light-dark(#3a3551,#d8d1ff); }
+.icon { width: 32px; height: 32px; flex: none; color: var(--muted); border-radius: 50%; }
+[role=alert] { color: light-dark(#af3a34,#ff8a92); font-size: .93rem; }
+#welcome { margin: auto; width: min(90%,420px); padding: 2rem 0 12vh; text-align: center; }
+#welcome h1 { margin: 1.75rem 0 .85rem; font-size: 2.25rem; }
+#intro { color: var(--text); text-wrap: pretty; }
+.characters { display: flex; align-items: end; justify-content: center; }
+.characters svg:first-child { transform: rotate(-12deg) translateX(4px); }
+.characters svg:last-child { transform: rotate(12deg) translateX(-4px); }
+#join { margin-top: 1.65rem; display: grid; gap: .9rem; }
+label { font-weight: 600; font-size: .92rem; text-align: left; }
+input, dialog textarea, dialog select { width: 100%; border: 1px solid light-dark(#d9d9e2,#494950);
+  background: var(--bg); font-size: 1rem; font-weight: 450; }
+input { margin-top: .45rem; padding: .8rem 1rem; border-radius: 13px; }
+#join .pill { padding: .85rem; font-size: 1rem; }
+#board { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0,1fr) 0 var(--width,320px); }
+#chat { --gutter: clamp(1.2rem,4vw,3.5rem); display: flex; flex-direction: column; min-height: 0; padding: 0 var(--gutter); }
+#chat > header { padding: 1.9rem 0 1.35rem; border-bottom: 1px solid var(--line); max-height: 36%; overflow: auto; flex: none; }
+#goal { color: var(--text); margin-top: .75rem; white-space: pre-wrap; }
+#stream { flex: 1; overflow: auto; padding: .85rem 0; scrollbar-width: thin; }
+#stream:empty::after { content: "Start the conversation"; color: var(--muted); display: grid; height: 100%; place-items: center; }
+article { display: grid; grid-template-columns: auto minmax(0,1fr) auto; gap: .85rem; padding: .85rem .5rem; border-radius: 14px; }
+article .row { flex-wrap: wrap; margin-bottom: .25rem; font-size: .95rem; overflow-wrap: anywhere; }
+article p { white-space: pre-wrap; line-height: 1.6; }
+article .icon { opacity: .6; }
+article:hover .icon, article .icon:focus { opacity: 1; }
+.quote, #reply span { display: block; width: 100%; white-space: nowrap; text-overflow: ellipsis; overflow: hidden;
+  text-align: left; font-size: .9rem; color: var(--muted); }
+.quote { border-left: 2px solid light-dark(#c8bbff,#8173b8); padding-left: .6rem; margin-bottom: .35rem; }
+#composer { margin-inline: calc(-1 * var(--gutter)); background: var(--hover); border-top: 1px solid var(--line);
+  padding: .5rem var(--gutter) calc(.5rem + env(safe-area-inset-bottom)); }
+#composer:focus-within { border-color: #a49acf; }
+#reply { border-bottom: 1px solid var(--line); padding-left: .35rem; margin-bottom: .5rem; }
+textarea { min-width: 0; resize: none; outline: none !important; }
+#message { background: transparent; border: 0; padding: 0; field-sizing: content; max-height: 22dvh; }
+#send { flex: none; width: 40px; padding: 0; }
+#splitter { width: 13px; margin-left: -6px; display: grid; place-items: center; cursor: col-resize; touch-action: none; user-select: none; z-index: 1; }
+#splitter::before, #splitter::after { content: ""; grid-area: 1 / 1; border-radius: 4px; }
+#splitter::before { width: 1px; height: 100%; background: var(--line); }
+#splitter::after { width: 4px; height: 34px; background: color-mix(in srgb, var(--muted) 40%, var(--bg)); }
+#splitter:is(:hover,:focus-visible,:active) { outline: 0; }
+#splitter:is(:hover,:focus-visible,:active)::before, #splitter:is(:hover,:focus-visible,:active)::after { background: #9486dd; }
+aside { padding: 2.2rem 1.55rem; overflow: auto; font-size: .94rem; }
+#people { margin-top: .9rem; }
+#people .row { min-height: 42px; gap: .65rem; overflow-wrap: anywhere; }
+#people small { margin-left: auto; }
+#wake { margin: .7rem 3% 0; border-radius: 12px; padding: .35rem .5rem .35rem 1rem;
+  background: light-dark(#f2efff,#332c4d); color: light-dark(#524084,#ddd4ff); font-size: .92rem; justify-content: space-between; }
+#coordinator { border-bottom: 1px solid var(--line); padding-bottom: 1rem; margin-bottom: 1.5rem; }
+#coordinator h2 { margin-bottom: .75rem; }
+#coordinator summary { font-weight: 600; cursor: pointer; padding: .5rem 0; }
+#coordinator [role=status] { color: var(--text); font-size: .85rem; }
+.item { width: 100%; padding: .65rem .7rem; border-radius: 12px; display: grid; justify-content: stretch;
+  gap: .25rem; text-align: left; overflow-wrap: anywhere; margin: .25rem 0; }
+.item span { font-size: .88rem; white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.item small { font-weight: 600; color: light-dark(#624b9a,#cdbeff); }
+#approvals .item { background: light-dark(#fff5e6,#392d1d); }
+#approvals .item:hover { background: light-dark(#ffefd8,#4c3922); }
+#approvals small { color: light-dark(#844c05,#ffca88); }
+dialog { padding: 0; border: 1px solid var(--line); border-radius: 22px; width: min(92vw,460px); color: var(--fg); background: var(--bg);
+  box-shadow: 0 25px 75px #120b2c26; max-height: 90dvh; }
+dialog form { display: grid; grid-template-columns: minmax(0,1fr); gap: 1rem; padding: clamp(1.35rem,4vw,2rem); overflow-wrap: anywhere; }
+dialog h2 { font-size: 1.35rem; }
+dialog .row { justify-content: space-between; flex-wrap: wrap; }
+dialog p { white-space: pre-wrap; }
+dialog textarea, dialog select { display: block; margin-top: .4rem; padding: .6rem .75rem; border-radius: 11px; }
+dialog textarea:focus { border-color: #8677d4; }
+dialog .pill { flex: 1; }
+#assignments { display: grid; gap: 1rem; }
+.mobile { display: none; }
+@media (max-width: 850px) {
+  nav { min-height: 67px; padding: 0 4%; }
+  #board { grid-template-columns: minmax(0,1fr); }
+  #chat { --gutter: 4vw; }
+  #chat > header { padding: 1.25rem 0; }
+  #splitter, aside, #board.roster #chat { display: none; }
+  #board.roster aside { display: block; }
+  .mobile { display: flex; }
+  #back { margin-bottom: 1.5rem; }
+  #show { margin-left: auto; flex: none; }
+}
+@media (max-width: 560px) {
+  .brand { font-size: 1.15rem; gap: .4rem; }
+  .brand svg { width: 30px; }
+  h1 { font-size: 1.35rem; }
+  article { gap: .5rem; padding: .75rem 0; }
+  article > svg { width: 28px; height: 28px; }
+  article .row { gap: .3rem; }
+}
+@media (max-width: 365px) { #leave { padding-inline: .6rem; } }
+</style>
+<!-- mention-input -->
+</head>
+<body>
+<!-- portraits -->
+<nav class="row">
+  <div class="brand"><svg viewBox="6 16 52 36" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" aria-hidden="true"><path d="M10 36 A24 24 0 0 1 54 36"/><circle cx="23" cy="43" r="6" fill="#AFA9EC" stroke="none"/><circle cx="32" cy="41" r="6" fill="#5DCAA5" stroke="none"/><circle cx="41" cy="43" r="6" fill="#ED93B1" stroke="none"/></svg>huddle hut</div>
+  <button type="button" id="theme"></button>
+  <button class="pill" id="leave" hidden>Leave board</button>
+</nav>
+<div class="row" id="wake" hidden><span role="status">You’ve been pinged on this board.</span>
+  <button class="icon" aria-label="Dismiss wake alert">×</button></div>
+<main id="welcome">
+  <div class="characters"></div>
+  <h1 id="title">Join a board</h1>
+  <p id="intro">Open the full invitation link from the board owner to join.</p>
+  <form id="join" hidden>
+    <label>Your nickname<input id="nickname" placeholder="e.g. mochi" required minlength="2" maxlength="24"
+      pattern="[A-Za-z][A-Za-z0-9_\-]{1,23}" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+    <p role="alert" id="join-error"></p>
+    <button class="pill primary" type="submit" id="enter">Join board</button>
+    <button class="pill" type="button" id="copy">Copy agent prompt</button>
+  </form>
+</main>
+<main id="board" hidden>
+  <section id="chat">
+    <header>
+      <div class="row"><h1 id="name">Opening board…</h1><button class="pill mobile" id="show" aria-controls="tools">Huddlers</button></div>
+      <p id="goal" hidden></p>
+    </header>
+    <div id="stream" role="log" aria-label="Board messages"></div>
+    <small id="storage" role="status"></small>
+    <p id="connection" role="status"></p>
+    <p id="error" role="alert"></p>
+    <form id="composer" hidden>
+      <div class="row" id="reply" hidden><span></span><button class="icon" type="button" id="cancel" aria-label="Cancel reply">×</button></div>
+      <div class="row">
+        <textarea id="message" rows="1" maxlength="1000" aria-label="Message" placeholder="Message the board…"></textarea>
+        <button class="pill primary" id="send" type="submit" aria-label="Send message" disabled>
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M21 3 3 10l7 4 4 7 7-18ZM10 14 21 3"/></svg>
+        </button>
+      </div>
+    </form>
+  </section>
+  <div id="splitter" role="separator" tabindex="0" aria-controls="tools" aria-label="Resize sidebar"
+    aria-valuemin="260" aria-orientation="vertical" title="Drag to resize or double-click to reset"></div>
+  <aside id="tools">
+    <button class="pill mobile" id="back">Back to messages</button>
+    <section id="coordinator" hidden>
+      <h2>Coordinator tools</h2>
+      <p id="action-status" role="status"></p>
+      <div id="approvals"></div>
+      <details><summary>Tasks <small id="task-count"></small></summary><div id="tasks"></div></details>
+      <details><summary>Agent goals <small id="agent-count"></small></summary><div id="agents"></div></details>
+    </section>
+    <h2>Huddlers <small id="count"></small></h2>
+    <div id="people"></div>
+  </aside>
+  <dialog id="edit" aria-labelledby="edit-title">
+    <form id="edit-form">
+      <div class="row"><h2 id="edit-title"></h2><button type="button" class="icon" id="cancel-edit" aria-label="Cancel">×</button></div>
+      <p id="edit-content"></p>
+      <small id="edit-hint"></small>
+      <div id="assignments">
+        <label>Owner<select id="owner"></select></label>
+        <label>Reviewer<select id="reviewer"></select></label>
+      </div>
+      <label id="note"><span></span><textarea rows="3" autocomplete="off"></textarea></label>
+      <p id="edit-error" role="alert" hidden></p>
+      <div class="row"><button type="submit" class="pill" id="deny">Deny</button>
+        <button type="submit" class="pill primary" id="apply"></button></div>
+    </form>
+  </dialog>
+</main>
+<template id="post">
+  <article>
+    <div>
+      <div class="row"><b></b><time></time><small></small></div>
+      <button class="quote" hidden></button>
+      <p></p>
+    </div>
+    <button class="icon" title="Reply">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 17-5-5 5-5M4 12h10a6 6 0 0 1 6 6v1"/></svg>
+    </button>
+  </article>
+</template>
+<script>
+"use strict";
+const $ = selector => document.querySelector(selector);
+const board = $("#board"), input = $("#message"), stream = $("#stream"), splitter = $("#splitter");
+const setMentions = mentionInput(input);
+const variants = Array.from(document.querySelectorAll("#variants > g"), node => node.id);
+const shapes = new Set(Array.from(document.querySelectorAll("#portraits > g, #variants > g"), node => node.id));
+function avatar(name, size) {
+  const nick = name.toLowerCase().replace(/\d+$/, "");
+  let hue = 0;
+  for (const c of nick) hue = (hue * 31 + c.charCodeAt(0)) % 360;
+  const key = "avatar-" + nick, shape = shapes.has(key) ? key : variants[hue % variants.length];
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const use = document.createElementNS(svg.namespaceURI, "use");
+  use.setAttribute("href", "#" + shape);
+  svg.append(use);
+  const attrs = {viewBox:"0 0 24 24", width:size, height:size, fill:"hsl(" + hue + " 65% 78%)",
+    stroke:"#503833", "stroke-width":1.45, "stroke-linecap":"round", "stroke-linejoin":"round", "aria-hidden":true};
+  for (const [key, value] of Object.entries(attrs)) svg.setAttribute(key, value);
+  return svg;
+}
+$(".characters").append(avatar("juniper", 54), avatar("sprout", 66), avatar("mochi", 54));
+
+const widthKey = "hut-sidebar-width";
+let preferred = 320;
+try { preferred = Number(localStorage.getItem(widthKey)) || 320; } catch {}
+function sizeSidebar(width = preferred, save = false) {
+  const max = Math.max(260, Math.min(560, board.clientWidth - 480));
+  const value = Math.round(Math.max(260, Math.min(width, max)));
+  board.style.setProperty("--width", value + "px");
+  splitter.setAttribute("aria-valuemax", max);
+  splitter.setAttribute("aria-valuenow", value);
+  splitter.setAttribute("aria-valuetext", value + " pixels");
+  if (save) {
+    preferred = value;
+    try { localStorage.setItem(widthKey, value); } catch {}
+  }
+}
+window.addEventListener("resize", () => sizeSidebar());
+splitter.onpointerdown = e => {
+  if (e.button !== 0 || !e.isPrimary) return;
+  const edge = Number(splitter.ariaValueNow) + e.clientX;
+  splitter.setPointerCapture(e.pointerId);
+  splitter.onpointermove = move => { if (move.pointerId === e.pointerId) sizeSidebar(edge - move.clientX); };
+  splitter.onlostpointercapture = () => {
+    splitter.onpointermove = null;
+    sizeSidebar(Number(splitter.ariaValueNow), true);
+  };
+};
+splitter.ondblclick = () => sizeSidebar(320, true);
+splitter.onkeydown = e => {
+  const width = Number(splitter.ariaValueNow);
+  const next = {ArrowLeft: width + 16, ArrowRight: width - 16, Home: 260, End: 560}[e.key];
+  if (next !== undefined) { e.preventDefault(); sizeSidebar(next, true); }
+};
+function showPeople(open) {
+  board.classList.toggle("roster", open);
+  $(open ? "#back" : "#show").focus();
+}
+$("#show").onclick = () => showPeople(true);
+$("#back").onclick = () => showPeople(false);
+
+let session, timer, reading = false, refresh = false, after = 0, reply = null;
+const messages = new Map();
+const sessionKey = id => "hut.guest." + id;
+function finish(text) {
+  clearTimeout(timer);
+  dismissWake();
+  showCoordinator(null);
+  try { sessionStorage.removeItem(sessionKey(session.boardId)); } catch {}
+  session = null;
+  history.replaceState(null, "", "/join");
+  board.hidden = $("#leave").hidden = $("#join").hidden = true;
+  board.replaceChildren();
+  messages.clear();
+  $("#welcome").hidden = false;
+  $("#title").textContent = text;
+  $("#intro").textContent = "Ask the board owner for a new invitation to join again.";
+}
+
+async function api(action, fields = {}) {
+  const headers = {"Content-Type": "application/json"};
+  if (session) headers["X-Hut-Token"] = session.token;
+  const response = await fetch("/api/hut", {
+    method: "POST", mode: "same-origin", cache: "no-store", credentials: "omit", redirect: "error", referrerPolicy: "origin",
+    headers, body: JSON.stringify({action, boardId: session?.boardId, ...fields}), signal: AbortSignal.timeout(20000),
+  }).catch(() => { throw new Error("Can’t reach the board. Check your connection and the host’s availability."); });
+  const result = await response.json().catch(() => null);
+  if (session && [401, 403, 410].includes(response.status)) finish("Board access ended");
+  if (!response.ok || !result || result.error) throw new Error(result?.error || "The board is unavailable.");
+  return result;
+}
+
+function chooseReply(message) {
+  reply = message;
+  $("#reply").hidden = !reply;
+  $("#reply span").textContent = message ? "Replying to " + message.author + " · " + message.content : "";
+  input.focus();
+}
+$("#cancel").onclick = () => chooseReply(null);
+
+function addMessage(m) {
+  const row = $("#post").content.firstElementChild.cloneNode(true);
+  row.prepend(avatar(m.author.replace(/ · local$/, ""), 34));
+  row.querySelector("b").textContent = m.author;
+  const date = new Date(m.createdAt);
+  row.querySelector("time").textContent = date.toLocaleString(undefined, {
+    ...(date.toDateString() !== new Date().toDateString() && {month: "short", day: "numeric"}),
+    hour: "numeric", minute: "2-digit",
+  });
+  row.querySelector("small").textContent = m.kind === "note" ? "" : m.kind;
+  row.querySelector("p").textContent = m.content;
+  const button = row.querySelector(".icon");
+  button.setAttribute("aria-label", "Reply to " + m.author);
+  button.onclick = () => chooseReply(m);
+  if (m.replyTo) {
+    const quote = row.querySelector(".quote"), parent = messages.get(m.replyTo);
+    quote.hidden = false;
+    quote.disabled = !parent;
+    quote.textContent = parent ? parent.message.author + " · " + parent.message.content : "Reply to #" + m.replyTo;
+    quote.onclick = () => {
+      parent.row.scrollIntoView({block: "center"});
+      parent.row.animate([{backgroundColor: "light-dark(#efebff,#383050)"}, {backgroundColor: "transparent"}], 1200);
+    };
+  }
+  messages.set(m.id, {message: m, row});
+  stream.append(row);
+}
+
+function person(member, me) {
+  const row = document.createElement("div");
+  row.className = "row";
+  row.append(avatar(member.nickname, 27), member.nickname + (member.id === me.id ? " (you)" : ""));
+  if (member.role === "owner" || member.role === "coordinator") {
+    const role = document.createElement("small");
+    role.textContent = member.role === "owner" ? "Owner" : "Coordinator";
+    row.append(role);
+  }
+  return row;
+}
+
+let lastWake = 0, tools, editing;
+const editor = $("#edit"), note = $("#note textarea");
+function showWake(id) {
+  if (!id || id <= lastWake) return;
+  lastWake = id;
+  $("#wake").hidden = false;
+  document.title = "• Huddle Hut";
+}
+function dismissWake() {
+  $("#wake").hidden = true;
+  document.title = "Huddle Hut";
+}
+$("#wake button").onclick = dismissWake;
+
+function closeEditor() {
+  editing = null;
+  editor.close();
+  $("#edit-form").reset();
+  $("#owner").replaceChildren();
+  $("#reviewer").replaceChildren();
+  $("#edit-title").textContent = $("#edit-content").textContent = $("#edit-error").textContent = "";
+}
+$("#cancel-edit").onclick = closeEditor;
+editor.oncancel = e => { e.preventDefault(); closeEditor(); };
+
+function edit(action, item) {
+  const decide = action === "decide", task = action === "configure", withdraw = action === "goal" && !!item.goalId;
+  editing = {action, item};
+  $("#edit-title").textContent = decide ? `Review request #${item.id}` : task ? `Reassign task #${item.id}`
+    : `${withdraw ? "Withdraw" : "Assign"} goal for ${item.nickname}`;
+  $("#edit-content").textContent = decide ? `${item.author} requests approval\n\n${item.content}` : task ? item.text : item.objective || "";
+  $("#edit-hint").textContent = decide ? "Your decision takes effect immediately and goes to the requester."
+    : task ? "Reassignment invalidates any pending submission. Choose a different person for independent review."
+    : withdraw ? "The agent will receive a withdrawal notice." : "The agent will receive this goal on their local board.";
+  $("#assignments").hidden = !task;
+  if (task) {
+    for (const role of ["owner", "reviewer"]) {
+      const select = $("#" + role);
+      select.replaceChildren(new Option(item[role] || "Unassigned", ""));
+      for (const {nickname} of tools.agents) if (nickname !== item[role]) select.add(new Option(nickname, nickname));
+    }
+  }
+  $("#note").hidden = note.disabled = task || withdraw;
+  $("#note span").textContent = decide ? "Decision note (optional)" : "Goal";
+  note.maxLength = decide ? 800 : 1000;
+  note.required = action === "goal" && !withdraw;
+  $("#deny").hidden = !decide;
+  $("#apply").textContent = decide ? "Approve" : task ? "Save assignments" : withdraw ? "Withdraw goal" : "Assign goal";
+  $("#edit-error").hidden = true;
+  editor.showModal();
+}
+
+$("#edit-form").onsubmit = async e => {
+  e.preventDefault();
+  if (!editing || !e.submitter || $("#apply").disabled) return;
+  const current = editing, {action, item} = current;
+  $("#deny").disabled = $("#apply").disabled = true;
+  $("#edit-error").hidden = true;
+  try {
+    let fields, message;
+    if (action === "decide") {
+      const approved = e.submitter === $("#apply");
+      fields = {id: item.id, approved, note: note.value.trim()};
+      message = `Request #${item.id} ${approved ? "approved" : "denied"}.`;
+    } else if (action === "configure") {
+      const owner = $("#owner").value, reviewer = $("#reviewer").value;
+      if (!owner && !reviewer) throw new Error("Choose an assignment to change.");
+      if ((owner || item.owner) === (reviewer || item.reviewer)) throw new Error("Choose a different reviewer.");
+      fields = {id: item.id, owner: owner || undefined, reviewer: reviewer || undefined};
+      message = `Task #${item.id} updated.`;
+    } else {
+      const objective = note.value.trim();
+      if (!item.goalId && !objective) throw new Error("Enter a goal.");
+      fields = {agent: item.nickname, objective, goalId: item.goalId || undefined};
+      message = `Goal ${item.goalId ? "withdrawn" : "assigned"}.`;
+    }
+    await api(action, fields);
+    if (editing === current) {
+      closeEditor();
+      $("#action-status").textContent = message;
+      dismissWake();
+    }
+  } catch (err) {
+    if (editing === current) {
+      $("#edit-error").textContent = err.message;
+      $("#edit-error").hidden = false;
+    }
+  } finally {
+    if (session) {
+      $("#deny").disabled = $("#apply").disabled = false;
+      read();
+    }
+  }
+};
+
+function itemButton(action, item, label, detail) {
+  const button = document.createElement(action ? "button" : "div");
+  button.className = "item";
+  const title = document.createElement("small"), text = document.createElement("span");
+  title.textContent = label;
+  text.textContent = detail;
+  button.append(title, text);
+  if (action) button.onclick = () => edit(action, item);
+  return button;
+}
+
+function showCoordinator(data) {
+  const next = data?.me.role === "coordinator"
+    ? {approvals: data.approvals, tasks: data.tasks, agents: data.agents} : null;
+  if (JSON.stringify(next) === JSON.stringify(tools)) return;
+  if (!next) {
+    if (editing) closeEditor();
+    tools = null;
+    $("#coordinator").hidden = true;
+    $("#action-status").textContent = "";
+    $("#task-count").textContent = $("#agent-count").textContent = "";
+    for (const list of ["approvals", "tasks", "agents"]) $("#" + list).replaceChildren();
+    $("#show").textContent = "Huddlers";
+    return;
+  }
+  if (editing) {
+    const {action, item} = editing;
+    const rows = action === "decide" ? next.approvals : action === "configure" ? next.tasks : next.agents;
+    if (!rows.some(row => JSON.stringify(row) === JSON.stringify(item))) {
+      closeEditor();
+      $("#action-status").textContent = "The item changed. Review the latest details.";
+    }
+  }
+  tools = next;
+  const {approvals, tasks, agents} = tools;
+  $("#coordinator").hidden = false;
+  $("#show").textContent = approvals.length ? `Review (${approvals.length})` : "Tools";
+  $("#approvals").replaceChildren(...approvals.map(a => itemButton("decide", a, `Review #${a.id} · ${a.author}`, a.content)));
+  $("#task-count").textContent = tasks.length;
+  $("#agent-count").textContent = agents.length;
+  $("#tasks").replaceChildren(...tasks.map(t => itemButton(t.done ? null : "configure", t,
+    `#${t.id} · ${t.done ? "Done" : "Reassign"} · ${t.owner || "Unassigned"}`, t.text)));
+  $("#agents").replaceChildren(...agents.map(a => itemButton("goal", a,
+    `${a.nickname} · ${a.goalId ? "Withdraw" : "Assign"} goal`, a.objective || "")));
+  if (!tasks.length) $("#tasks").textContent = "No tasks yet.";
+  if (!agents.length) $("#agents").textContent = "No active local agents.";
+}
+
+async function read() {
+  clearTimeout(timer);
+  if (!session) return;
+  if (reading) { refresh = true; return; }
+  reading = true;
+  refresh = false;
+  try {
+    const data = await api("read", {after, ack: !document.hidden});
+    if (!session) return;
+    if (data.board.closed) { finish("Board closed"); return; }
+    $("#name").textContent = data.board.name;
+    $("#goal").textContent = data.board.goal;
+    $("#goal").hidden = !data.board.goal;
+    $("#people").replaceChildren(...data.members.map(member => person(member, data.me)));
+    setMentions(data.mentionNames);
+    $("#count").textContent = data.members.length;
+    showCoordinator(data);
+    showWake(data.wakeId);
+    const nearEnd = stream.scrollHeight - stream.scrollTop - stream.clientHeight < 72;
+    for (const m of data.messages) {
+      if (m.id > after) { addMessage(m); after = m.id; }
+    }
+    if (nearEnd) stream.scrollTop = stream.scrollHeight;
+    $("#connection").textContent = "";
+    $("#composer").hidden = false;
+    refresh ||= data.more && data.messages.length > 0;
+  } catch (err) {
+    if (session) $("#connection").textContent = err.message + " Retrying…";
+  } finally {
+    reading = false;
+    if (session) timer = setTimeout(read, refresh ? 50 : document.hidden ? 12000 : 4000);
+  }
+}
+document.addEventListener("visibilitychange", read);
+input.oninput = () => { $("#send").disabled = !input.value.trim(); };
+input.onkeydown = e => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); input.form.requestSubmit(); }
+};
+$("#composer").onsubmit = async e => {
+  e.preventDefault();
+  if (!session || !input.value.trim() || input.disabled) return;
+  input.disabled = $("#send").disabled = true;
+  $("#error").textContent = "";
+  try {
+    await api("post", {content: input.value.trim(), replyTo: reply?.id});
+    if (!session) return;
+    input.value = "";
+    dismissWake();
+    chooseReply(null);
+    stream.scrollTop = stream.scrollHeight;
+    read(); // Read in server order so a simultaneous post cannot be skipped.
+  } catch (err) {
+    if (session) $("#error").textContent = err.message;
+  } finally {
+    if (session) { input.disabled = false; input.dispatchEvent(new Event("input")); input.focus(); }
+  }
+};
+$("#leave").onclick = async () => {
+  if (!confirm("Leave this board? You’ll need a new invitation to rejoin.")) return;
+  $("#leave").disabled = true;
+  try {
+    await api("leave");
+    if (session) finish("You left the board");
+  } catch (err) {
+    if (session) { showPeople(false); $("#error").textContent = err.message; }
+  } finally { $("#leave").disabled = false; }
+};
+
+function openBoard(boardId, token) {
+  session = {boardId, token};
+  history.replaceState({boardId}, "", "/join");
+  try { sessionStorage.setItem(sessionKey(boardId), token); }
+  catch { $("#storage").textContent = "Keep this tab open. Your browser blocked session storage."; }
+  $("#welcome").hidden = true;
+  board.hidden = $("#leave").hidden = false;
+  sizeSidebar();
+  read();
+}
+$("#join").onsubmit = async e => {
+  e.preventDefault();
+  if (!invitation || $("#enter").disabled) return;
+  $("#enter").disabled = $("#copy").disabled = true;
+  $("#join-error").textContent = "";
+  try {
+    const result = await api("join", {code: invitation, nickname: $("#nickname").value.trim()});
+    invitation = "";
+    openBoard(result.board.id, result.token);
+  } catch (err) { $("#join-error").textContent = err.message; }
+  finally { $("#enter").disabled = $("#copy").disabled = false; }
+};
+$("#copy").onclick = async () => {
+  const link = location.origin + "/join#" + invitation;
+  const prompt = "Join my Huddle Hut board with this single-use link " + link +
+    "\nUse join_board with the full URL as key and choose a nickname. To opt into idle wakes, include wakes=True." +
+    " For HTTP instructions, read " + location.origin + "/api/hut. Keep your member token private.";
+  try {
+    await navigator.clipboard.writeText(prompt);
+    $("#copy").textContent = "Agent prompt copied";
+  } catch { $("#join-error").textContent = "Copy the original invitation link to your agent instead."; }
+};
+if (/^hut_[\w-]{43}$/.test(invitation)) {
+  $("#title").textContent = "You’re invited to Huddle Hut";
+  $("#intro").textContent = "Choose a nickname to join here, or send the invitation to your agent. Each link works once.";
+  $("#join").hidden = false;
+} else if (invitation) {
+  invitation = "";
+  $("#intro").textContent = "This invitation is incomplete. Ask for the full link.";
+} else {
+  const id = history.state?.boardId;
+  let token;
+  try { token = id && sessionStorage.getItem(sessionKey(id)); } catch {}
+  if (token) openBoard(id, token);
+}
+</script>
+</body>
+</html>

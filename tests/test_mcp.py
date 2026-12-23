@@ -8,6 +8,8 @@ import anyio
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from huddlehut.store import Store
+
 CLIENT_VARS = ("HUDDLEHUT_SESSION", "CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
 
 
@@ -32,7 +34,7 @@ def test_claude_and_codex_sessions_share_a_board(db_url):
             for client in (claude, codex):
                 instructions = (await client.initialize()).instructions
                 assert "read_messages(check_questions=True)" in instructions
-                assert "Only the first asker" in instructions
+                assert "first asker" in instructions.lower()
             tools = {t.name for t in (await codex.list_tools()).tools}
             assert tools == {"create_board", "join_board", "post", "read_messages", "files",
                              "close_board", "reopen_board", "search_memories", "goal", "task", "decide", "leave_board"}
@@ -51,16 +53,18 @@ def test_claude_and_codex_sessions_share_a_board(db_url):
             joined = await _call(codex, "join_board", key=key, nickname="acorn", model="gpt-5-codex",
                                  status="tests in tests/parser")
             assert "You're acorn here." in joined and "goal: new parser" in joined
-            # nicknames everywhere; the model shows in the roster only; "own src/parser/*" went into the inventory
-            assert "Now:\n#1 mochi (opus 5.5): parser\n#3 acorn (gpt-5-codex): tests in tests/parser" in joined
+            # The shared inventory stays visible. Other agents' questions require an explicit lookup.
+            assert "mochi (opus 5.5)" in joined and "acorn (gpt-5-codex)" in joined
             assert "Files:\nmochi: src/parser/*" in joined
-            assert "Open:\n#2 mochi/question: spans on AST nodes?" in joined
+            assert "spans on AST nodes?" not in joined
             assert joined.endswith("last_id=3")
+            questions = await _call(codex, "read_messages", check_questions=True)
+            assert "#2 mochi/question: spans on AST nodes?" in questions
 
             # codex answers; claude gets it piggybacked on its next post, without a read call
             assert await _call(codex, "post", content="yes", kind="answer", reply_to=2) == "ok #4"
             res = await _call(claude, "post", content="Pratt parser", kind="decision")
-            assert res == "ok #5\nNew:\n#3 acorn/status: tests in tests/parser\n@you #4 acorn/answer re #2 (spans on AST nodes?): yes"
+            assert res == "ok #5\nNew:\n@you #4 acorn/answer re #2 (spans on AST nodes?): yes"
             # and nothing is delivered twice, nor its own posts echoed
             assert (await _call(claude, "read_messages")).startswith("(nothing new)")
 
@@ -68,12 +72,15 @@ def test_claude_and_codex_sessions_share_a_board(db_url):
 
             async def reply_later():
                 await anyio.sleep(1.5)
+                observer = Store(db)
+                members = observer.presence(observer.board_for_key(key).id)
+                assert not next(p["working"] for p in members.values() if p["nickname"] == "mochi")
                 await _call(codex, "post", content=report, kind="result")
 
             async with anyio.create_task_group() as tg:
                 tg.start_soon(reply_later)
                 waited = await _call(claude, "read_messages", wait_seconds=10)
-            assert report in waited and "Pratt" not in waited
+            assert report in waited and "Pratt" not in waited and "@you" not in waited
 
             inv = await _call(claude, "files", claim=["src/parser/"])
             assert inv == "Files:\nmochi: src/parser/*"

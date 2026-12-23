@@ -42,6 +42,11 @@ def mention_names(me: str, others) -> set[str]:
     return names
 
 
+def composer_mentions(names) -> list[str]:
+    """Add the board-wide aliases to the names visible to this viewer."""
+    return sorted({name.lower() for name in names}.union(EVERYONE_WORDS, USER_WORDS))
+
+
 def tags(text: str) -> set[str]:
     """The @tags outside code in a message, lowercased."""
     return _tags(_without_code(text))
@@ -102,39 +107,6 @@ def _aliases(presence, me: str, msgs) -> set[str]:
     return {name.lower() for name in names}
 
 
-def preview_ids(store, reader: str, msgs) -> set[int]:
-    """Only condense background traffic. A preview never determines whether to wake an agent."""
-    from .store import USER
-
-    candidates = [m for m in msgs if m.kind in ("status", "note", "result", "answer")
-                  and m.author not in (USER, reader, "huddlehut") and not m.target
-                  and m.delivery != "action" and len(m.content) > 140]
-    if not candidates:
-        return set()
-    board = candidates[0].board_id
-    members = store.presence(board)
-    if members.get(reader, {}).get("coordinator_notice") is not None or sum(p["state"] == "active" for p in members.values()) < 3:
-        return set()
-    names = mention_names(reader, members) | set(EVERYONE_WORDS)
-    if nick := members.get(reader, {}).get("nickname"):
-        names.add(nick)
-    parents = {m.id: m for m in store.messages_by_id(board, (m.reply_to for m in candidates if m.reply_to))}
-    tasks = store.milestones(board)
-    mine = {t["id"] for t in tasks if reader in (t["owner"], t["reviewer"])}
-    relevant = mine | {d for t in tasks if t["id"] in mine for d in t["depends_on"]}
-    relevant.update(t["id"] for t in tasks if mine.intersection(t["depends_on"]))
-    previews = set()
-    for m in candidates:
-        parent = parents.get(m.reply_to)
-        if parent and parent.author in (reader, USER):
-            continue
-        text = m.content + ("\n" + parent.content if parent else "")
-        if _recipients(text) & names or relevant.intersection(map(int, re.findall(r"\bm(\d{1,18})\b", text, re.I))):
-            continue
-        previews.add(m.id)
-    return previews
-
-
 def wake_recipients(message) -> set[str]:
     """Free-text recipients of a post eligible to wake an agent."""
     from .store import USER
@@ -148,7 +120,7 @@ def wake_recipients(message) -> set[str]:
     return _recipients(message.content, directed=message.kind == "note")
 
 
-def wake_requests(store, state, *, waiting=False, after_id: int | None = None) -> list:
+def wake_requests(store, state, *, waiting=False, after_id: int | None = None, routing=None) -> list:
     """Codex and Claude must watch for the user's answer even when other work is on hold."""
     from .store import USER
 
@@ -162,23 +134,27 @@ def wake_requests(store, state, *, waiting=False, after_id: int | None = None) -
         msgs = [m for m in msgs if (m.kind == "decision" and m.target == me) or
                 (m.author == USER and (m.kind == "answer" or m.delivery == "action" or
                                       not tags(m.content).intersection(EVERYONE_WORDS)))]
-    return needs(store, board, me, msgs)
+    return needs(store, board, me, msgs, routing=routing)
 
 
-def needs(store, board_id: str, me: str, msgs, *, presence=None, requests=None) -> list:
-    """Only deliberate requests for this agent can interrupt it or start an idle turn."""
+def needs(store, board_id: str, me: str, msgs, *, presence=None, routing=None, inbox=False) -> list:
+    """Route direct requests. A live inbox can also include tagged updates that never wake a worker."""
     names = None
     coordinator = None
+    broadcast_start = None
     ids = {m.id for m in msgs if m.kind in ("approval", "question", "blocker")}
     ids.update(m.reply_to for m in msgs if m.kind == "answer" and m.reply_to and m.delivery == "auto")
-    # A single reach report often checks the same requests for many readers.
-    if requests is None:
-        requests = {}
+    # Reuse a board snapshot across readers and pages for this pass only.
+    if routing is None:
+        routing = {}
+    requests = routing.setdefault("requests", {})
+    if presence is None:
+        presence = routing.get("presence")
     if missing := ids - requests.keys():
         requests.update(store.request_statuses(board_id, missing))
     urgent = []
     for message in msgs:
-        if message.author == me or message.delivery in ("fyi", "update"):
+        if message.author == me or message.delivery == "fyi" or (message.delivery == "update" and not inbox):
             continue
         if message.id in requests and not requests[message.id]["pending"]:
             continue
@@ -202,13 +178,24 @@ def needs(store, board_id: str, me: str, msgs, *, presence=None, requests=None) 
                     and not _acknowledgment(message)):
                 urgent.append(message)
                 continue
-        recipients = wake_recipients(message)
+        recipients = _recipients(message.content) if inbox else wake_recipients(message)
         if not recipients:
             continue
         if names is None:
             if presence is None:
-                presence = store.presence(board_id)
-            names = _aliases(presence, me, msgs) | set(EVERYONE_WORDS)
+                presence = routing["presence"] = store.presence(board_id)
+            names = _aliases(presence, me, msgs)
         if recipients & names:
             urgent.append(message)
+        elif recipients.intersection(EVERYONE_WORDS):
+            # A tool call alone sets working. Use assignments so opening an inbox can't
+            # turn old broadcasts into new work for an otherwise free agent.
+            member = presence.get(me, {})
+            if broadcast_start is None:
+                if "starts" not in routing:
+                    routing["starts"] = store._tasks(board_id).assignment_starts
+                starts = (member.get("goal_notice"), routing["starts"].get(me))
+                broadcast_start = min((i for i in starts if i is not None), default=float("inf"))
+            if message.id > broadcast_start or (member.get("waiting") and message.created_at >= member["waiting_at"]):
+                urgent.append(message)
     return urgent

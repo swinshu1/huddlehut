@@ -24,7 +24,7 @@ def test_review_correction_and_release(store, board):
     assert child["blocked_by"] == child["depends_on"] == [mid]
     store.set_nickname(board, OWNER, "maple")
     notice, = store.unread(board, OWNER, wake_only=True)
-    assert notice.target == OWNER and "@" not in notice.content and f"task(id={mid})" in notice.content
+    assert notice.target == OWNER and "@" not in notice.content and f'task(action="start", id={mid})' in notice.content
     assert not store.unread(board, NEXT, active_only=True)
 
     with pytest.raises(BoardError, match="blocked"):
@@ -314,6 +314,8 @@ def test_graph_validation_and_undo(store, board):
             store.configure_milestone(board, root, USER, depends_on=[target])
     with pytest.raises(BoardError, match="dependent"):
         store.delete_milestone(board, root)
+    with pytest.raises(BoardError, match="dependent"):
+        store.delete_milestone(board, root, unlink=[mid])
     store.set_milestone_done(board, root, USER)
     assert store._milestone(board, end)["blocked_by"] == [mid]
     store.set_milestone_done(board, root, USER, False)

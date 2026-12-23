@@ -20,9 +20,12 @@ from urllib.parse import parse_qs, urlparse
 from .compact import presence_tag
 from .graph import board_graph
 from .reach import reach
-from .mentions import names_agents, tags
+from .tasks import availability
+from .mentions import composer_mentions, mention_names, names_agents, tags
 from .post_markdown import has_structured_markdown, question_choices, render_post
 from . import pairing, wake_service
+from .sharing import board_page
+from .sharing_service import SharingClient
 from .service import distill_in_background, sweep_stale_sessions
 from .usage import board_usage, capture_links
 from .store import IDLE_AFTER, MAX_POST_CHARS, USER, BoardError, Message, Store, short_id, short_model
@@ -50,7 +53,10 @@ def _addressed(content: str, name: str) -> str:
 
 
 def _msg(m: Message, snippets: dict[int, str], names: dict[str, str]) -> dict:
+    deletion = json.loads(m.goal_deletion) if m.goal_deletion else None
     return {"id": m.id, "author": m.author, "name": names.get(m.author) or short_id(m.author),
+            **({"approval_status": m.approval_status} if m.kind == "approval" else {}),
+            **({"deletion": {k: deletion[k] for k in ("goals", "agents", "unlink")}} if deletion else {}),
             "kind": m.kind, "delivery": m.delivery, "target": m.target, **_body(m.content), "at": m.created_at,
             "parent_id": m.parent_id or m.reply_to, "reply_to": m.reply_to,
             "reply_snippet": snippets.get(m.reply_to) if m.reply_to else None}
@@ -84,21 +90,41 @@ def _feed(store, board_id, messages, names, open_ids):
     return feed
 
 
+def _goal_snapshot(tasks):
+    """Bind each confirmation to the affected milestones, independent of other board traffic."""
+    def version(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    children = {}
+    for mid, m in tasks.items.items():
+        for dep in m["depends_on"]:
+            children.setdefault(dep, []).append((mid, m["state"], m["started_by"], m["revision"]))
+    versions = {mid: version((m, children.get(mid))) for mid, m in tasks.items.items()}
+    ids = [mid for mid, m in tasks.items.items() if m["done_at"] is None and not m["started_by"]]
+    if not ids:
+        return versions, None
+    unlink = tasks.dependents(set(ids))
+    return versions, {"ids": ids, "unlink": unlink, "version": version([versions[i] for i in ids + unlink])}
+
+
 class Viewer:
     """JSON for the page. One Store, guarded by a lock (the HTTP server is threaded)."""
 
     def __init__(self, store: Store):
         self.store = store
         self.lock = threading.Lock()
+        self.sharing = SharingClient(store)
 
     def boards(self) -> list[dict]:
         with self.lock:
             sweep_stale_sessions(self.store)  # sessions silent for 3+ days are ended
             stats = self.store.board_stats(time.time() - IDLE_AFTER)
+            online = self.sharing.statuses()
+            for bid, board in stats.items():
+                board["online"] = board["status"] == "open" and bid in online
         return sorted(stats.values(), key=lambda b: (b["status"] != "open", -b["last_at"]))
 
-    def board(self, board_id: str, limit: int = 500, *, pairing_requests: bool = False,
-              threads=False, thread=None, task=None, before=0) -> dict:
+    def board(self, board_id: str, limit: int = 500, *, threads=False, thread=None, task=None, before=0) -> dict:
         """One stream (newest last; the page reverses it) plus what's waiting on the user."""
         with self.lock:
             s = self.store
@@ -128,8 +154,15 @@ class Viewer:
             for c in claims:
                 files.setdefault(c["agent"], []).append({"path": c["path"], "locked": bool(c.get("locked"))})
             reachable = reach(s, b.id, presence=seen) if b.status == "open" else {}
+            tasks = s._tasks(b.id)
+            milestones = list(tasks.items.values())
+            versions, clearable = _goal_snapshot(tasks)
+            pending = {m.author for m in opened if m.kind == "approval"}
+            capacity = availability(s, b.id, seen, milestones, pending, reachable)
             agents = {a: {"name": names.get(a) or short_id(a), "model": short_model(p.get("model")),
-                          "tag": presence_tag(p).strip(" ()"), "state": p["state"], "seen_at": p["seen_at"],
+                          "availability": capacity[a],
+                          "tag": "" if b.status == "open" and capacity[a] == "free" else presence_tag(p).strip(" ()"),
+                          "state": p["state"], "seen_at": p["seen_at"],
                           "objective": p.get("objective"), "goal_notice": p.get("goal_notice"),
                           "goal_read_at": p.get("goal_read_at"),
                           "files": files.get(a, []), "reach": reachable.get(a)} for a, p in seen.items()}
@@ -150,18 +183,28 @@ class Viewer:
             stream = (_feed(s, b.id, msgs, names, open_ids) if grouped else
                       [dict(_msg(m, snippets, names), open=m.id in open_ids) for m in msgs])
             histories = s.milestone_histories(b.id)
+            online = self.sharing.status(b.id) if b.status == "open" else None
+            recipients = {names[USER]}
+            for agent, member in seen.items():
+                if agent != USER and member["state"] == "active":
+                    recipients.add(names[agent])
+                    recipients.update(mention_names(agent, seen))
+            if online:
+                recipients.update(m["nickname"] for m in online["members"])
             return {
                 "board": {"id": b.id, "name": b.name, "project": b.project, "goal": b.goal, "status": b.status,
+                          "online": online,
                           "created_at": b.created_at, "closed_at": b.closed_at, "outcome": b.outcome},
+                "mentionNames": composer_mentions(recipients),
                 "agents": agents,
                 "waiting": sorted(waiting, key=lambda w: w["at"] or 0, reverse=True),
                 "stream": stream,
                 "topic": topic, "older": 0 if topic else total - len(msgs),
-                "milestones": [{**m, "done": bool(m["done_at"]), "history": histories.get(m["id"], []),
+                "clearable": clearable if b.status == "open" else None,
+                "milestones": [{**m, "version": versions[m["id"]], "done": bool(m["done_at"]), "history": histories.get(m["id"], []),
                                 "done_by_name": names.get(m["done_by"]) or m["done_by"]}
-                               for m in s.milestones(b.id)],
+                               for m in milestones],
                 "message_count": total,
-                "pairings": pairing.pending(s) if pairing_requests and b.status == "open" else [],
                 "coordinators": s.coordinators(b.id),
                 "lessons": len(s.list_memories(board_id=b.id)),
             }
@@ -170,12 +213,12 @@ class Viewer:
         with self.lock:
             return {"code": pairing.invite(self.store, board_id)}
 
-    def pair(self, board_id: str, code: str) -> dict:
-        if not isinstance(code, str):
-            raise TypeError("expected a matching label")
+    def create_board(self, name: str, project: str, goal: str) -> dict:
+        if not name.strip() or len(name) > 80 or len(project) > 160 or len(goal) > 1000:
+            raise BoardError("Enter a board name of up to 80 characters.")
         with self.lock:
-            pairing.approve(self.store, board_id, code)
-        return {"ok": True}
+            board, _ = self.store.create_board(name, project.strip() or name, USER, goal)
+            return {"id": board.id}
 
     def rename_board(self, board_id: str, name: str) -> dict:
         with self.lock:
@@ -192,8 +235,8 @@ class Viewer:
 
     def post(self, board_id: str, content: str, reply_to: int | None = None, delivery: str = "auto", *,
              thread=None, task=None) -> dict:
-        """The user says something on the board. It's for everyone (posted as @all, which wakes every agent)
-        unless it @-names agents, and then it's for them. A bare ping asks them to look at the board.
+        """Untagged board posts go to @all. Free agents need an individual mention.
+        A bare ping asks the named agents to look at the board.
         With reply_to, it answers that post: addressed to its author, and the ask stops waiting on the user."""
         if not content.strip():
             raise BoardError("say something first")
@@ -219,8 +262,14 @@ class Viewer:
                     wake_service.ensure()
                 return {"ok": True, "id": m.id}
             # Addressing controls delivery. Only a card action resolves a specific request.
-            to_all = delivery in ("auto", "action") and "all" in tags(content)
-            if delivery == "auto" and not names_agents(self.store, b.id, content):
+            recipients = tags(content)
+            to_all = delivery in ("auto", "action") and "all" in recipients
+            sharing = self.sharing.status(b.id) if recipients else None
+            online = sharing and any(m["nickname"].lower() in recipients for m in sharing["members"])
+            # Online names are scoped to the viewer and cannot be resolved by the local store.
+            if online and not names_agents(self.store, b.id, content) and delivery == "action":
+                delivery = "auto"
+            if delivery == "auto" and not online and not names_agents(self.store, b.id, content):
                 if thread is not None or task is not None:
                     delivery = "update"
                 else:
@@ -247,15 +296,21 @@ class Viewer:
         wake_service.ensure()
         return {"ok": True, "result": message.id}
 
-    def set_goal(self, board_id: str, goal: str) -> dict:
+    def set_goal(self, board_id: str, goal: str, previous: str | None = None) -> dict:
         goal = " ".join(goal.split())[:1000]
-        with self.lock:
+        with self.lock, self.store._edit_board(board_id):
             b = self._open_board(board_id)
+            if previous is not None and previous != b.goal:
+                raise BoardError("the board goal changed. review the current goal first")
             if goal == b.goal:
                 return {"ok": True}
-            self.store.set_goal(b.id, goal)
-            text = f"@all new goal: {goal}" if goal else "@all goal cleared"
-            self.store.post_to(b, USER, text[:MAX_POST_CHARS], kind="decision")
+            self.store.set_goal(b.id, goal, by=USER)
+        wake_service.ensure()
+        return {"ok": True}
+
+    def withdraw_agent_goal(self, board_id: str, agent: str, goal_id: int) -> dict:
+        with self.lock:
+            self.store.agent_goal(board_id, USER, agent, "", goal_id)
         wake_service.ensure()
         return {"ok": True}
 
@@ -268,24 +323,44 @@ class Viewer:
         wake_service.ensure()
         return {"ok": True, "id": m["id"]}
 
+    def clear_milestones(self, board_id: str, version: str) -> dict:
+        with self.lock, self.store._edit_tasks(board_id) as tasks:
+            _, batch = _goal_snapshot(tasks)
+            if not batch or batch["version"] != version:
+                raise BoardError("goals changed. review the list again before clearing")
+            tasks.delete(set(batch["ids"]), batch["unlink"])
+        wake_service.ensure()
+        return {"ok": True}
+
     def update_milestone(self, board_id: str, mid: int, **fields) -> dict:
-        with self.lock:
-            b = self._open_board(board_id)
-            m = self.store._milestone(b.id, mid)
-            if fields.keys() == {"delete"} and fields["delete"] is True:
-                self.store.delete_milestone(b.id, mid)
+        with self.lock, self.store._edit_tasks(board_id) as tasks:
+            m = tasks.get(mid)
+            if "override" in fields or "version" in fields:
+                versions, _ = _goal_snapshot(tasks)
+                if fields.get("override", fields.get("version")) != versions[mid]:
+                    raise BoardError("milestone changed. review it again before confirming")
+            if fields.keys() <= {"delete", "unlink", "version"} and fields.get("delete") is True:
+                tasks.delete({mid}, fields.get("unlink", []))
+            elif fields.keys() == {"done", "override"} and type(fields["done"]) is bool:
+                done = fields["done"]
+                if done == (m["done_at"] is not None):
+                    raise BoardError("milestone already in that state")
+                tasks.set_done(mid, USER, done, override=True)
+                action = "marked done" if done else "reopened"
+                self.store.post_to(board_id, USER, f"m{mid} {action} by user override: {m['text']}",
+                                   kind="decision", delivery="update")
             elif fields.keys() == {"done"} and type(fields["done"]) is bool:
                 done = fields["done"]
                 if done != bool(m["done_at"]):
-                    self.store.set_milestone_done(b.id, mid, USER, done=done)
-                    self.store.post_to(b, USER, f"milestone {'done' if done else 'reopened'}: {m['text']}",
+                    tasks.set_done(mid, USER, done)
+                    self.store.post_to(board_id, USER, f"milestone {'done' if done else 'reopened'}: {m['text']}",
                                        kind="result" if done else "note", delivery="update")
             elif fields.keys() in ({"evidence"}, {"evidence", "revision"}):
-                self.store.submit_milestone(b.id, mid, USER, **fields)
+                tasks.submit(mid, USER, **fields)
             elif fields.keys() == {"approve", "feedback", "revision"}:
-                self.store.review_milestone(b.id, mid, USER, **fields)
+                tasks.review(mid, USER, **fields)
             elif fields and fields.keys() <= {"owner", "reviewer", "depends_on"}:
-                self.store.configure_milestone(b.id, mid, USER, **fields)
+                tasks.configure(mid, USER, **fields)
             else:
                 raise TypeError("expected one milestone action")
         wake_service.ensure()
@@ -294,6 +369,7 @@ class Viewer:
     def close_board(self, board_id: str, outcome: str = "") -> dict:
         with self.lock:
             board = self.store.close_board_by_id(board_id, "user", outcome[:1000])
+        self.sharing.change(board.id, "stop")
         distill_in_background(self.store.url, board.id)  # lessons, as when an agent closes it
         return {"ok": True}
 
@@ -345,10 +421,8 @@ class Viewer:
 def make_handler(viewer: Viewer):
     # Read once at startup so the page and this server always come from the same version. (Reading it
     # per request let a newer page call actions an older running server didn't have.)
-    package = resources.files("huddlehut")
-    page = package.joinpath("viewer.html").read_bytes().replace(
-        b"<!-- portraits -->", package.joinpath("avatars.svg").read_bytes())
-    graph_page = package.joinpath("graph.html").read_bytes()
+    page = board_page("viewer.html")
+    graph_page = resources.files("huddlehut").joinpath("graph.html").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args) -> None:  # keep the terminal quiet
@@ -356,6 +430,7 @@ def make_handler(viewer: Viewer):
 
         def _send(self, code: int, body: bytes, ctype: str, etag=None) -> None:
             self.send_response(code)
+            self.send_header("X-Frame-Options", "DENY")
             if etag:
                 self.send_header("ETag", etag)
             self.send_header("Content-Type", ctype)
@@ -368,9 +443,12 @@ def make_handler(viewer: Viewer):
         def _json(self, data, code: int = 200) -> None:
             self._send(code, json.dumps(data).encode(), "application/json")
 
+        def _loopback(self):
+            host, port = self.server.server_address[:2]
+            return (host == "127.0.0.1" and self.client_address[0] == host
+                    and self.headers.get("Host") in {f"{host}:{port}", f"localhost:{port}"})
+
         def do_POST(self) -> None:
-            # The page sends a custom header, which other websites can't send to localhost without a CORS
-            # preflight we never allow, so a random page can't end your sessions.
             origin = self.headers.get("Origin")
             host = self.headers.get("Host", "")
             if self.headers.get("X-Huddlehut") != "1" or (origin and origin.split("://", 1)[-1] != host):
@@ -378,9 +456,20 @@ def make_handler(viewer: Viewer):
                 return
             parts = urlparse(self.path).path.strip("/").split("/")
             try:
-                length = min(int(self.headers.get("Content-Length") or 0), 10_000)
+                length = int(self.headers.get("Content-Length") or 0)
+                if not 0 <= length <= 10_000:
+                    raise ValueError
                 body = json.loads(self.rfile.read(length) or b"{}") if length else {}
+                if not isinstance(body, dict):
+                    raise ValueError
                 match parts:
+                    case ["api", "boards"]:
+                        self._json(viewer.create_board(str(body.get("name") or ""), str(body.get("project") or ""),
+                                                       str(body.get("goal") or "")))
+                    case ["api", "boards", b, "online"]:
+                        if not self._loopback() or origin != f"http://{host}":
+                            return self._json({"error": "Open the local viewer on this computer."}, 403)
+                        self._json(viewer.sharing.change(b, body.get("action"), body.get("id")))
                     case ["api", "me"]:
                         self._json(viewer.set_me(str(body.get("name") or "")))
                     case ["api", "boards", b, "agents", agent, "answer"]:
@@ -389,12 +478,14 @@ def make_handler(viewer: Viewer):
                                                          float(stamp) if stamp is not None else None))
                     case ["api", "boards", b, "agents", agent, "end"]:
                         self._json(viewer.end_session(b, agent))
+                    case ["api", "boards", b, "agents", agent, "goal"]:
+                        if not isinstance(body, dict) or body.keys() != {"goal_id"}:
+                            raise TypeError("expected a goal ID")
+                        self._json(viewer.withdraw_agent_goal(b, agent, body["goal_id"]))
                     case ["api", "boards", b, "coordinators"]:
                         self._json(viewer.set_coordinators(b, body))
                     case ["api", "boards", b, "invite"]:
                         self._json(viewer.invite(b))
-                    case ["api", "boards", b, "pair"]:
-                        self._json(viewer.pair(b, body["code"]))
                     case ["api", "boards", b, "decide"] if isinstance(body.get("approved"), bool):
                         self._json(viewer.decide(b, int(body["id"]), body["approved"], str(body.get("note") or "")))
                     case ["api", "boards", b, "post"]:
@@ -409,9 +500,11 @@ def make_handler(viewer: Viewer):
                     case ["api", "boards", b, "close"]:
                         self._json(viewer.close_board(b, str(body.get("outcome") or "")))
                     case ["api", "boards", b, "goal"]:
-                        self._json(viewer.set_goal(b, str(body.get("goal") or "")))
+                        self._json(viewer.set_goal(b, str(body.get("goal") or ""), body.get("previous")))
                     case ["api", "boards", b, "milestones"]:
                         self._json(viewer.add_milestone(b, **body))
+                    case ["api", "boards", b, "milestones", "clear"]:
+                        self._json(viewer.clear_milestones(b, **body))
                     case ["api", "boards", b, "milestones", mid]:
                         self._json(viewer.update_milestone(b, int(mid), **body))
                     case _:
@@ -447,8 +540,7 @@ def make_handler(viewer: Viewer):
                     self._json({"sessions": board_usage(board.id, members)})
                 elif url.path.startswith("/api/boards/"):
                     params = {k: int(q[k]) for k in ("thread", "task", "before") if k in q}
-                    data = viewer.board(url.path.rsplit("/", 1)[-1], pairing_requests=q.get("pair") == "1",
-                                        threads=q.get("threads") == "1", **params)
+                    data = viewer.board(url.path.rsplit("/", 1)[-1], threads=q.get("threads") == "1", **params)
                     body = json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode()
                     tag = '"' + hashlib.sha256(body).hexdigest() + '"'
                     unchanged = self.headers.get("If-None-Match") == tag

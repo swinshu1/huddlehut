@@ -67,7 +67,7 @@ def _request(ws, request_id: int, method: str, params: dict) -> dict:
         return msg["result"]
 
 
-def _notify(path: str, sid: str, still_due: Callable[[], bool]) -> str | None:
+def _notify(path: str, sid: str, still_due: Callable[[], bool], *, guest: bool = False) -> str | None:
     from websockets.sync.client import unix_connect
     from .store import setting
 
@@ -98,7 +98,8 @@ def _notify(path: str, sid: str, still_due: Callable[[], bool]) -> str | None:
         if thread["id"] != sid or thread["status"]["type"] != "idle" or not still_due():
             return None
         turn = _request(ws, 3, "turn/start", {
-            "threadId": sid, "input": [], "toolOutput": {"name": "huddlehut", "output": hook.WAKE_NOTICE},
+            "threadId": sid, "input": [],
+            "toolOutput": {"name": "huddlehut", "output": hook.GUEST_NOTICE if guest else hook.WAKE_NOTICE},
         })["turn"]
         if turn.get("id") and turn["status"] in ("inProgress", "completed"):
             return "signalled"
@@ -116,7 +117,8 @@ def log(sid: str, line: str) -> None:
 
 def wake(sid: str, state: dict, pings: list, still_due: Callable[[], bool]) -> None:
     """One signal covers the pending mentions. Only an actual read advances the inbox."""
-    if not enabled():
+    guest = bool(state.get("hosted"))
+    if not enabled() or (guest and hook.load(sid) != state):
         return
     # A cold resume can outlast GUARD. Keep SessionStart from advancing the inbox while it runs.
     state["waking_until"] = time.time() + max(GUARD, 3 * TIMEOUT)
@@ -125,8 +127,8 @@ def wake(sid: str, state: dict, pings: list, still_due: Callable[[], bool]) -> N
     sent = None
     try:
         if codex:
-            sent = _notify(daemon_socket(codex), sid, still_due)
-            result = f"{sent} {state['me']} through #{pings[-1].id}" if sent else "thread unavailable or busy"
+            sent = _notify(daemon_socket(codex), sid, still_due, guest=guest)
+            result = f"{sent} {state.get('me', 'guest')} through #{pings[-1].id}" if sent else "thread unavailable or busy"
         else:
             result = "no codex binary; set HUDDLEHUT_CODEX_BIN"
     except Exception as exc:
@@ -135,11 +137,20 @@ def wake(sid: str, state: dict, pings: list, still_due: Callable[[], bool]) -> N
 
     # A hook may have refreshed or removed this link while the daemon was responding.
     current = hook.load(sid)
-    if current.get("board") == state["board"] and current.get("me") == state["me"]:
-        current["waking_until"] = time.time() + GUARD if sent else 0
-        current["retry_after"] = 0 if sent else time.time() + GUARD
+    same_link = (current.get("membership") == state["membership"] if guest else
+                 current.get("board") == state["board"] and current.get("me") == state["me"])
+    if same_link:
+        # A short turn can already have finished while the daemon was replying.
+        stopped = current.get("stopped_at", 0) > state.get("stopped_at", 0)
+        current["waking_until"] = time.time() + GUARD if sent and not stopped else 0
+        current["retry_after"] = 0 if sent or stopped else time.time() + GUARD
         if sent:
             current["woken"] = pings[-1].id
-            hook.new_notice(current, pings)
+            if guest:
+                current["last_guest_wake"] = time.time()
+            if stopped:
+                current["headless_until"] = time.time() + GUARD
+            else:
+                hook.new_notice(current, pings)
         hook.save(sid, current)
     log(sid, result)
